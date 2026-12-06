@@ -1,0 +1,491 @@
+package org.aralozkaya.weardo.shared.data
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.Preferences
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.google.common.truth.Truth.assertThat
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
+import org.aralozkaya.weardo.shared.data.db.WearDoDatabase
+import org.aralozkaya.weardo.shared.data.repository.CredentialStore
+import org.aralozkaya.weardo.shared.data.repository.DataStoreSettingsRepository
+import org.aralozkaya.weardo.shared.data.repository.InMemoryCredentialStore
+import org.aralozkaya.weardo.shared.model.CalDavCredentials
+import org.aralozkaya.weardo.shared.model.CalDavDirectory
+import org.aralozkaya.weardo.shared.model.ComplicationOption
+import org.aralozkaya.weardo.shared.model.SyncConfig
+import org.aralozkaya.weardo.shared.model.SyncMode
+import org.aralozkaya.weardo.shared.model.TaskSortOrder
+import org.aralozkaya.weardo.shared.model.ThemeMode
+import org.aralozkaya.weardo.shared.model.TileLayoutOption
+import org.junit.After
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.File
+import java.io.IOException
+import java.nio.file.AccessDeniedException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [37])
+class SettingsRepositoryTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private val testDispatcher = UnconfinedTestDispatcher()
+    private lateinit var database: WearDoDatabase
+    private lateinit var credentialStore: InMemoryCredentialStore
+    private lateinit var repository: DataStoreSettingsRepository
+
+    @Before
+    fun setUp() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        database = Room.inMemoryDatabaseBuilder(context, WearDoDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val dataStore = PreferenceDataStoreFactory.create(
+            scope = TestScope(testDispatcher),
+            produceFile = { File(tempFolder.newFolder(), "settings.preferences_pb") },
+        )
+        credentialStore = InMemoryCredentialStore()
+        repository = DataStoreSettingsRepository(
+            preferencesDataStore = dataStore,
+            credentialStore = credentialStore,
+            directoryDao = database.directoryDao(),
+            ioDispatcher = testDispatcher,
+        )
+    }
+
+    @After
+    fun tearDown() {
+        database.close()
+    }
+
+    @Test
+    fun syncConfig_andAppSettings_andDirectories_roundTrip() = runTest(testDispatcher) {
+        repository.updateSyncConfig {
+            it.copy(
+                mode = SyncMode.DIRECT_CALDAV,
+                serverUrl = "https://cloud.example.com/remote.php/dav",
+                username = "alice",
+                password = "app-password-secret",
+                selectedCollectionUrls = listOf("https://cloud.example.com/remote.php/dav/calendars/alice/tasks/"),
+                periodicIntervalMinutes = 60,
+                relayFallbackEnabled = false,
+            )
+        }
+
+        val syncConfig = repository.observeSyncConfig().first()
+        assertThat(syncConfig.mode).isEqualTo(SyncMode.DIRECT_CALDAV)
+        assertThat(syncConfig.username).isEqualTo("alice")
+        assertThat(syncConfig.password).isEqualTo("app-password-secret")
+        assertThat(syncConfig.periodicIntervalMinutes).isEqualTo(60)
+        assertThat(syncConfig.relayFallbackEnabled).isFalse()
+        assertThat(credentialStore.getCredentials()?.password).isEqualTo("app-password-secret")
+
+        repository.updateAppSettings {
+            it.copy(
+                themeMode = ThemeMode.DARK,
+                useDynamicColor = false,
+                showCompletedTasks = false,
+                sortOrder = TaskSortOrder.PRIORITY,
+                defaultPriority = 3,
+                defaultReminderMinutes = 30,
+                compactWatchCards = true,
+                hapticsEnabled = false,
+                defaultTileLayout = TileLayoutOption.FULL_PAGE_TASK_LIST,
+                defaultComplicationOption = ComplicationOption.COMPLETION_PROGRESS,
+            )
+        }
+
+        val appSettings = repository.observeAppSettings().first()
+        assertThat(appSettings.themeMode).isEqualTo(ThemeMode.DARK)
+        assertThat(appSettings.sortOrder).isEqualTo(TaskSortOrder.PRIORITY)
+        assertThat(appSettings.defaultTileLayout).isEqualTo(TileLayoutOption.FULL_PAGE_TASK_LIST)
+        assertThat(appSettings.defaultComplicationOption).isEqualTo(ComplicationOption.COMPLETION_PROGRESS)
+
+        val dirs = listOf(
+            CalDavDirectory(
+                url = "https://cloud.example.com/remote.php/dav/calendars/alice/tasks/",
+                displayName = "Tasks",
+                supportedComponents = setOf("VTODO"),
+                ctag = "ctag-1",
+                syncToken = "sync-1",
+                supportsVTodo = true,
+            ),
+        )
+        repository.saveDirectories(dirs)
+        assertThat(repository.observeDirectories().first()).isEqualTo(dirs)
+
+        val replacementDirs = listOf(
+            CalDavDirectory(
+                url = "https://cloud.example.com/remote.php/dav/calendars/alice/work/",
+                displayName = "Work",
+                supportedComponents = setOf("VTODO"),
+                ctag = "ctag-2",
+                syncToken = "sync-2",
+                supportsVTodo = true,
+            ),
+        )
+        repository.saveDirectories(replacementDirs)
+        assertThat(repository.observeDirectories().first()).isEqualTo(replacementDirs)
+
+        repository.saveDirectories(emptyList())
+        assertThat(repository.observeDirectories().first()).isEmpty()
+    }
+
+    @Test
+    fun concurrentAppSettingsAndSyncConfigUpdates_withActiveReaders_preserveAllUpdatesWithoutFailure() = runBlocking {
+        val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val concurrentDataStore = PreferenceDataStoreFactory.create(
+                scope = dsScope,
+                produceFile = { File(tempFolder.newFolder(), "weardo_settings.preferences_pb") },
+            )
+            val concurrentRepo = DataStoreSettingsRepository(
+                preferencesDataStore = concurrentDataStore,
+                credentialStore = InMemoryCredentialStore(),
+                directoryDao = database.directoryDao(),
+                ioDispatcher = Dispatchers.IO,
+            )
+
+            val startGate = CompletableDeferred<Unit>()
+            val stopReaders = AtomicBoolean(false)
+
+            withTimeout(30_000) {
+                val readerJobs = List(4) { readerIndex ->
+                    launch(Dispatchers.IO) {
+                        startGate.await()
+                        while (!stopReaders.get()) {
+                            when (readerIndex % 2) {
+                                0 -> concurrentRepo.getAppSettings()
+                                else -> concurrentRepo.observeAppSettings().first()
+                            }
+                            concurrentRepo.getSyncConfig()
+                        }
+                    }
+                }
+
+                val appWriterJobs = List(20) { index ->
+                    async(Dispatchers.IO) {
+                        startGate.await()
+                        concurrentRepo.updateAppSettings { current ->
+                            current.copy(
+                                defaultReminderMinutes = current.defaultReminderMinutes + 1,
+                                compactWatchCards = if (index == 5) true else current.compactWatchCards,
+                                hapticsEnabled = if (index == 10) false else current.hapticsEnabled,
+                                showCompletedTasks = if (index == 15) false else current.showCompletedTasks,
+                            )
+                        }
+                    }
+                }
+
+                val syncWriterJobs = List(6) { index ->
+                    async(Dispatchers.IO) {
+                        startGate.await()
+                        concurrentRepo.updateSyncConfig { current ->
+                            current.copy(
+                                periodicIntervalMinutes = current.periodicIntervalMinutes + 5,
+                                serverUrl = if (index == 2) "https://cloud.example.com/dav" else current.serverUrl,
+                            )
+                        }
+                    }
+                }
+
+                startGate.complete(Unit)
+                appWriterJobs.awaitAll()
+                syncWriterJobs.awaitAll()
+                stopReaders.set(true)
+                readerJobs.forEach { it.join() }
+            }
+
+            val finalAppSettings = concurrentRepo.getAppSettings()
+            assertThat(finalAppSettings.defaultReminderMinutes).isEqualTo(15 + 20)
+            assertThat(finalAppSettings.compactWatchCards).isTrue()
+            assertThat(finalAppSettings.hapticsEnabled).isFalse()
+            assertThat(finalAppSettings.showCompletedTasks).isFalse()
+
+            val finalSyncConfig = concurrentRepo.getSyncConfig()
+            assertThat(finalSyncConfig.periodicIntervalMinutes).isEqualTo(30 + 30)
+            assertThat(finalSyncConfig.serverUrl).isEqualTo("https://cloud.example.com/dav")
+        } finally {
+            dsScope.cancel()
+        }
+    }
+
+    @Test
+    fun updateAppSettings_retriesTransientAccessDeniedException_andFailsFastOnOtherErrors() = runTest(testDispatcher) {
+        val backingDataStore = PreferenceDataStoreFactory.create(
+            scope = TestScope(testDispatcher),
+            produceFile = { File(tempFolder.newFolder(), "retry_settings.preferences_pb") },
+        )
+
+        val remainingAccessDeniedFailures = AtomicInteger(3)
+        val totalWriteAttempts = AtomicInteger(0)
+        var nonRetryableFailure: IOException? = null
+
+        val flakyDataStore = object : DataStore<Preferences> {
+            override val data: Flow<Preferences> = backingDataStore.data
+
+            override suspend fun updateData(transform: suspend (t: Preferences) -> Preferences): Preferences {
+                totalWriteAttempts.incrementAndGet()
+                nonRetryableFailure?.let { throw it }
+                if (remainingAccessDeniedFailures.getAndDecrement() > 0) {
+                    throw IOException(
+                        "Unable to rename settings.preferences_pb.tmp to settings.preferences_pb",
+                        AccessDeniedException("settings.preferences_pb"),
+                    )
+                }
+                return backingDataStore.updateData(transform)
+            }
+        }
+
+        val flakyRepo = DataStoreSettingsRepository(
+            preferencesDataStore = flakyDataStore,
+            credentialStore = InMemoryCredentialStore(),
+            directoryDao = database.directoryDao(),
+            ioDispatcher = testDispatcher,
+        )
+
+        // 3 transient AccessDeniedException failures succeed on attempt 4
+        flakyRepo.updateAppSettings { it.copy(compactWatchCards = true) }
+        assertThat(totalWriteAttempts.get()).isEqualTo(4)
+        assertThat(flakyRepo.getAppSettings().compactWatchCards).isTrue()
+
+        // Exhausting all 8 attempts rethrows the AccessDeniedException-wrapped IOException
+        totalWriteAttempts.set(0)
+        remainingAccessDeniedFailures.set(20)
+        val exhausted = runCatching {
+            flakyRepo.updateAppSettings { it.copy(hapticsEnabled = false) }
+        }.exceptionOrNull()
+        assertThat(exhausted).isInstanceOf(IOException::class.java)
+        assertThat(generateSequence(exhausted) { it.cause }.any { it is AccessDeniedException }).isTrue()
+        assertThat(totalWriteAttempts.get()).isEqualTo(8)
+
+        // Non-AccessDeniedException IOException fails immediately on attempt 1
+        totalWriteAttempts.set(0)
+        remainingAccessDeniedFailures.set(0)
+        nonRetryableFailure = IOException("Simulated disk full")
+        val fastFail = runCatching {
+            flakyRepo.updateAppSettings { it.copy(hapticsEnabled = false) }
+        }.exceptionOrNull()
+        assertThat(fastFail).isInstanceOf(IOException::class.java)
+        assertThat(fastFail?.message).isEqualTo("Simulated disk full")
+        assertThat(totalWriteAttempts.get()).isEqualTo(1)
+    }
+
+    @Test
+    fun updateSyncConfig_rollsBackAndLeavesOldStateIntact_whenCredentialStoreOrDataStoreFails() = runBlocking {
+        val backingDataStore = PreferenceDataStoreFactory.create(
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+            produceFile = { File(tempFolder.newFolder(), "atomic_sync.preferences_pb") },
+        )
+        var failNextPrefWrite = false
+        val controllableDataStore = object : DataStore<Preferences> {
+            override val data: Flow<Preferences> = backingDataStore.data
+
+            override suspend fun updateData(transform: suspend (t: Preferences) -> Preferences): Preferences {
+                if (failNextPrefWrite) {
+                    failNextPrefWrite = false
+                    throw IOException("Simulated DataStore write failure")
+                }
+                return backingDataStore.updateData(transform)
+            }
+        }
+
+        val credState = MutableStateFlow<CalDavCredentials?>(null)
+        var failNextSaveCreds = false
+        var failNextClearCreds = false
+        val controllableCredStore = object : CredentialStore {
+            override suspend fun getCredentials(): CalDavCredentials? = credState.value
+            override suspend fun saveCredentials(credentials: CalDavCredentials) {
+                if (failNextSaveCreds) {
+                    failNextSaveCreds = false
+                    throw IOException("Keystore save failed")
+                }
+                credState.value = credentials
+            }
+
+            override suspend fun clearCredentials() {
+                if (failNextClearCreds) {
+                    failNextClearCreds = false
+                    throw IOException("Keystore clear failed")
+                }
+                credState.value = null
+            }
+
+            override fun observeCredentials(): Flow<CalDavCredentials?> = credState.asStateFlow()
+        }
+
+        val atomicRepo = DataStoreSettingsRepository(
+            preferencesDataStore = controllableDataStore,
+            credentialStore = controllableCredStore,
+            directoryDao = database.directoryDao(),
+            ioDispatcher = Dispatchers.IO,
+        )
+
+        val initialConfig = SyncConfig(
+            mode = SyncMode.DIRECT_CALDAV,
+            serverUrl = "https://old.example/dav",
+            username = "alice",
+            password = "old-password",
+            selectedCollectionUrls = listOf("https://old.example/dav/tasks/"),
+            periodicIntervalMinutes = 30,
+            relayFallbackEnabled = true,
+        )
+        atomicRepo.updateSyncConfig { initialConfig }
+        assertThat(atomicRepo.getSyncConfig()).isEqualTo(initialConfig)
+
+        // 1) saveCredentials fails -> preferencesDataStore stays unchanged
+        failNextSaveCreds = true
+        val saveErr = runCatching {
+            atomicRepo.updateSyncConfig {
+                it.copy(
+                    serverUrl = "https://new.example/dav",
+                    username = "bob",
+                    password = "new-password",
+                )
+            }
+        }.exceptionOrNull()
+        assertThat(saveErr).isInstanceOf(IOException::class.java)
+        assertThat(atomicRepo.getSyncConfig()).isEqualTo(initialConfig)
+
+        // 2) clearCredentials fails -> preferencesDataStore stays unchanged
+        failNextClearCreds = true
+        val clearErr = runCatching {
+            atomicRepo.updateSyncConfig {
+                SyncConfig(mode = SyncMode.LOCAL_ONLY)
+            }
+        }.exceptionOrNull()
+        assertThat(clearErr).isInstanceOf(IOException::class.java)
+        assertThat(atomicRepo.getSyncConfig()).isEqualTo(initialConfig)
+
+        // 3) preferencesDataStore fails after saveCredentials succeeded -> credentialStore rolled back
+        failNextPrefWrite = true
+        val prefErr = runCatching {
+            atomicRepo.updateSyncConfig {
+                it.copy(
+                    serverUrl = "https://rollback.example/dav",
+                    username = "charlie",
+                    password = "rollback-password",
+                )
+            }
+        }.exceptionOrNull()
+        assertThat(prefErr).isInstanceOf(IOException::class.java)
+        assertThat(controllableCredStore.getCredentials()).isEqualTo(CalDavCredentials("alice", "old-password"))
+        assertThat(atomicRepo.getSyncConfig()).isEqualTo(initialConfig)
+    }
+
+    @Test
+    fun observeSyncConfig_doesNotEmitSplitIntermediateState_duringUpdateSyncConfig() = runBlocking {
+        val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val dataStore = PreferenceDataStoreFactory.create(
+                scope = dsScope,
+                produceFile = { File(tempFolder.newFolder(), "no_split_sync.preferences_pb") },
+            )
+            val credState = MutableStateFlow<CalDavCredentials?>(null)
+            val slowCredStore = object : CredentialStore {
+                override suspend fun getCredentials(): CalDavCredentials? = credState.value
+                override suspend fun saveCredentials(credentials: CalDavCredentials) {
+                    delay(30)
+                    credState.value = credentials
+                }
+
+                override suspend fun clearCredentials() {
+                    delay(30)
+                    credState.value = null
+                }
+
+                override fun observeCredentials(): Flow<CalDavCredentials?> = credState.asStateFlow()
+            }
+
+            val repo = DataStoreSettingsRepository(
+                preferencesDataStore = dataStore,
+                credentialStore = slowCredStore,
+                directoryDao = database.directoryDao(),
+                ioDispatcher = Dispatchers.IO,
+            )
+
+            repo.updateSyncConfig {
+                SyncConfig(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = "https://old.example/dav",
+                    username = "alice",
+                    password = "old-password",
+                )
+            }
+
+            val observed = mutableListOf<SyncConfig>()
+            val collector = launch(Dispatchers.IO) {
+                repo.observeSyncConfig().collect { config ->
+                    synchronized(observed) { observed += config }
+                }
+            }
+            try {
+                withTimeout(5_000) {
+                    while (synchronized(observed) { observed.isEmpty() }) {
+                        delay(10)
+                    }
+                }
+                repo.updateSyncConfig {
+                    it.copy(
+                        serverUrl = "https://mid.example/dav",
+                        username = "charlie",
+                        password = "mid-password",
+                    )
+                }
+                withTimeout(5_000) {
+                    while (synchronized(observed) { observed.lastOrNull()?.serverUrl != "https://mid.example/dav" }) {
+                        delay(10)
+                    }
+                }
+            } finally {
+                collector.cancel()
+            }
+
+            val snapshot = synchronized(observed) { observed.toList() }
+            assertThat(snapshot).isNotEmpty()
+            snapshot.forEach { emitted ->
+                val isOld = emitted.serverUrl == "https://old.example/dav" &&
+                    emitted.username == "alice" &&
+                    emitted.password == "old-password"
+                val isMid = emitted.serverUrl == "https://mid.example/dav" &&
+                    emitted.username == "charlie" &&
+                    emitted.password == "mid-password"
+                assertThat(isOld || isMid).isTrue()
+            }
+        } finally {
+            dsScope.cancel()
+        }
+    }
+}

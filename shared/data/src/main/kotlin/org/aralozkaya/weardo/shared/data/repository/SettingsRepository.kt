@@ -1,0 +1,333 @@
+package org.aralozkaya.weardo.shared.data.repository
+
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import org.aralozkaya.weardo.shared.data.db.DirectoryDao
+import org.aralozkaya.weardo.shared.data.db.toDomain
+import org.aralozkaya.weardo.shared.data.db.toEntity
+import org.aralozkaya.weardo.shared.data.repository.DataStoreRetryUtils.updateDataWithMoveRetry
+import org.aralozkaya.weardo.shared.model.AppSettings
+import org.aralozkaya.weardo.shared.model.CalDavCredentials
+import org.aralozkaya.weardo.shared.model.CalDavDirectory
+import org.aralozkaya.weardo.shared.model.ComplicationOption
+import org.aralozkaya.weardo.shared.model.SyncConfig
+import org.aralozkaya.weardo.shared.model.SyncMode
+import org.aralozkaya.weardo.shared.model.TaskSortOrder
+import org.aralozkaya.weardo.shared.model.TaskValidation
+import org.aralozkaya.weardo.shared.model.ThemeMode
+import org.aralozkaya.weardo.shared.model.TileLayoutOption
+import org.aralozkaya.weardo.shared.model.WidgetTaskFilter
+
+interface CredentialStore {
+    suspend fun getCredentials(): CalDavCredentials?
+    suspend fun saveCredentials(credentials: CalDavCredentials)
+    suspend fun clearCredentials()
+    fun observeCredentials(): Flow<CalDavCredentials?>
+}
+
+class InMemoryCredentialStore(initial: CalDavCredentials? = null) : CredentialStore {
+    private val state = MutableStateFlow(initial)
+
+    override suspend fun getCredentials(): CalDavCredentials? = state.value
+
+    override suspend fun saveCredentials(credentials: CalDavCredentials) {
+        state.value = credentials
+    }
+
+    override suspend fun clearCredentials() {
+        state.value = null
+    }
+
+    override fun observeCredentials(): Flow<CalDavCredentials?> = state.asStateFlow()
+}
+
+interface SettingsRepository {
+    fun observeSyncConfig(): Flow<SyncConfig>
+    suspend fun getSyncConfig(): SyncConfig
+    suspend fun updateSyncConfig(transform: (SyncConfig) -> SyncConfig)
+    fun observeAppSettings(): Flow<AppSettings>
+    suspend fun getAppSettings(): AppSettings
+    suspend fun updateAppSettings(transform: (AppSettings) -> AppSettings)
+    fun observeDirectories(): Flow<List<CalDavDirectory>>
+    suspend fun saveDirectories(directories: List<CalDavDirectory>)
+}
+
+class DataStoreSettingsRepository(
+    private val preferencesDataStore: DataStore<Preferences>,
+    private val credentialStore: CredentialStore,
+    private val directoryDao: DirectoryDao,
+    private val ioDispatcher: CoroutineDispatcher,
+) : SettingsRepository {
+
+    private val writeMutex = Mutex()
+
+    private object Keys {
+        val syncMode = stringPreferencesKey("sync_mode")
+        val serverUrl = stringPreferencesKey("sync_server_url")
+        val username = stringPreferencesKey("sync_username")
+        val selectedCollections = stringSetPreferencesKey("sync_selected_collections")
+        val periodicIntervalMinutes = intPreferencesKey("sync_periodic_interval_minutes")
+        val periodicSyncEnabled = booleanPreferencesKey("sync_periodic_enabled")
+        val relayFallbackEnabled = booleanPreferencesKey("sync_relay_fallback_enabled")
+
+        val themeMode = stringPreferencesKey("app_theme_mode")
+        val useDynamicColor = booleanPreferencesKey("app_use_dynamic_color")
+        val showCompletedTasks = booleanPreferencesKey("app_show_completed_tasks")
+        val sortOrder = stringPreferencesKey("app_sort_order")
+        val defaultPriority = intPreferencesKey("app_default_priority")
+        val defaultReminderMinutes = intPreferencesKey("app_default_reminder_minutes")
+        val compactWatchCards = booleanPreferencesKey("app_compact_watch_cards")
+        val hapticsEnabled = booleanPreferencesKey("app_haptics_enabled")
+        val defaultTileLayout = stringPreferencesKey("app_default_tile_layout")
+        val defaultComplicationOption = stringPreferencesKey("app_default_complication_option")
+        val compactTileFilter = stringPreferencesKey("widget_filter_compact")
+        val splitTileFilter = stringPreferencesKey("widget_filter_split")
+        val fullTileFilter = stringPreferencesKey("widget_filter_full")
+        val compactTilePage = intPreferencesKey("widget_page_compact")
+        val splitTilePage = intPreferencesKey("widget_page_split")
+        val fullTilePage = intPreferencesKey("widget_page_full")
+        val simpleListTileFilter = stringPreferencesKey("widget_filter_simple_list")
+        val simpleListTilePage = intPreferencesKey("widget_page_simple_list")
+        val compactTileSortOrder = stringPreferencesKey("widget_sort_compact")
+        val splitTileSortOrder = stringPreferencesKey("widget_sort_split")
+        val fullTileSortOrder = stringPreferencesKey("widget_sort_full")
+        val simpleListTileSortOrder = stringPreferencesKey("widget_sort_simple_list")
+        val onboardingCompleted = booleanPreferencesKey("app_onboarding_completed")
+    }
+
+    override fun observeSyncConfig(): Flow<SyncConfig> =
+        merge(
+            preferencesDataStore.data.map { Unit },
+            credentialStore.observeCredentials().map { Unit },
+        )
+            .conflate()
+            .map { readConsistentSyncConfig() }
+            .distinctUntilChanged()
+            .flowOn(ioDispatcher)
+
+    override suspend fun getSyncConfig(): SyncConfig = withContext(ioDispatcher) {
+        readConsistentSyncConfig()
+    }
+
+    private suspend fun readConsistentSyncConfig(): SyncConfig =
+        writeMutex.withLock {
+            decodeSyncConfig(
+                prefs = preferencesDataStore.data.first(),
+                credentials = credentialStore.getCredentials(),
+            )
+        }
+
+    override suspend fun updateSyncConfig(transform: (SyncConfig) -> SyncConfig) {
+        withContext(ioDispatcher) {
+            writeMutex.withLock {
+                val previousPrefs = preferencesDataStore.data.first()
+                val previousCredentials = credentialStore.getCredentials()
+                val current = decodeSyncConfig(previousPrefs, previousCredentials)
+                val rawUpdated = transform(current)
+                val normalized = rawUpdated.copy(
+                    serverUrl = rawUpdated.serverUrl.trim(),
+                    periodicIntervalMinutes = rawUpdated.periodicIntervalMinutes.coerceAtLeast(15),
+                )
+                val targetCredentials = if (normalized.username.isBlank() && normalized.password.isBlank()) {
+                    null
+                } else {
+                    CalDavCredentials(
+                        username = normalized.username,
+                        password = normalized.password,
+                    )
+                }
+                val credentialsChanged = targetCredentials != previousCredentials
+
+                if (credentialsChanged) {
+                    applyCredentials(targetCredentials)
+                }
+
+                try {
+                    preferencesDataStore.updateDataWithMoveRetry { prefs ->
+                        prefs.toMutablePreferences().apply {
+                            this[Keys.syncMode] = normalized.mode.name
+                            this[Keys.serverUrl] = normalized.serverUrl
+                            this[Keys.username] = normalized.username
+                            this[Keys.selectedCollections] = normalized.selectedCollectionUrls.toSet()
+                            this[Keys.periodicIntervalMinutes] = normalized.periodicIntervalMinutes
+                            this[Keys.periodicSyncEnabled] = normalized.periodicSyncEnabled
+                            this[Keys.relayFallbackEnabled] = normalized.relayFallbackEnabled
+                        }
+                    }
+                } catch (t: Throwable) {
+                    if (credentialsChanged) {
+                        withContext(NonCancellable) {
+                            try {
+                                applyCredentials(previousCredentials)
+                            } catch (rollbackEx: Throwable) {
+                                t.addSuppressed(rollbackEx)
+                            }
+                        }
+                    }
+                    throw t
+                }
+            }
+        }
+    }
+
+    private suspend fun applyCredentials(credentials: CalDavCredentials?) {
+        if (credentials == null) {
+            credentialStore.clearCredentials()
+        } else {
+            credentialStore.saveCredentials(credentials)
+        }
+    }
+
+    override fun observeAppSettings(): Flow<AppSettings> =
+        preferencesDataStore.data
+            .map(::decodeAppSettings)
+            .flowOn(ioDispatcher)
+
+    override suspend fun getAppSettings(): AppSettings = withContext(ioDispatcher) {
+        observeAppSettings().first()
+    }
+
+    override suspend fun updateAppSettings(transform: (AppSettings) -> AppSettings) {
+        withContext(ioDispatcher) {
+            writeMutex.withLock {
+                preferencesDataStore.updateDataWithMoveRetry { prefs ->
+                    val current = decodeAppSettings(prefs)
+                    val updated = transform(current)
+                    prefs.toMutablePreferences().apply {
+                        this[Keys.themeMode] = updated.themeMode.name
+                        this[Keys.useDynamicColor] = updated.useDynamicColor
+                        this[Keys.showCompletedTasks] = updated.showCompletedTasks
+                        this[Keys.sortOrder] = updated.sortOrder.name
+                        this[Keys.defaultPriority] = TaskValidation.clampPriority(updated.defaultPriority)
+                        this[Keys.defaultReminderMinutes] = updated.defaultReminderMinutes.coerceAtLeast(0)
+                        this[Keys.compactWatchCards] = updated.compactWatchCards
+                        this[Keys.hapticsEnabled] = updated.hapticsEnabled
+                        this[Keys.defaultTileLayout] = updated.defaultTileLayout.name
+                        this[Keys.defaultComplicationOption] = updated.defaultComplicationOption.name
+                        this[Keys.compactTileFilter] = updated.compactTileFilter.name
+                        this[Keys.splitTileFilter] = updated.splitTileFilter.name
+                        this[Keys.fullTileFilter] = updated.fullTileFilter.name
+                        this[Keys.compactTilePage] = updated.compactTilePage.coerceAtLeast(0)
+                        this[Keys.splitTilePage] = updated.splitTilePage.coerceAtLeast(0)
+                        this[Keys.fullTilePage] = updated.fullTilePage.coerceAtLeast(0)
+                        this[Keys.simpleListTileFilter] = updated.simpleListTileFilter.name
+                        this[Keys.simpleListTilePage] = updated.simpleListTilePage.coerceAtLeast(0)
+                        if (updated.compactTileSortOrder != null) {
+                            this[Keys.compactTileSortOrder] = updated.compactTileSortOrder!!.name
+                        } else {
+                            remove(Keys.compactTileSortOrder)
+                        }
+                        if (updated.splitTileSortOrder != null) {
+                            this[Keys.splitTileSortOrder] = updated.splitTileSortOrder!!.name
+                        } else {
+                            remove(Keys.splitTileSortOrder)
+                        }
+                        if (updated.fullTileSortOrder != null) {
+                            this[Keys.fullTileSortOrder] = updated.fullTileSortOrder!!.name
+                        } else {
+                            remove(Keys.fullTileSortOrder)
+                        }
+                        if (updated.simpleListTileSortOrder != null) {
+                            this[Keys.simpleListTileSortOrder] = updated.simpleListTileSortOrder!!.name
+                        } else {
+                            remove(Keys.simpleListTileSortOrder)
+                        }
+                        this[Keys.onboardingCompleted] = updated.onboardingCompleted
+                    }
+                }
+            }
+        }
+    }
+
+    private fun decodeSyncConfig(
+        prefs: Preferences,
+        credentials: CalDavCredentials?,
+    ): SyncConfig = SyncConfig(
+        mode = prefs[Keys.syncMode]?.let { runCatching { SyncMode.valueOf(it) }.getOrNull() }
+            ?: SyncMode.LOCAL_ONLY,
+        serverUrl = prefs[Keys.serverUrl] ?: "",
+        username = credentials?.username ?: (prefs[Keys.username] ?: ""),
+        password = credentials?.password ?: "",
+        selectedCollectionUrls = prefs[Keys.selectedCollections]?.toList()?.sorted() ?: emptyList(),
+        periodicIntervalMinutes = (prefs[Keys.periodicIntervalMinutes] ?: 30).coerceAtLeast(15),
+        periodicSyncEnabled = prefs[Keys.periodicSyncEnabled] ?: true,
+        relayFallbackEnabled = prefs[Keys.relayFallbackEnabled] ?: true,
+    )
+
+    private fun decodeAppSettings(prefs: Preferences): AppSettings = AppSettings(
+        themeMode = prefs[Keys.themeMode]?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() }
+            ?: ThemeMode.SYSTEM,
+        useDynamicColor = prefs[Keys.useDynamicColor] ?: true,
+        showCompletedTasks = prefs[Keys.showCompletedTasks] ?: true,
+        sortOrder = prefs[Keys.sortOrder]?.let { runCatching { TaskSortOrder.valueOf(it) }.getOrNull() }
+            ?: TaskSortOrder.DUE_DATE,
+        defaultPriority = TaskValidation.clampPriority(prefs[Keys.defaultPriority] ?: 0),
+        defaultReminderMinutes = (prefs[Keys.defaultReminderMinutes] ?: 15).coerceAtLeast(0),
+        compactWatchCards = prefs[Keys.compactWatchCards] ?: false,
+        hapticsEnabled = prefs[Keys.hapticsEnabled] ?: true,
+        defaultTileLayout = prefs[Keys.defaultTileLayout]?.let {
+            runCatching { TileLayoutOption.valueOf(it) }.getOrNull()
+        } ?: TileLayoutOption.COMPACT_SUMMARY,
+        defaultComplicationOption = prefs[Keys.defaultComplicationOption]?.let {
+            runCatching { ComplicationOption.valueOf(it) }.getOrNull()
+        } ?: ComplicationOption.NEXT_DUE_TASK,
+        compactTileFilter = prefs[Keys.compactTileFilter]?.let {
+            runCatching { WidgetTaskFilter.valueOf(it) }.getOrNull()
+        } ?: WidgetTaskFilter.OPEN,
+        splitTileFilter = prefs[Keys.splitTileFilter]?.let {
+            runCatching { WidgetTaskFilter.valueOf(it) }.getOrNull()
+        } ?: WidgetTaskFilter.OPEN,
+        fullTileFilter = prefs[Keys.fullTileFilter]?.let {
+            runCatching { WidgetTaskFilter.valueOf(it) }.getOrNull()
+        } ?: WidgetTaskFilter.OPEN,
+        compactTilePage = (prefs[Keys.compactTilePage] ?: 0).coerceAtLeast(0),
+        splitTilePage = (prefs[Keys.splitTilePage] ?: 0).coerceAtLeast(0),
+        fullTilePage = (prefs[Keys.fullTilePage] ?: 0).coerceAtLeast(0),
+        simpleListTileFilter = prefs[Keys.simpleListTileFilter]?.let {
+            runCatching { WidgetTaskFilter.valueOf(it) }.getOrNull()
+        } ?: WidgetTaskFilter.OPEN,
+        simpleListTilePage = (prefs[Keys.simpleListTilePage] ?: 0).coerceAtLeast(0),
+        compactTileSortOrder = prefs[Keys.compactTileSortOrder]?.let {
+            runCatching { TaskSortOrder.valueOf(it) }.getOrNull()
+        },
+        splitTileSortOrder = prefs[Keys.splitTileSortOrder]?.let {
+            runCatching { TaskSortOrder.valueOf(it) }.getOrNull()
+        },
+        fullTileSortOrder = prefs[Keys.fullTileSortOrder]?.let {
+            runCatching { TaskSortOrder.valueOf(it) }.getOrNull()
+        },
+        simpleListTileSortOrder = prefs[Keys.simpleListTileSortOrder]?.let {
+            runCatching { TaskSortOrder.valueOf(it) }.getOrNull()
+        },
+        onboardingCompleted = prefs[Keys.onboardingCompleted] ?: false,
+    )
+
+    override fun observeDirectories(): Flow<List<CalDavDirectory>> =
+        directoryDao.observeDirectories()
+            .map { rows -> rows.map { it.toDomain() } }
+            .flowOn(ioDispatcher)
+
+    override suspend fun saveDirectories(directories: List<CalDavDirectory>) {
+        withContext(ioDispatcher) {
+            directoryDao.replaceAll(directories.map { it.toEntity() })
+        }
+    }
+}

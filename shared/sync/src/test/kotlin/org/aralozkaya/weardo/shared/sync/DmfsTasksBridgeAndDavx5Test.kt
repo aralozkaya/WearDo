@@ -1,0 +1,653 @@
+package org.aralozkaya.weardo.shared.sync
+
+import android.content.ContentProvider
+import android.content.ContentUris
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.content.UriMatcher
+import android.database.Cursor
+import android.database.MatrixCursor
+import android.net.Uri
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.google.common.truth.Truth.assertThat
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.runTest
+import org.aralozkaya.weardo.shared.caldav.CalDavClient
+import org.aralozkaya.weardo.shared.data.db.WearDoDatabase
+import org.aralozkaya.weardo.shared.data.repository.DataStoreSettingsRepository
+import org.aralozkaya.weardo.shared.data.repository.InMemoryCredentialStore
+import org.aralozkaya.weardo.shared.data.repository.RoomTaskRepository
+import org.aralozkaya.weardo.shared.data.db.MutationOperation
+import org.aralozkaya.weardo.shared.model.ReminderAction
+import org.aralozkaya.weardo.shared.model.ReminderRelation
+import org.aralozkaya.weardo.shared.model.SyncMode
+import org.aralozkaya.weardo.shared.model.SyncState
+import org.aralozkaya.weardo.shared.model.TaskFilter
+import org.aralozkaya.weardo.shared.model.TaskReminder
+import org.aralozkaya.weardo.shared.model.TaskStatus
+import org.aralozkaya.weardo.shared.model.TodoTask
+import org.junit.After
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.File
+import java.time.Instant
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicLong
+
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [37])
+class DmfsTasksBridgeAndDavx5Test {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private val testDispatcher = UnconfinedTestDispatcher()
+    private lateinit var context: Context
+    private lateinit var database: WearDoDatabase
+    private lateinit var taskRepository: RoomTaskRepository
+    private lateinit var settingsRepository: DataStoreSettingsRepository
+    private lateinit var bridge: ContentResolverDmfsTasksBridge
+    private lateinit var coordinator: DefaultSyncCoordinator
+
+    @Before
+    fun setUp() {
+        context = ApplicationProvider.getApplicationContext()
+        database = Room.inMemoryDatabaseBuilder(context, WearDoDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        taskRepository = RoomTaskRepository(database, testDispatcher)
+        val dataStore = PreferenceDataStoreFactory.create(
+            scope = TestScope(testDispatcher),
+            produceFile = { File(tempFolder.newFolder(), "dmfs_prefs.preferences_pb") },
+        )
+        settingsRepository = DataStoreSettingsRepository(
+            preferencesDataStore = dataStore,
+            credentialStore = InMemoryCredentialStore(),
+            directoryDao = database.directoryDao(),
+            ioDispatcher = testDispatcher,
+        )
+        bridge = ContentResolverDmfsTasksBridge(context, testDispatcher)
+        coordinator = DefaultSyncCoordinator(
+            taskRepository = taskRepository,
+            settingsRepository = settingsRepository,
+            calDavClient = CalDavClient(ioDispatcher = testDispatcher),
+            dmfsTasksBridge = bridge,
+            ioDispatcher = testDispatcher,
+        )
+    }
+
+    @After
+    fun tearDown() {
+        database.close()
+    }
+
+    @Test
+    fun missingProvider_returnsProviderMissingAndNonRetryableFailure() = runTest(testDispatcher) {
+        settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+        assertThat(bridge.checkAvailability()).isEqualTo(DmfsAvailability.ProviderMissing)
+
+        val outcome = coordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
+        assertThat(outcome).isInstanceOf(SyncOutcome.Failure::class.java)
+        assertThat((outcome as SyncOutcome.Failure).retryable).isFalse()
+    }
+
+    @Test
+    fun permissionDeniedProvider_returnsPermissionDeniedGracefully() = runTest(testDispatcher) {
+        val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+            .create(DmfsTasksContract.AUTHORITY)
+            .get()
+        provider.denyRead = true
+
+        assertThat(bridge.checkAvailability()).isEqualTo(DmfsAvailability.PermissionDenied)
+
+        settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+        val outcome = coordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
+        assertThat(outcome).isInstanceOf(SyncOutcome.Failure::class.java)
+        assertThat((outcome as SyncOutcome.Failure).retryable).isFalse()
+    }
+
+    @Test
+    fun dmfsProvider_roundTripsFullVTodoFieldsAndSyncsCoordinator() = runTest(testDispatcher) {
+        val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+            .create(DmfsTasksContract.AUTHORITY)
+            .get()
+        val listId = provider.insertTaskList("Work Tasks")
+
+        settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+
+        val dtStart = Instant.parse("2026-12-05T09:00:00Z")
+        val due = Instant.parse("2026-12-05T17:00:00Z")
+        val local = TodoTask(
+            id = "dmfs-local-1",
+            uid = "uid-dmfs-1",
+            collectionId = ContentResolverDmfsTasksBridge.collectionIdForList(listId),
+            summary = "Prepare release",
+            description = "Verify DAVx5 bridge",
+            status = TaskStatus.IN_PROCESS,
+            priority = 1,
+            dtStart = dtStart,
+            due = due,
+            percentComplete = 50,
+            categories = listOf("Work", "Release"),
+            recurrenceRule = "FREQ=WEEKLY;INTERVAL=1",
+            parentUid = "uid-parent-0",
+            reminders = listOf(
+                TaskReminder(
+                    id = "rem-dmfs-1",
+                    offsetMinutes = -30,
+                    relation = ReminderRelation.START,
+                    action = ReminderAction.DISPLAY,
+                    description = "Soon",
+                ),
+            ),
+        )
+        taskRepository.upsertLocalTask(local)
+
+        val outcome = coordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
+        assertThat(outcome).isEqualTo(SyncOutcome.Success(syncedCollections = 1, pulledTasks = 1, pushedMutations = 1))
+
+        val synced = taskRepository.observeTasks(TaskFilter()).first().single()
+        assertThat(synced.summary).isEqualTo("Prepare release")
+        assertThat(synced.description).isEqualTo("Verify DAVx5 bridge")
+        assertThat(synced.status).isEqualTo(TaskStatus.IN_PROCESS)
+        assertThat(synced.priority).isEqualTo(1)
+        assertThat(synced.dtStart).isEqualTo(dtStart)
+        assertThat(synced.due).isEqualTo(due)
+        assertThat(synced.percentComplete).isEqualTo(50)
+        assertThat(synced.categories).containsExactly("Work", "Release")
+        assertThat(synced.recurrenceRule).isEqualTo("FREQ=WEEKLY;INTERVAL=1")
+        assertThat(synced.parentUid).isEqualTo("uid-parent-0")
+        assertThat(synced.reminders).isNotEmpty()
+    }
+
+    @Test
+    fun davx5SetupHelper_buildsExpectedExplicitLoginIntent() {
+        val intent = Davx5SetupHelper.buildLoginIntent(
+            serverUrl = " https://cloud.example.com/remote.php/dav ",
+            username = "alice",
+            password = "secret",
+        )
+        assertThat(intent.component?.packageName).isEqualTo("at.bitfire.davdroid")
+        assertThat(intent.component?.className).isEqualTo("at.bitfire.davdroid.ui.setup.LoginActivity")
+        assertThat(intent.getStringExtra("url")).isEqualTo("https://cloud.example.com/remote.php/dav")
+        assertThat(intent.getStringExtra("username")).isEqualTo("alice")
+        assertThat(intent.getStringExtra("password")).isEqualTo("secret")
+        assertThat(intent.flags and Intent.FLAG_ACTIVITY_NEW_TASK).isEqualTo(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+
+    @Test
+    fun dmfsProvider_migratesLocalTaskWithoutDuplication_andDoesNotDuplicateRemindersOnRoundTrip() =
+        runTest(testDispatcher) {
+            val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+                .create(DmfsTasksContract.AUTHORITY)
+                .get()
+            val listId = provider.insertTaskList("Personal")
+            val dmfsCollectionId = ContentResolverDmfsTasksBridge.collectionIdForList(listId)
+
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+
+            val dtStart = Instant.parse("2026-12-10T10:00:00Z")
+            val absTrigger = Instant.parse("2026-12-10T12:00:00Z")
+            taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "off-dmfs-1",
+                    uid = "uid-off-dmfs-1",
+                    collectionId = "local",
+                    summary = "Offline task with relative and absolute reminders",
+                    dtStart = dtStart,
+                    reminders = listOf(
+                        TaskReminder(
+                            id = "rel-1",
+                            offsetMinutes = -15,
+                            relation = ReminderRelation.START,
+                            action = ReminderAction.DISPLAY,
+                        ),
+                        TaskReminder(
+                            id = "abs-1",
+                            offsetMinutes = 0,
+                            relation = ReminderRelation.START,
+                            action = ReminderAction.AUDIO,
+                            triggerAt = absTrigger,
+                        ),
+                    ),
+                ),
+            )
+
+            val outcome = coordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
+            assertThat(outcome).isEqualTo(SyncOutcome.Success(syncedCollections = 1, pulledTasks = 1, pushedMutations = 1))
+
+            val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+            assertThat(allTasks).hasSize(1)
+            val synced = allTasks.single()
+            assertThat(synced.collectionId).isEqualTo(dmfsCollectionId)
+            assertThat(synced.reminders).hasSize(2)
+            assertThat(synced.reminders.count { it.triggerAt == null && it.offsetMinutes == -15 }).isEqualTo(1)
+            assertThat(synced.reminders.count { it.triggerAt == absTrigger && it.action == ReminderAction.AUDIO })
+                .isEqualTo(1)
+        }
+
+    @Test
+    fun softDeletedRowWithSameUid_doesNotBlockRecreateAndSync_andDeleteScopesByListId() =
+        runTest(testDispatcher) {
+            val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+                .create(DmfsTasksContract.AUTHORITY)
+                .get()
+            val list1 = provider.insertTaskList("List 1")
+            val list2 = provider.insertTaskList("List 2")
+            val col1 = ContentResolverDmfsTasksBridge.collectionIdForList(list1)
+            val col2 = ContentResolverDmfsTasksBridge.collectionIdForList(list2)
+
+            // Seed a soft-deleted row for uid-soft-1 in list1
+            provider.insertRawTask(
+                ContentValues().apply {
+                    put(DmfsTasksContract.Tasks.LIST_ID, list1)
+                    put(DmfsTasksContract.Tasks.UID, "uid-soft-1")
+                    put(DmfsTasksContract.Tasks.SYNC_ID, "uid-soft-1")
+                    put(DmfsTasksContract.Tasks.TITLE, "Previously deleted")
+                    put(DmfsTasksContract.Tasks.STATUS, DmfsTasksContract.STATUS_NEEDS_ACTION)
+                    put(DmfsTasksContract.Tasks.DELETED, 1)
+                },
+            )
+
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+
+            taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "recreate-soft-1",
+                    uid = "uid-soft-1",
+                    collectionId = col1,
+                    summary = "Recreated task",
+                ),
+            )
+
+            val outcome = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+            assertThat(outcome).isEqualTo(SyncOutcome.Success(syncedCollections = 2, pulledTasks = 1, pushedMutations = 1))
+
+            val tasksInRoom = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+            assertThat(tasksInRoom.map { it.uid }).containsExactly("uid-soft-1")
+            assertThat(tasksInRoom.single().summary).isEqualTo("Recreated task")
+            assertThat(tasksInRoom.single().syncState).isEqualTo(SyncState.SYNCED)
+
+            // Also verify deleteTask scopes by collectionId when two lists share a UID
+            provider.insertRawTask(
+                ContentValues().apply {
+                    put(DmfsTasksContract.Tasks.LIST_ID, list2)
+                    put(DmfsTasksContract.Tasks.UID, "uid-soft-1")
+                    put(DmfsTasksContract.Tasks.SYNC_ID, "uid-soft-1")
+                    put(DmfsTasksContract.Tasks.TITLE, "Same UID in list 2")
+                    put(DmfsTasksContract.Tasks.STATUS, DmfsTasksContract.STATUS_NEEDS_ACTION)
+                },
+            )
+            assertThat(bridge.deleteTask("uid-soft-1", col2)).isTrue()
+            val activeList1Rows = provider.allTaskRows()
+                .filter { (it[DmfsTasksContract.Tasks.DELETED] as? Int ?: 0) == 0 }
+            assertThat(activeList1Rows).hasSize(1)
+            assertThat(activeList1Rows.single()[DmfsTasksContract.Tasks.LIST_ID]).isEqualTo(list1)
+        }
+
+    @Test
+    fun completedTaskWithPropertyAndAlarmRow_deduplicatesReminder_andIgnoresOrphanedAlarmRow() =
+        runTest(testDispatcher) {
+            val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+                .create(DmfsTasksContract.AUTHORITY)
+                .get()
+            val listId = provider.insertTaskList("Tasks")
+
+            val dtStart = Instant.parse("2026-12-10T10:00:00Z")
+            val triggerTime = dtStart.minusSeconds(15 * 60L)
+            val taskRowId = provider.insertRawTask(
+                ContentValues().apply {
+                    put(DmfsTasksContract.Tasks.LIST_ID, listId)
+                    put(DmfsTasksContract.Tasks.UID, "uid-completed-alarm")
+                    put(DmfsTasksContract.Tasks.TITLE, "Completed with alarm")
+                    put(DmfsTasksContract.Tasks.STATUS, DmfsTasksContract.STATUS_COMPLETED)
+                    put(DmfsTasksContract.Tasks.DTSTART, dtStart.toEpochMilli())
+                    put(DmfsTasksContract.Tasks.COMPLETED, Instant.parse("2026-12-10T11:00:00Z").toEpochMilli())
+                },
+            )
+            provider.insertRawProperty(
+                ContentValues().apply {
+                    put(DmfsTasksContract.Properties.TASK_ID, taskRowId)
+                    put(DmfsTasksContract.Properties.MIMETYPE, DmfsTasksContract.Properties.MIMETYPE_ALARM)
+                    put(DmfsTasksContract.Properties.DATA0, -15)
+                    put(DmfsTasksContract.Properties.DATA1, 0)
+                    put(DmfsTasksContract.Properties.DATA2, "Reminder")
+                    put(DmfsTasksContract.Properties.DATA3, 0)
+                },
+            )
+            provider.insertRawAlarm(
+                ContentValues().apply {
+                    put(DmfsTasksContract.Alarms.TASK_ID, taskRowId)
+                    put(DmfsTasksContract.Alarms.ALARM_TIME, triggerTime.toEpochMilli())
+                    put(DmfsTasksContract.Alarms.DESCRIPTION, "Reminder")
+                    put(DmfsTasksContract.Alarms.ACTION, 0)
+                },
+            )
+            // Orphaned alarm for non-existent/deleted task row
+            provider.insertRawAlarm(
+                ContentValues().apply {
+                    put(DmfsTasksContract.Alarms.TASK_ID, 99999L)
+                    put(DmfsTasksContract.Alarms.ALARM_TIME, triggerTime.toEpochMilli())
+                    put(DmfsTasksContract.Alarms.DESCRIPTION, "Orphan")
+                    put(DmfsTasksContract.Alarms.ACTION, 0)
+                },
+            )
+
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+            val outcome = coordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
+            assertThat(outcome).isEqualTo(SyncOutcome.Success(syncedCollections = 1, pulledTasks = 1, pushedMutations = 0))
+
+            val pulled = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first().single()
+            assertThat(pulled.status).isEqualTo(TaskStatus.COMPLETED)
+            assertThat(pulled.reminders).hasSize(1)
+            assertThat(pulled.reminders.single().offsetMinutes).isEqualTo(-15)
+        }
+
+    @Test
+    fun removedOrDisabledTaskList_prunesStaleDmfsTasksWhilePreservingLocalAndCalDavTasks() =
+        runTest(testDispatcher) {
+            val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+                .create(DmfsTasksContract.AUTHORITY)
+                .get()
+            val list1 = provider.insertTaskList("Enabled List")
+            val list2 = provider.insertTaskList("To Disable")
+            val list3 = provider.insertTaskList("To Remove")
+            val col1 = ContentResolverDmfsTasksBridge.collectionIdForList(list1)
+            val col2 = ContentResolverDmfsTasksBridge.collectionIdForList(list2)
+            val col3 = ContentResolverDmfsTasksBridge.collectionIdForList(list3)
+
+            fun seedProviderTask(listId: Long, uid: String, title: String) {
+                provider.insertRawTask(
+                    ContentValues().apply {
+                        put(DmfsTasksContract.Tasks.LIST_ID, listId)
+                        put(DmfsTasksContract.Tasks.UID, uid)
+                        put(DmfsTasksContract.Tasks.TITLE, title)
+                        put(DmfsTasksContract.Tasks.STATUS, DmfsTasksContract.STATUS_NEEDS_ACTION)
+                    },
+                )
+            }
+            seedProviderTask(list1, "uid-l1", "Task L1")
+            seedProviderTask(list2, "uid-l2", "Task L2")
+            seedProviderTask(list3, "uid-l3", "Task L3")
+
+            // Seed unrelated local & Direct CalDAV tasks that must NEVER be pruned by DAVx5 sync
+            taskRepository.applyRemoteSyncResult(
+                collectionId = "local",
+                remoteTasks = listOf(
+                    TodoTask(id = "keep-local", uid = "uid-keep-local", collectionId = "local", summary = "Keep Local"),
+                ),
+            )
+            taskRepository.applyRemoteSyncResult(
+                collectionId = "https://dav.example.com/tasks/",
+                remoteTasks = listOf(
+                    TodoTask(
+                        id = "keep-caldav",
+                        uid = "uid-keep-caldav",
+                        collectionId = "https://dav.example.com/tasks/",
+                        summary = "Keep CalDAV",
+                    ),
+                ),
+            )
+
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+            val firstOutcome = coordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
+            assertThat(firstOutcome).isEqualTo(
+                SyncOutcome.Success(syncedCollections = 3, pulledTasks = 3, pushedMutations = 0),
+            )
+
+            // Disable list2 (sync_enabled = 0) and remove list3 completely
+            provider.setListSyncEnabled(list2, enabled = false)
+            provider.removeList(list3)
+
+            // fetchAllTasks still reports list2 in taskLists for UI setup, but excludes it from tasksByCollectionId
+            val fetchAfterDisable = bridge.fetchAllTasks()
+            assertThat(fetchAfterDisable.taskLists.map { it.id }).containsExactly(list1, list2)
+            assertThat(fetchAfterDisable.tasksByCollectionId.keys).containsExactly(col1)
+            assertThat(bridge.resolveTargetCollectionId(col2)).isEqualTo(col1)
+
+            val secondOutcome = coordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
+            assertThat(secondOutcome).isEqualTo(
+                SyncOutcome.Success(syncedCollections = 1, pulledTasks = 1, pushedMutations = 0),
+            )
+
+            val remaining = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+            assertThat(remaining.map { it.collectionId to it.uid }).containsExactly(
+                col1 to "uid-l1",
+                "local" to "uid-keep-local",
+                "https://dav.example.com/tasks/" to "uid-keep-caldav",
+            )
+            assertThat(remaining.none { it.collectionId == col2 || it.collectionId == col3 }).isTrue()
+        }
+
+    @Test
+    fun syncDavx5Provider_pendingCreateDeletedDuringInFlightUpsert_deletesFromProviderBeforeFetch() =
+        runTest(testDispatcher) {
+            val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+                .create(DmfsTasksContract.AUTHORITY)
+                .get()
+            val listId = provider.insertTaskList("Tasks")
+            val dmfsColId = ContentResolverDmfsTasksBridge.collectionIdForList(listId)
+
+            val task = taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "dmfs-race-del",
+                    uid = "uid-dmfs-race-del",
+                    collectionId = dmfsColId,
+                    summary = "Transient DAVx5 task",
+                    updatedAt = Instant.parse("2026-12-10T10:00:00Z"),
+                ),
+            )
+
+            val racingBridge = object : DmfsTasksBridge by bridge {
+                override suspend fun upsertTask(task: TodoTask): String? {
+                    val rowId = bridge.upsertTask(task)
+                    // Simulate user deleting the PENDING_CREATE task while upsertTask was in-flight
+                    taskRepository.deleteLocalTask(task.id)
+                    return rowId
+                }
+            }
+            val racingCoordinator = DefaultSyncCoordinator(
+                taskRepository = taskRepository,
+                settingsRepository = settingsRepository,
+                calDavClient = CalDavClient(ioDispatcher = testDispatcher),
+                dmfsTasksBridge = racingBridge,
+                ioDispatcher = testDispatcher,
+            )
+
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+            val outcome = racingCoordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+            assertThat(outcome).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(taskRepository.getTask(task.id)).isNull()
+            assertThat(taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()).isEmpty()
+            assertThat(provider.allTaskRows()).isEmpty()
+        }
+
+    @Test
+    fun syncDavx5Provider_pendingCreateDeletedDuringInFlightUpsert_cleanupDeleteThrowsOnSync1_retriesAndDeletesOnSync2() =
+        runTest(testDispatcher) {
+            val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+                .create(DmfsTasksContract.AUTHORITY)
+                .get()
+            val listId = provider.insertTaskList("Tasks")
+            val dmfsColId = ContentResolverDmfsTasksBridge.collectionIdForList(listId)
+
+            val task = taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "dmfs-ghost",
+                    uid = "u-dmfs-ghost",
+                    collectionId = dmfsColId,
+                    summary = "Transient DAVx5 ghost",
+                    updatedAt = Instant.parse("2026-12-10T10:00:00Z"),
+                ),
+            )
+
+            var throwOnDelete = true
+            val racingBridge = object : DmfsTasksBridge by bridge {
+                override suspend fun upsertTask(task: TodoTask): String? {
+                    val rowId = bridge.upsertTask(task)
+                    taskRepository.deleteLocalTask(task.id)
+                    return rowId
+                }
+
+                override suspend fun deleteTask(taskUid: String, collectionId: String): Boolean {
+                    if (throwOnDelete) {
+                        throw IllegalStateException("Transient provider delete failure")
+                    }
+                    return bridge.deleteTask(taskUid, collectionId)
+                }
+            }
+            val racingCoordinator = DefaultSyncCoordinator(
+                taskRepository = taskRepository,
+                settingsRepository = settingsRepository,
+                calDavClient = CalDavClient(ioDispatcher = testDispatcher),
+                dmfsTasksBridge = racingBridge,
+                ioDispatcher = testDispatcher,
+            )
+
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+
+            // Sync #1: cleanup delete throws -> retryable failure, hidden PENDING_DELETE tombstone queued
+            val firstOutcome = racingCoordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+            assertThat(firstOutcome).isInstanceOf(SyncOutcome.Failure::class.java)
+            assertThat((firstOutcome as SyncOutcome.Failure).retryable).isTrue()
+            assertThat(taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first().map { it.uid })
+                .doesNotContain("u-dmfs-ghost")
+            assertThat(taskRepository.getPendingOperations().single().operation).isEqualTo(MutationOperation.DELETE)
+
+            // Sync #2: delete succeeds -> task remains absent everywhere
+            throwOnDelete = false
+            val secondOutcome = racingCoordinator.syncNow(SyncTrigger.PERIODIC)
+            assertThat(secondOutcome).isEqualTo(
+                SyncOutcome.Success(syncedCollections = 1, pulledTasks = 0, pushedMutations = 1),
+            )
+            assertThat(taskRepository.getTask("dmfs-ghost")).isNull()
+            assertThat(taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()).isEmpty()
+            assertThat(taskRepository.getPendingOperations()).isEmpty()
+            assertThat(provider.allTaskRows()).isEmpty()
+        }
+
+    class TestDmfsProvider : ContentProvider() {
+        var denyRead = false
+        private val seq = AtomicLong(1L)
+        private val lists = CopyOnWriteArrayList<MutableMap<String, Any?>>()
+        private val tasks = CopyOnWriteArrayList<MutableMap<String, Any?>>()
+        private val alarms = CopyOnWriteArrayList<MutableMap<String, Any?>>()
+        private val props = CopyOnWriteArrayList<MutableMap<String, Any?>>()
+
+        private val matcher = UriMatcher(UriMatcher.NO_MATCH).apply {
+            addURI(DmfsTasksContract.AUTHORITY, "tasklists", 1)
+            addURI(DmfsTasksContract.AUTHORITY, "tasks", 2)
+            addURI(DmfsTasksContract.AUTHORITY, "tasks/#", 3)
+            addURI(DmfsTasksContract.AUTHORITY, "alarms", 4)
+            addURI(DmfsTasksContract.AUTHORITY, "alarms/#", 5)
+            addURI(DmfsTasksContract.AUTHORITY, "properties", 6)
+            addURI(DmfsTasksContract.AUTHORITY, "properties/#", 7)
+        }
+
+        fun insertTaskList(name: String, syncEnabled: Int = 1): Long {
+            val id = seq.getAndIncrement()
+            lists += linkedMapOf(
+                "_id" to id,
+                "list_name" to name,
+                "account_name" to "alice@example.com",
+                "account_type" to "at.bitfire.davdroid",
+                "sync_enabled" to syncEnabled,
+            )
+            return id
+        }
+
+        fun setListSyncEnabled(listId: Long, enabled: Boolean) {
+            lists.firstOrNull { it["_id"] == listId }?.set("sync_enabled", if (enabled) 1 else 0)
+        }
+
+        fun removeList(listId: Long) {
+            lists.removeAll { it["_id"] == listId }
+            tasks.removeAll { it[DmfsTasksContract.Tasks.LIST_ID] == listId }
+        }
+
+        fun insertRawTask(values: ContentValues): Long = ContentUris.parseId(insert(DmfsTasksContract.TASKS_URI, values)!!)
+
+        fun insertRawProperty(values: ContentValues): Long =
+            ContentUris.parseId(insert(DmfsTasksContract.PROPERTIES_URI, values)!!)
+
+        fun insertRawAlarm(values: ContentValues): Long =
+            ContentUris.parseId(insert(DmfsTasksContract.ALARMS_URI, values)!!)
+
+        fun allTaskRows(): List<Map<String, Any?>> = tasks.map { it.toMap() }
+
+        override fun onCreate(): Boolean = true
+
+        override fun query(
+            uri: Uri,
+            projection: Array<out String>?,
+            selection: String?,
+            selectionArgs: Array<out String>?,
+            sortOrder: String?,
+        ): Cursor? {
+            if (denyRead) throw SecurityException("READ_TASKS denied")
+            val (table, id) = resolve(uri) ?: return null
+            val rows = if (id == null) table else table.filter { it["_id"] == id }
+            val cols = projection?.toList()
+                ?: rows.flatMap { it.keys }.distinct().ifEmpty { listOf("_id") }
+            val cursor = MatrixCursor(cols.toTypedArray())
+            rows.forEach { row -> cursor.addRow(cols.map { row[it] }.toTypedArray()) }
+            return cursor
+        }
+
+        override fun insert(uri: Uri, values: ContentValues?): Uri? {
+            val (table, _) = resolve(uri) ?: return null
+            val id = seq.getAndIncrement()
+            val row = linkedMapOf<String, Any?>("_id" to id)
+            values?.valueSet()?.forEach { row[it.key] = it.value }
+            table += row
+            return ContentUris.withAppendedId(uri, id)
+        }
+
+        override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int {
+            val (table, id) = resolve(uri) ?: return 0
+            var count = 0
+            table.filter { id == null || it["_id"] == id }.forEach { row ->
+                values?.valueSet()?.forEach { row[it.key] = it.value }
+                count++
+            }
+            return count
+        }
+
+        override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int {
+            val (table, id) = resolve(uri) ?: return 0
+            if (id == null) {
+                val c = table.size
+                table.clear()
+                return c
+            }
+            return if (table.removeAll { it["_id"] == id }) 1 else 0
+        }
+
+        override fun getType(uri: Uri): String? = null
+
+        private fun resolve(uri: Uri): Pair<CopyOnWriteArrayList<MutableMap<String, Any?>>, Long?>? =
+            when (matcher.match(uri)) {
+                1 -> lists to null
+                2 -> tasks to null
+                3 -> tasks to ContentUris.parseId(uri)
+                4 -> alarms to null
+                5 -> alarms to ContentUris.parseId(uri)
+                6 -> props to null
+                7 -> props to ContentUris.parseId(uri)
+                else -> null
+            }
+    }
+}

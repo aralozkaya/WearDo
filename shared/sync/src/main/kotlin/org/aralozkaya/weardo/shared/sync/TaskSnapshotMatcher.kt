@@ -1,0 +1,42 @@
+package org.aralozkaya.weardo.shared.sync
+
+import org.aralozkaya.weardo.shared.model.TaskReminder
+import org.aralozkaya.weardo.shared.model.TodoTask
+import java.time.Instant
+import java.time.temporal.ChronoUnit
+
+/**
+ * Pure-Kotlin comparison helpers for matching local/pending tasks against Companion snapshots.
+ */
+object TaskSnapshotMatcher {
+
+    fun isTaskReflectedInSnapshot(
+        localOrPayload: TodoTask?,
+        remoteTask: TodoTask,
+    ): Boolean {
+        if (localOrPayload == null) return true
+        return remoteTask.summary == localOrPayload.summary &&
+            remoteTask.description == localOrPayload.description &&
+            remoteTask.status == localOrPayload.status &&
+            remoteTask.priority == localOrPayload.priority &&
+            remoteTask.due.truncateToSeconds() == localOrPayload.due.truncateToSeconds() &&
+            remoteTask.dtStart.truncateToSeconds() == localOrPayload.dtStart.truncateToSeconds() &&
+            remoteTask.completedAt.truncateToSeconds() == localOrPayload.completedAt.truncateToSeconds() &&
+            remoteTask.percentComplete == localOrPayload.percentComplete &&
+            remoteTask.categories == localOrPayload.categories &&
+            remoteTask.recurrenceRule == localOrPayload.recurrenceRule &&
+            remoteTask.exDates.map { it.truncatedTo(ChronoUnit.SECONDS) } ==
+            localOrPayload.exDates.map { it.truncatedTo(ChronoUnit.SECONDS) } &&
+            remoteTask.rDates.map { it.truncatedTo(ChronoUnit.SECONDS) } ==
+            localOrPayload.rDates.map { it.truncatedTo(ChronoUnit.SECONDS) } &&
+            remoteTask.parentUid == localOrPayload.parentUid &&
+            normalizedReminderKeys(remoteTask.reminders) == normalizedReminderKeys(localOrPayload.reminders)
+    }
+
+    private fun Instant?.truncateToSeconds(): Instant? = this?.truncatedTo(ChronoUnit.SECONDS)
+
+    private fun normalizedReminderKeys(reminders: List<TaskReminder>): List<String> =
+        reminders.map {
+            "${it.offsetMinutes}|${it.relation.name}|${it.action.name}|${it.triggerAt.truncateToSeconds()?.toEpochMilli()}"
+        }.sorted()
+}

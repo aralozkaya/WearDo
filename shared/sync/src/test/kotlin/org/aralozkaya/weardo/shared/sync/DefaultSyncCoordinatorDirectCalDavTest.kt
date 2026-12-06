@@ -1,0 +1,1604 @@
+package org.aralozkaya.weardo.shared.sync
+
+import android.content.Context
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.google.common.truth.Truth.assertThat
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
+import mockwebserver3.Dispatcher
+import mockwebserver3.MockResponse
+import mockwebserver3.RecordedRequest
+import mockwebserver3.junit4.MockWebServerRule
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import org.aralozkaya.weardo.shared.caldav.CalDavClient
+import org.aralozkaya.weardo.shared.caldav.IcsCodec
+import org.aralozkaya.weardo.shared.data.db.MutationOperation
+import org.aralozkaya.weardo.shared.data.db.WearDoDatabase
+import org.aralozkaya.weardo.shared.data.repository.DataStoreSettingsRepository
+import org.aralozkaya.weardo.shared.data.repository.InMemoryCredentialStore
+import org.aralozkaya.weardo.shared.data.repository.RoomTaskRepository
+import org.aralozkaya.weardo.shared.model.SyncMode
+import org.aralozkaya.weardo.shared.model.SyncState
+import org.aralozkaya.weardo.shared.model.TaskFilter
+import org.aralozkaya.weardo.shared.model.TaskReminder
+import org.aralozkaya.weardo.shared.model.TaskStatus
+import org.aralozkaya.weardo.shared.model.TodoTask
+import org.junit.After
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.File
+import java.time.Instant
+
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [37])
+class DefaultSyncCoordinatorDirectCalDavTest {
+
+    @get:Rule
+    val serverRule = MockWebServerRule()
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private val testDispatcher = UnconfinedTestDispatcher()
+    private lateinit var database: WearDoDatabase
+    private lateinit var taskRepository: RoomTaskRepository
+    private lateinit var settingsRepository: DataStoreSettingsRepository
+    private lateinit var calDavClient: CalDavClient
+    private lateinit var coordinator: DefaultSyncCoordinator
+
+    @Before
+    fun setUp() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        database = Room.inMemoryDatabaseBuilder(context, WearDoDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        taskRepository = RoomTaskRepository(database, testDispatcher)
+        val dataStore = PreferenceDataStoreFactory.create(
+            scope = TestScope(testDispatcher),
+            produceFile = { File(tempFolder.newFolder(), "sync_prefs.preferences_pb") },
+        )
+        settingsRepository = DataStoreSettingsRepository(
+            preferencesDataStore = dataStore,
+            credentialStore = InMemoryCredentialStore(),
+            directoryDao = database.directoryDao(),
+            ioDispatcher = testDispatcher,
+        )
+        calDavClient = CalDavClient(ioDispatcher = testDispatcher)
+        coordinator = DefaultSyncCoordinator(
+            taskRepository = taskRepository,
+            settingsRepository = settingsRepository,
+            calDavClient = calDavClient,
+            ioDispatcher = testDispatcher,
+        )
+    }
+
+    @After
+    fun tearDown() {
+        database.close()
+    }
+
+    @Test
+    fun localOnly_returnsZeroCountsAndMakesNoHttpRequests() = runTest(testDispatcher) {
+        val outcome = coordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
+        assertThat(outcome).isEqualTo(SyncOutcome.Success(0, 0, 0))
+        assertThat(serverRule.server.requestCount).isEqualTo(0)
+    }
+
+    @Test
+    fun directCalDav_discoversVTodoDirectories_handlesEmptyTodoCollection_andRoundTripsMutations() =
+        runTest(testDispatcher) {
+            val server = serverRule.server
+            val baseUrl = server.url("/dav/").toString()
+            val mixedColUrl = server.url("/dav/calendars/alice/mixed/").toString()
+            val emptyTodoColUrl = server.url("/dav/calendars/alice/empty-tasks/").toString()
+
+            settingsRepository.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = baseUrl,
+                    username = "alice",
+                    password = "secret",
+                    selectedCollectionUrls = emptyList(),
+                )
+            }
+
+            // Local task created before first sync
+            val localTask = taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "local-1",
+                    uid = "uid-local-1",
+                    collectionId = mixedColUrl,
+                    summary = "Buy milk",
+                    priority = 2,
+                    updatedAt = Instant.parse("2026-12-01T10:00:00Z"),
+                ),
+            )
+
+            // 1. PROPFIND Depth:0 on /dav/
+            server.enqueue(
+                MockResponse.Builder().code(207).body(
+                    """
+                    <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+                      <D:response>
+                        <D:href>/dav/</D:href>
+                        <D:propstat>
+                          <D:prop><C:calendar-home-set><D:href>/dav/calendars/alice/</D:href></C:calendar-home-set></D:prop>
+                          <D:status>HTTP/1.1 200 OK</D:status>
+                        </D:propstat>
+                      </D:response>
+                    </D:multistatus>
+                    """.trimIndent(),
+                ).build(),
+            )
+            // 2. PROPFIND Depth:1 on /dav/calendars/alice/ -> events-only (excluded), mixed VEVENT+VTODO, empty VTODO
+            server.enqueue(
+                MockResponse.Builder().code(207).body(
+                    """
+                    <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+                      <D:response>
+                        <D:href>/dav/calendars/alice/events/</D:href>
+                        <D:propstat>
+                          <D:prop>
+                            <D:resourcetype><D:collection/><C:calendar/></D:resourcetype>
+                            <D:displayname>Events Only</D:displayname>
+                            <C:supported-calendar-component-set><C:comp name="VEVENT"/></C:supported-calendar-component-set>
+                          </D:prop>
+                          <D:status>HTTP/1.1 200 OK</D:status>
+                        </D:propstat>
+                      </D:response>
+                      <D:response>
+                        <D:href>/dav/calendars/alice/mixed/</D:href>
+                        <D:propstat>
+                          <D:prop>
+                            <D:resourcetype><D:collection/><C:calendar/></D:resourcetype>
+                            <D:displayname>Mixed</D:displayname>
+                            <C:supported-calendar-component-set><C:comp name="VEVENT"/><C:comp name="VTODO"/></C:supported-calendar-component-set>
+                          </D:prop>
+                          <D:status>HTTP/1.1 200 OK</D:status>
+                        </D:propstat>
+                      </D:response>
+                      <D:response>
+                        <D:href>/dav/calendars/alice/empty-tasks/</D:href>
+                        <D:propstat>
+                          <D:prop>
+                            <D:resourcetype><D:collection/><C:calendar/></D:resourcetype>
+                            <D:displayname>Empty Tasks</D:displayname>
+                            <C:supported-calendar-component-set><C:comp name="VTODO"/></C:supported-calendar-component-set>
+                          </D:prop>
+                          <D:status>HTTP/1.1 200 OK</D:status>
+                        </D:propstat>
+                      </D:response>
+                    </D:multistatus>
+                    """.trimIndent(),
+                ).build(),
+            )
+            // 3. PUT for localTask
+            server.enqueue(MockResponse.Builder().code(201).addHeader("ETag", "\"etag-created-1\"").build())
+            // 4. REPORT on mixedColUrl -> returns localTask + remoteTask
+            val remoteTaskIcs = IcsCodec.exportTasks(
+                listOf(
+                    TodoTask(
+                        id = "uid-remote-2",
+                        uid = "uid-remote-2",
+                        collectionId = mixedColUrl,
+                        summary = "Server task",
+                        status = TaskStatus.IN_PROCESS,
+                        percentComplete = 40,
+                        updatedAt = Instant.parse("2026-12-01T11:00:00Z"),
+                    ),
+                ),
+            )
+            val pushedTaskIcs = IcsCodec.exportTasks(listOf(localTask))
+            server.enqueue(
+                MockResponse.Builder().code(207).body(
+                    """
+                    <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+                      <D:response>
+                        <D:href>/dav/calendars/alice/mixed/uid-local-1.ics</D:href>
+                        <D:propstat>
+                          <D:prop><D:getetag>"etag-created-1"</D:getetag><C:calendar-data><![CDATA[$pushedTaskIcs]]></C:calendar-data></D:prop>
+                          <D:status>HTTP/1.1 200 OK</D:status>
+                        </D:propstat>
+                      </D:response>
+                      <D:response>
+                        <D:href>/dav/calendars/alice/mixed/uid-remote-2.ics</D:href>
+                        <D:propstat>
+                          <D:prop><D:getetag>"etag-remote-2"</D:getetag><C:calendar-data><![CDATA[$remoteTaskIcs]]></C:calendar-data></D:prop>
+                          <D:status>HTTP/1.1 200 OK</D:status>
+                        </D:propstat>
+                      </D:response>
+                    </D:multistatus>
+                    """.trimIndent(),
+                ).build(),
+            )
+            // 5. REPORT on emptyTodoColUrl -> empty multistatus (only VEVENTs on server, 0 VTODOs)
+            server.enqueue(
+                MockResponse.Builder().code(207).body(
+                    """<D:multistatus xmlns:D="DAV:"/>""",
+                ).build(),
+            )
+
+            val outcome = coordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
+            assertThat(outcome).isEqualTo(
+                SyncOutcome.Success(syncedCollections = 2, pulledTasks = 2, pushedMutations = 1),
+            )
+
+            val storedDirs = settingsRepository.observeDirectories().first()
+            assertThat(storedDirs.map { it.url }).containsExactly(mixedColUrl, emptyTodoColUrl)
+
+            val tasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+            assertThat(tasks).hasSize(2)
+            val syncedLocal = tasks.first { it.uid == "uid-local-1" }
+            assertThat(syncedLocal.syncState).isEqualTo(SyncState.SYNCED)
+            assertThat(syncedLocal.etag).isEqualTo("\"etag-created-1\"")
+
+            val putReq = (0 until server.requestCount)
+                .map { server.takeRequest() }
+                .first { it.method == "PUT" }
+            assertThat(putReq.headers["If-None-Match"]).isEqualTo("*")
+        }
+
+    @Test
+    fun directCalDav_http412MarksConflictWithoutOverwritingLocalEdits() = runTest(testDispatcher) {
+        val server = serverRule.server
+        val colUrl = server.url("/dav/calendars/alice/tasks/").toString()
+
+        settingsRepository.updateSyncConfig {
+            it.copy(
+                mode = SyncMode.DIRECT_CALDAV,
+                serverUrl = server.url("/dav/").toString(),
+                username = "alice",
+                password = "secret",
+                selectedCollectionUrls = listOf(colUrl),
+            )
+        }
+
+        // Seed synced task then update locally
+        taskRepository.applyRemoteSyncResult(
+            collectionId = colUrl,
+            remoteTasks = listOf(
+                TodoTask(
+                    id = "c1",
+                    uid = "uid-c1",
+                    collectionId = colUrl,
+                    summary = "Original",
+                    etag = "\"etag-1\"",
+                    remoteHref = "${colUrl}uid-c1.ics",
+                    syncState = SyncState.SYNCED,
+                ),
+            ),
+        )
+        taskRepository.upsertLocalTask(
+            taskRepository.getTask("c1")!!.copy(summary = "Local edited version"),
+        )
+
+        // PUT -> 412 Precondition Failed
+        server.enqueue(MockResponse.Builder().code(412).build())
+        // REPORT -> server still has "Server newer version" with etag-2
+        val serverVersionIcs = IcsCodec.exportTasks(
+            listOf(
+                TodoTask(
+                    id = "c1",
+                    uid = "uid-c1",
+                    collectionId = colUrl,
+                    summary = "Server newer version",
+                    etag = "\"etag-2\"",
+                ),
+            ),
+        )
+        server.enqueue(
+            MockResponse.Builder().code(207).body(
+                """
+                <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+                  <D:response>
+                    <D:href>/dav/calendars/alice/tasks/uid-c1.ics</D:href>
+                    <D:propstat>
+                      <D:prop><D:getetag>"etag-2"</D:getetag><C:calendar-data><![CDATA[$serverVersionIcs]]></C:calendar-data></D:prop>
+                      <D:status>HTTP/1.1 200 OK</D:status>
+                    </D:propstat>
+                  </D:response>
+                </D:multistatus>
+                """.trimIndent(),
+            ).build(),
+        )
+
+        val outcome = coordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
+        assertThat(outcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+        assertThat((outcome as SyncOutcome.PartialConflict).conflictCount).isEqualTo(1)
+
+        val localAfter = taskRepository.getTask("c1")!!
+        assertThat(localAfter.syncState).isEqualTo(SyncState.CONFLICT)
+        assertThat(localAfter.summary).isEqualTo("Local edited version")
+    }
+
+    @Test
+    fun directCalDav_401ReturnsNonRetryableFailure_and503ReturnsRetryableFailure() = runTest(testDispatcher) {
+        val server = serverRule.server
+        val colUrl = server.url("/dav/calendars/alice/tasks/").toString()
+
+        settingsRepository.updateSyncConfig {
+            it.copy(
+                mode = SyncMode.DIRECT_CALDAV,
+                serverUrl = server.url("/dav/").toString(),
+                username = "alice",
+                password = "bad",
+                selectedCollectionUrls = listOf(colUrl),
+            )
+        }
+
+        taskRepository.upsertLocalTask(
+            TodoTask(
+                id = "t-err",
+                uid = "uid-err",
+                collectionId = colUrl,
+                summary = "Retry test",
+            ),
+        )
+
+        // 1. 401 -> non-retryable
+        server.enqueue(MockResponse.Builder().code(401).build())
+        val authFailure = coordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
+        assertThat(authFailure).isInstanceOf(SyncOutcome.Failure::class.java)
+        assertThat((authFailure as SyncOutcome.Failure).retryable).isFalse()
+
+        // 2. 503 -> retryable + increments retryCount
+        server.enqueue(MockResponse.Builder().code(503).build())
+        val transientFailure = coordinator.syncNow(SyncTrigger.PERIODIC)
+        assertThat(transientFailure).isInstanceOf(SyncOutcome.Failure::class.java)
+        assertThat((transientFailure as SyncOutcome.Failure).retryable).isTrue()
+        assertThat(taskRepository.getPendingOperations().single().retryCount).isEqualTo(1)
+    }
+
+    @Test
+    fun directCalDav_deleteSyncedTaskSendsIfMatchAndClearsTombstone() = runTest(testDispatcher) {
+        val server = serverRule.server
+        val colUrl = server.url("/dav/calendars/alice/tasks/").toString()
+        settingsRepository.updateSyncConfig {
+            it.copy(
+                mode = SyncMode.DIRECT_CALDAV,
+                serverUrl = server.url("/dav/").toString(),
+                username = "alice",
+                password = "secret",
+                selectedCollectionUrls = listOf(colUrl),
+            )
+        }
+
+        taskRepository.applyRemoteSyncResult(
+            collectionId = colUrl,
+            remoteTasks = listOf(
+                TodoTask(
+                    id = "del-1",
+                    uid = "uid-del-1",
+                    collectionId = colUrl,
+                    summary = "Delete me",
+                    etag = "\"etag-del\"",
+                    remoteHref = "${colUrl}uid-del-1.ics",
+                ),
+            ),
+        )
+        taskRepository.deleteLocalTask("del-1")
+
+        server.enqueue(MockResponse.Builder().code(204).build())
+        server.enqueue(MockResponse.Builder().code(207).body("""<D:multistatus xmlns:D="DAV:"/>""").build())
+
+        val outcome = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+        assertThat(outcome).isEqualTo(SyncOutcome.Success(1, 0, 1))
+        assertThat(taskRepository.getTask("del-1")).isNull()
+        assertThat(taskRepository.getPendingOperations()).isEmpty()
+
+        val deleteReq = server.takeRequest()
+        assertThat(deleteReq.method).isEqualTo("DELETE")
+        assertThat(deleteReq.headers["If-Match"]).isEqualTo("\"etag-del\"")
+    }
+
+    @Test
+    fun directCalDav_migratesOfflineLocalAndImportedTasksWithoutDuplication() = runTest(testDispatcher) {
+        val server = serverRule.server
+        val colUrl = server.url("/dav/calendars/alice/tasks/").toString()
+        settingsRepository.updateSyncConfig {
+            it.copy(
+                mode = SyncMode.DIRECT_CALDAV,
+                serverUrl = server.url("/dav/").toString(),
+                username = "alice",
+                password = "secret",
+                selectedCollectionUrls = listOf(colUrl),
+            )
+        }
+
+        val offlineTask = taskRepository.upsertLocalTask(
+            TodoTask(
+                id = "off-1",
+                uid = "uid-off-1",
+                collectionId = "local",
+                summary = "Offline created",
+                reminders = listOf(TaskReminder(id = "rem-off-1", offsetMinutes = -15)),
+            ),
+        )
+        taskRepository.importTasks(
+            tasks = listOf(
+                TodoTask(
+                    id = "uid-imp-1",
+                    uid = "uid-imp-1",
+                    collectionId = "local",
+                    summary = "ICS imported",
+                ),
+            ),
+            collectionId = "local",
+        )
+
+        server.enqueue(MockResponse.Builder().code(201).addHeader("ETag", "\"etag-off\"").build())
+        server.enqueue(MockResponse.Builder().code(201).addHeader("ETag", "\"etag-imp\"").build())
+        val offIcs = IcsCodec.exportTasks(listOf(offlineTask.copy(collectionId = colUrl)))
+        val impIcs = IcsCodec.exportTasks(
+            listOf(
+                TodoTask(
+                    id = "uid-imp-1",
+                    uid = "uid-imp-1",
+                    collectionId = colUrl,
+                    summary = "ICS imported",
+                ),
+            ),
+        )
+        server.enqueue(
+            MockResponse.Builder().code(207).body(
+                """
+                <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+                  <D:response>
+                    <D:href>/dav/calendars/alice/tasks/uid-off-1.ics</D:href>
+                    <D:propstat>
+                      <D:prop><D:getetag>"etag-off"</D:getetag><C:calendar-data><![CDATA[$offIcs]]></C:calendar-data></D:prop>
+                      <D:status>HTTP/1.1 200 OK</D:status>
+                    </D:propstat>
+                  </D:response>
+                  <D:response>
+                    <D:href>/dav/calendars/alice/tasks/uid-imp-1.ics</D:href>
+                    <D:propstat>
+                      <D:prop><D:getetag>"etag-imp"</D:getetag><C:calendar-data><![CDATA[$impIcs]]></C:calendar-data></D:prop>
+                      <D:status>HTTP/1.1 200 OK</D:status>
+                    </D:propstat>
+                  </D:response>
+                </D:multistatus>
+                """.trimIndent(),
+            ).build(),
+        )
+
+        val outcome = coordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
+        assertThat(outcome).isEqualTo(SyncOutcome.Success(syncedCollections = 1, pulledTasks = 2, pushedMutations = 2))
+
+        val all = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+        assertThat(all).hasSize(2)
+        assertThat(all.all { it.collectionId == colUrl && it.syncState == SyncState.SYNCED }).isTrue()
+        assertThat(all.first { it.uid == "uid-off-1" }.reminders).hasSize(1)
+    }
+
+    @Test
+    fun directCalDav_subsequentSyncSkipsConflictWithoutLoop_andResolveKeepLocalUsesFreshServerEtag() =
+        runTest(testDispatcher) {
+            val server = serverRule.server
+            val colUrl = server.url("/dav/calendars/alice/tasks/").toString()
+            settingsRepository.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = server.url("/dav/").toString(),
+                    username = "alice",
+                    password = "secret",
+                    selectedCollectionUrls = listOf(colUrl),
+                )
+            }
+
+            taskRepository.applyRemoteSyncResult(
+                collectionId = colUrl,
+                remoteTasks = listOf(
+                    TodoTask(
+                        id = "c-loop",
+                        uid = "uid-c-loop",
+                        collectionId = colUrl,
+                        summary = "Initial",
+                        etag = "\"etag-1\"",
+                        remoteHref = "${colUrl}uid-c-loop.ics",
+                        syncState = SyncState.SYNCED,
+                    ),
+                ),
+            )
+            taskRepository.upsertLocalTask(
+                taskRepository.getTask("c-loop")!!.copy(summary = "Local edited version"),
+            )
+
+            val serverV2Ics = IcsCodec.exportTasks(
+                listOf(
+                    TodoTask(
+                        id = "c-loop",
+                        uid = "uid-c-loop",
+                        collectionId = colUrl,
+                        summary = "Server version",
+                        etag = "\"etag-2\"",
+                    ),
+                ),
+            )
+            val reportV2Body = """
+                <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+                  <D:response>
+                    <D:href>/dav/calendars/alice/tasks/uid-c-loop.ics</D:href>
+                    <D:propstat>
+                      <D:prop><D:getetag>"etag-2"</D:getetag><C:calendar-data><![CDATA[$serverV2Ics]]></C:calendar-data></D:prop>
+                      <D:status>HTTP/1.1 200 OK</D:status>
+                    </D:propstat>
+                  </D:response>
+                </D:multistatus>
+            """.trimIndent()
+
+            // First sync: PUT -> 412, REPORT -> v2
+            server.enqueue(MockResponse.Builder().code(412).build())
+            server.enqueue(MockResponse.Builder().code(207).body(reportV2Body).build())
+            val firstOutcome = coordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
+            assertThat(firstOutcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            assertThat(taskRepository.getTask("c-loop")?.syncState).isEqualTo(SyncState.CONFLICT)
+
+            // Second sync: must NOT PUT again (only REPORT enqueued) and must return Success (no infinite 412 loop)
+            server.enqueue(MockResponse.Builder().code(207).body(reportV2Body).build())
+            val secondOutcome = coordinator.syncNow(SyncTrigger.PERIODIC)
+            assertThat(secondOutcome).isEqualTo(SyncOutcome.Success(syncedCollections = 1, pulledTasks = 1, pushedMutations = 0))
+            assertThat(taskRepository.getTask("c-loop")?.syncState).isEqualTo(SyncState.CONFLICT)
+            assertThat(taskRepository.getTask("c-loop")?.summary).isEqualTo("Local edited version")
+
+            // Drain requests from first two syncs (PUT + REPORT + REPORT)
+            repeat(3) { server.takeRequest() }
+
+            // Now resolve conflict by keeping local: fetches latest ETag ("etag-2"), PUTs with If-Match: "etag-2", then REPORTs
+            val localWinIcs = IcsCodec.exportTasks(
+                listOf(
+                    TodoTask(
+                        id = "c-loop",
+                        uid = "uid-c-loop",
+                        collectionId = colUrl,
+                        summary = "Local edited version",
+                    ),
+                ),
+            )
+            val reportV3Body = """
+                <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+                  <D:response>
+                    <D:href>/dav/calendars/alice/tasks/uid-c-loop.ics</D:href>
+                    <D:propstat>
+                      <D:prop><D:getetag>"etag-3"</D:getetag><C:calendar-data><![CDATA[$localWinIcs]]></C:calendar-data></D:prop>
+                      <D:status>HTTP/1.1 200 OK</D:status>
+                    </D:propstat>
+                  </D:response>
+                </D:multistatus>
+            """.trimIndent()
+            server.enqueue(MockResponse.Builder().code(207).body(reportV2Body).build())
+            server.enqueue(MockResponse.Builder().code(204).addHeader("ETag", "\"etag-3\"").build())
+            server.enqueue(MockResponse.Builder().code(207).body(reportV3Body).build())
+
+            val resolvedOutcome = coordinator.resolveConflictKeepLocal("c-loop")
+            assertThat(resolvedOutcome).isEqualTo(SyncOutcome.Success(syncedCollections = 1, pulledTasks = 1, pushedMutations = 1))
+
+            val resolvedTask = taskRepository.getTask("c-loop")!!
+            assertThat(resolvedTask.syncState).isEqualTo(SyncState.SYNCED)
+            assertThat(resolvedTask.summary).isEqualTo("Local edited version")
+            assertThat(resolvedTask.etag).isEqualTo("\"etag-3\"")
+            assertThat(taskRepository.getPendingOperations()).isEmpty()
+
+            val reportReq = server.takeRequest()
+            val putReq = server.takeRequest()
+            assertThat(reportReq.method).isEqualTo("REPORT")
+            assertThat(putReq.method).isEqualTo("PUT")
+            assertThat(putReq.headers["If-Match"]).isEqualTo("\"etag-2\"")
+        }
+
+    @Test
+    fun directCalDav_resolveConflictKeepLocalOnDelete_fetchesLatestEtagSendsDeleteAndRemovesLocalTask() =
+        runTest(testDispatcher) {
+            val server = serverRule.server
+            val colUrl = server.url("/dav/calendars/alice/tasks/").toString()
+            settingsRepository.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = server.url("/dav/").toString(),
+                    username = "alice",
+                    password = "secret",
+                    selectedCollectionUrls = listOf(colUrl),
+                )
+            }
+
+            taskRepository.applyRemoteSyncResult(
+                collectionId = colUrl,
+                remoteTasks = listOf(
+                    TodoTask(
+                        id = "del-c",
+                        uid = "uid-del-c",
+                        collectionId = colUrl,
+                        summary = "Server updated before delete",
+                        etag = "\"etag-1\"",
+                        remoteHref = "${colUrl}uid-del-c.ics",
+                        syncState = SyncState.SYNCED,
+                    ),
+                ),
+            )
+            taskRepository.deleteLocalTask("del-c")
+
+            val serverV2Ics = IcsCodec.exportTasks(
+                listOf(
+                    TodoTask(
+                        id = "del-c",
+                        uid = "uid-del-c",
+                        collectionId = colUrl,
+                        summary = "Server updated before delete",
+                        etag = "\"etag-2\"",
+                    ),
+                ),
+            )
+            val reportV2Body = """
+                <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+                  <D:response>
+                    <D:href>/dav/calendars/alice/tasks/uid-del-c.ics</D:href>
+                    <D:propstat>
+                      <D:prop><D:getetag>"etag-2"</D:getetag><C:calendar-data><![CDATA[$serverV2Ics]]></C:calendar-data></D:prop>
+                      <D:status>HTTP/1.1 200 OK</D:status>
+                    </D:propstat>
+                  </D:response>
+                </D:multistatus>
+            """.trimIndent()
+
+            // Initial sync: DELETE -> 412, REPORT -> v2
+            server.enqueue(MockResponse.Builder().code(412).build())
+            server.enqueue(MockResponse.Builder().code(207).body(reportV2Body).build())
+
+            val conflictOutcome = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+            assertThat(conflictOutcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            assertThat(taskRepository.getTask("del-c")?.syncState).isEqualTo(SyncState.CONFLICT)
+            assertThat(taskRepository.getPendingOperations().single().operation).isEqualTo(MutationOperation.DELETE)
+
+            repeat(2) { server.takeRequest() }
+
+            // Resolve conflict keeping local deletion: REPORT -> DELETE (204) -> REPORT (empty)
+            server.enqueue(MockResponse.Builder().code(207).body(reportV2Body).build())
+            server.enqueue(MockResponse.Builder().code(204).build())
+            server.enqueue(MockResponse.Builder().code(207).body("""<D:multistatus xmlns:D="DAV:"/>""").build())
+
+            val resolvedOutcome = coordinator.resolveConflictKeepLocal("del-c")
+            assertThat(resolvedOutcome).isEqualTo(
+                SyncOutcome.Success(syncedCollections = 1, pulledTasks = 0, pushedMutations = 1),
+            )
+            assertThat(taskRepository.getTask("del-c")).isNull()
+            assertThat(taskRepository.getPendingOperations()).isEmpty()
+
+            val methods = (0 until 3).map { server.takeRequest() }
+            assertThat(methods.map { it.method }).containsExactly("REPORT", "DELETE", "REPORT").inOrder()
+            assertThat(methods[1].headers["If-Match"]).isEqualTo("\"etag-2\"")
+        }
+
+    @Test
+    fun directCalDav_resolveConflictKeepLocalOnDelete_when404OrRepeated412_handlesCleanlyWithoutPut() =
+        runTest(testDispatcher) {
+            val server = serverRule.server
+            val colUrl = server.url("/dav/calendars/alice/tasks/").toString()
+            settingsRepository.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = server.url("/dav/").toString(),
+                    username = "alice",
+                    password = "secret",
+                    selectedCollectionUrls = listOf(colUrl),
+                )
+            }
+
+            taskRepository.applyRemoteSyncResult(
+                collectionId = colUrl,
+                remoteTasks = listOf(
+                    TodoTask(
+                        id = "del-404",
+                        uid = "uid-del-404",
+                        collectionId = colUrl,
+                        summary = "Task",
+                        etag = "\"etag-1\"",
+                        remoteHref = "${colUrl}uid-del-404.ics",
+                        syncState = SyncState.SYNCED,
+                    ),
+                ),
+            )
+            taskRepository.deleteLocalTask("del-404")
+
+            val serverV2Ics = IcsCodec.exportTasks(
+                listOf(
+                    TodoTask(
+                        id = "del-404",
+                        uid = "uid-del-404",
+                        collectionId = colUrl,
+                        summary = "Task",
+                        etag = "\"etag-2\"",
+                    ),
+                ),
+            )
+            val reportV2Body = """
+                <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+                  <D:response>
+                    <D:href>/dav/calendars/alice/tasks/uid-del-404.ics</D:href>
+                    <D:propstat>
+                      <D:prop><D:getetag>"etag-2"</D:getetag><C:calendar-data><![CDATA[$serverV2Ics]]></C:calendar-data></D:prop>
+                      <D:status>HTTP/1.1 200 OK</D:status>
+                    </D:propstat>
+                  </D:response>
+                </D:multistatus>
+            """.trimIndent()
+
+            // Initial 412 conflict
+            server.enqueue(MockResponse.Builder().code(412).build())
+            server.enqueue(MockResponse.Builder().code(207).body(reportV2Body).build())
+            coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+            repeat(2) { server.takeRequest() }
+
+            // Repeated 412 during resolveConflictKeepLocal -> keeps CONFLICT & DELETE outbox
+            server.enqueue(MockResponse.Builder().code(207).body(reportV2Body).build())
+            server.enqueue(MockResponse.Builder().code(412).build())
+            val secondConflict = coordinator.resolveConflictKeepLocal("del-404")
+            assertThat(secondConflict).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            assertThat(taskRepository.getTask("del-404")?.syncState).isEqualTo(SyncState.CONFLICT)
+            assertThat(taskRepository.getPendingOperations().single().operation).isEqualTo(MutationOperation.DELETE)
+            repeat(2) { server.takeRequest() }
+
+            // Next attempt: server returns 404 on DELETE -> finalizes local deletion cleanly without PUT
+            server.enqueue(MockResponse.Builder().code(207).body(reportV2Body).build())
+            server.enqueue(MockResponse.Builder().code(404).build())
+            server.enqueue(MockResponse.Builder().code(207).body("""<D:multistatus xmlns:D="DAV:"/>""").build())
+
+            val resolved = coordinator.resolveConflictKeepLocal("del-404")
+            assertThat(resolved).isEqualTo(SyncOutcome.Success(syncedCollections = 1, pulledTasks = 0, pushedMutations = 1))
+            assertThat(taskRepository.getTask("del-404")).isNull()
+            assertThat(taskRepository.getPendingOperations()).isEmpty()
+            val methods = (0 until 3).map { server.takeRequest().method }
+            assertThat(methods).containsExactly("REPORT", "DELETE", "REPORT").inOrder()
+        }
+
+    @Test
+    fun postSyncHook_invokedOnSyncNowAndResolveConflict_isolatesNonCancellationErrors_andPropagatesCancellation() =
+        runTest(testDispatcher) {
+            val recorded = mutableListOf<Pair<SyncTrigger, SyncOutcome>>()
+            var mode = "record"
+            val hookedCoordinator = DefaultSyncCoordinator(
+                taskRepository = taskRepository,
+                settingsRepository = settingsRepository,
+                calDavClient = calDavClient,
+                ioDispatcher = testDispatcher,
+                postSyncHook = PostSyncHook { trigger, outcome ->
+                    when (mode) {
+                        "throw_runtime" -> throw IllegalStateException("Hook boom")
+                        "throw_cancel" -> throw CancellationException("Cancelled hook")
+                        else -> recorded += trigger to outcome
+                    }
+                },
+            )
+
+            // 1. Normal syncNow (LOCAL_ONLY) invokes hook
+            val localOutcome = hookedCoordinator.syncNow(SyncTrigger.PERIODIC)
+            assertThat(localOutcome).isEqualTo(SyncOutcome.Success(0, 0, 0))
+            assertThat(recorded).containsExactly(SyncTrigger.PERIODIC to localOutcome)
+
+            // 2. Non-cancellation exception in hook does not alter syncNow outcome
+            mode = "throw_runtime"
+            val resilientOutcome = hookedCoordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
+            assertThat(resilientOutcome).isEqualTo(SyncOutcome.Success(0, 0, 0))
+
+            // 3. resolveConflictKeepLocal invokes hook with LOCAL_MUTATION
+            mode = "record"
+            val resolveOutcome = hookedCoordinator.resolveConflictKeepLocal("missing-id")
+            assertThat(resolveOutcome).isEqualTo(SyncOutcome.Success(0, 0, 0))
+            assertThat(recorded.last()).isEqualTo(SyncTrigger.LOCAL_MUTATION to resolveOutcome)
+
+            // 4. CancellationException propagates
+            mode = "throw_cancel"
+            var caughtCancel: CancellationException? = null
+            try {
+                hookedCoordinator.syncNow(SyncTrigger.PERIODIC)
+            } catch (ce: CancellationException) {
+                caughtCancel = ce
+            }
+            assertThat(caughtCancel).isNotNull()
+        }
+
+    @Test
+    fun directCalDav_resolveConflictAcceptServer_preservesConflictOnFailure_andReplacesOnSuccess() =
+        runTest(testDispatcher) {
+            val server = serverRule.server
+            val colUrl = server.url("/dav/calendars/alice/tasks/").toString()
+            settingsRepository.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = server.url("/dav/").toString(),
+                    username = "alice",
+                    password = "secret",
+                    selectedCollectionUrls = listOf(colUrl),
+                )
+            }
+
+            taskRepository.applyRemoteSyncResult(
+                collectionId = colUrl,
+                remoteTasks = listOf(
+                    TodoTask(
+                        id = "acc-1",
+                        uid = "uid-acc-1",
+                        collectionId = colUrl,
+                        summary = "Initial",
+                        etag = "\"etag-1\"",
+                        remoteHref = "${colUrl}uid-acc-1.ics",
+                        syncState = SyncState.SYNCED,
+                    ),
+                ),
+            )
+            taskRepository.upsertLocalTask(
+                taskRepository.getTask("acc-1")!!.copy(summary = "Conflicted Local"),
+            )
+            taskRepository.markMutationConflict("acc-1", "412")
+
+            // 1. Server returns 503 during acceptServer -> Failure returned, CONFLICT & outbox preserved!
+            server.enqueue(MockResponse.Builder().code(503).build())
+            val failOutcome = coordinator.resolveConflictAcceptServer("acc-1")
+            assertThat(failOutcome).isInstanceOf(SyncOutcome.Failure::class.java)
+            assertThat(taskRepository.getTask("acc-1")?.syncState).isEqualTo(SyncState.CONFLICT)
+            assertThat(taskRepository.getTask("acc-1")?.summary).isEqualTo("Conflicted Local")
+            assertThat(taskRepository.getPendingOperations().map { it.taskId }).containsExactly("acc-1")
+
+            // 2. Server returns 207 -> outbox cleared and server summary/etag applied
+            val serverWinnerIcs = IcsCodec.exportTasks(
+                listOf(
+                    TodoTask(
+                        id = "acc-1",
+                        uid = "uid-acc-1",
+                        collectionId = colUrl,
+                        summary = "Server Winner",
+                        etag = "\"etag-9\"",
+                    ),
+                ),
+            )
+            server.enqueue(
+                MockResponse.Builder().code(207).body(
+                    """
+                    <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+                      <D:response>
+                        <D:href>/dav/calendars/alice/tasks/uid-acc-1.ics</D:href>
+                        <D:propstat>
+                          <D:prop><D:getetag>"etag-9"</D:getetag><C:calendar-data><![CDATA[$serverWinnerIcs]]></C:calendar-data></D:prop>
+                          <D:status>HTTP/1.1 200 OK</D:status>
+                        </D:propstat>
+                      </D:response>
+                    </D:multistatus>
+                    """.trimIndent(),
+                ).build(),
+            )
+            val okOutcome = coordinator.resolveConflictAcceptServer("acc-1")
+            assertThat(okOutcome).isEqualTo(SyncOutcome.Success(syncedCollections = 1, pulledTasks = 1, pushedMutations = 0))
+            val finalTask = taskRepository.getTask("acc-1")!!
+            assertThat(finalTask.syncState).isEqualTo(SyncState.SYNCED)
+            assertThat(finalTask.summary).isEqualTo("Server Winner")
+            assertThat(finalTask.etag).isEqualTo("\"etag-9\"")
+            assertThat(taskRepository.getPendingOperations()).isEmpty()
+        }
+
+    @Test
+    fun directCalDav_malformedServerIcs_returnsNonRetryableFailureWithoutCrashing() = runTest(testDispatcher) {
+        val server = serverRule.server
+        val colUrl = server.url("/dav/calendars/alice/tasks/").toString()
+        settingsRepository.updateSyncConfig {
+            it.copy(
+                mode = SyncMode.DIRECT_CALDAV,
+                serverUrl = server.url("/dav/").toString(),
+                username = "alice",
+                password = "secret",
+                selectedCollectionUrls = listOf(colUrl),
+            )
+        }
+        server.enqueue(
+            MockResponse.Builder().code(207).body(
+                """
+                <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+                  <D:response>
+                    <D:href>/dav/calendars/alice/tasks/corrupt.ics</D:href>
+                    <D:propstat>
+                      <D:prop>
+                        <D:getetag>"etag-bad"</D:getetag>
+                        <C:calendar-data>CORRUPT</C:calendar-data>
+                      </D:prop>
+                      <D:status>HTTP/1.1 200 OK</D:status>
+                    </D:propstat>
+                  </D:response>
+                </D:multistatus>
+                """.trimIndent(),
+            ).build(),
+        )
+
+        val outcome = coordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
+        assertThat(outcome).isInstanceOf(SyncOutcome.Failure::class.java)
+        assertThat((outcome as SyncOutcome.Failure).retryable).isFalse()
+    }
+
+    @Test
+    fun resolveConflictAcceptServer_malformedServerIcs_preservesConflictAndReturnsNonRetryableFailure() =
+        runTest(testDispatcher) {
+            val server = serverRule.server
+            val colUrl = server.url("/dav/calendars/alice/tasks/").toString()
+            settingsRepository.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = server.url("/dav/").toString(),
+                    username = "alice",
+                    password = "secret",
+                    selectedCollectionUrls = listOf(colUrl),
+                )
+            }
+            taskRepository.applyRemoteSyncResult(
+                collectionId = colUrl,
+                remoteTasks = listOf(
+                    TodoTask(
+                        id = "acc-bad-1",
+                        uid = "uid-acc-bad-1",
+                        collectionId = colUrl,
+                        summary = "Initial",
+                        etag = "\"etag-1\"",
+                        remoteHref = "${colUrl}uid-acc-bad-1.ics",
+                        syncState = SyncState.SYNCED,
+                    ),
+                ),
+            )
+            taskRepository.upsertLocalTask(
+                taskRepository.getTask("acc-bad-1")!!.copy(summary = "Local Conflicted"),
+            )
+            taskRepository.markMutationConflict("acc-bad-1", "412")
+
+            server.enqueue(
+                MockResponse.Builder().code(207).body(
+                    """
+                    <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+                      <D:response>
+                        <D:href>/dav/calendars/alice/tasks/uid-acc-bad-1.ics</D:href>
+                        <D:propstat>
+                          <D:prop>
+                            <D:getetag>"etag-bad"</D:getetag>
+                            <C:calendar-data>CORRUPT</C:calendar-data>
+                          </D:prop>
+                          <D:status>HTTP/1.1 200 OK</D:status>
+                        </D:propstat>
+                      </D:response>
+                    </D:multistatus>
+                    """.trimIndent(),
+                ).build(),
+            )
+
+            val outcome = coordinator.resolveConflictAcceptServer("acc-bad-1")
+            assertThat(outcome).isInstanceOf(SyncOutcome.Failure::class.java)
+            assertThat((outcome as SyncOutcome.Failure).retryable).isFalse()
+            assertThat(taskRepository.getTask("acc-bad-1")?.syncState).isEqualTo(SyncState.CONFLICT)
+            assertThat(taskRepository.getTask("acc-bad-1")?.summary).isEqualTo("Local Conflicted")
+            assertThat(taskRepository.getPendingOperations().map { it.taskId }).containsExactly("acc-bad-1")
+        }
+
+    @Test
+    fun directCalDav_concurrentLocalEditAndDeleteDuringInFlightPut_preservesNewerMutations() = runBlocking {
+        val server = serverRule.server
+        val colUrl = server.url("/dav/calendars/alice/tasks/").toString()
+        settingsRepository.updateSyncConfig {
+            it.copy(
+                mode = SyncMode.DIRECT_CALDAV,
+                serverUrl = server.url("/dav/").toString(),
+                username = "alice",
+                password = "secret",
+                selectedCollectionUrls = listOf(colUrl),
+            )
+        }
+
+        // Scenario 1: Concurrent local Edit v2 arrives while Edit v1 PUT is in-flight
+        val v1Task = taskRepository.upsertLocalTask(
+            TodoTask(
+                id = "inflight-edit-1",
+                uid = "uid-inflight-edit-1",
+                collectionId = colUrl,
+                summary = "Edit v1",
+                updatedAt = Instant.parse("2026-12-03T10:00:00Z"),
+            ),
+        )
+        val put1Arrived = CountDownLatch(1)
+        val allowPut1Response = CountDownLatch(1)
+        val putRequests = CopyOnWriteArrayList<Pair<String?, String>>()
+        val deleteRequests = CopyOnWriteArrayList<String?>()
+        val putCount = AtomicInteger(0)
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.method) {
+                    "PUT" -> {
+                        val idx = putCount.incrementAndGet()
+                        putRequests += request.headers["If-Match"] to (request.body?.utf8() ?: "")
+                        if (idx == 1) {
+                            put1Arrived.countDown()
+                            allowPut1Response.await(5, TimeUnit.SECONDS)
+                            MockResponse.Builder().code(201).addHeader("ETag", "\"etag-v1\"").build()
+                        } else if (idx == 2) {
+                            MockResponse.Builder().code(204).addHeader("ETag", "\"etag-v2\"").build()
+                        } else {
+                            MockResponse.Builder().code(204).addHeader("ETag", "\"etag-v3\"").build()
+                        }
+                    }
+                    "REPORT" -> {
+                        val bodyIcs = IcsCodec.exportTasks(
+                            listOf(
+                                v1Task.copy(
+                                    summary = if (putCount.get() >= 2) "Edit v2" else "Edit v1",
+                                    etag = if (putCount.get() >= 2) "\"etag-v2\"" else "\"etag-v1\"",
+                                ),
+                            ),
+                        )
+                        MockResponse.Builder().code(207).body(
+                            """
+                            <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+                              <D:response>
+                                <D:href>/dav/calendars/alice/tasks/uid-inflight-edit-1.ics</D:href>
+                                <D:propstat>
+                                  <D:prop><D:getetag>${if (putCount.get() >= 2) "\"etag-v2\"" else "\"etag-v1\""}</D:getetag><C:calendar-data><![CDATA[$bodyIcs]]></C:calendar-data></D:prop>
+                                  <D:status>HTTP/1.1 200 OK</D:status>
+                                </D:propstat>
+                              </D:response>
+                            </D:multistatus>
+                            """.trimIndent(),
+                        ).build()
+                    }
+                    "DELETE" -> {
+                        deleteRequests += request.headers["If-Match"]
+                        MockResponse.Builder().code(204).build()
+                    }
+                    else -> MockResponse.Builder().code(404).build()
+                }
+            }
+        }
+
+        val sync1Deferred = async(Dispatchers.Default) {
+            coordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
+        }
+        assertThat(put1Arrived.await(5, TimeUnit.SECONDS)).isTrue()
+
+        // While PUT (Edit v1) is blocked on server, apply Edit v2 locally
+        taskRepository.upsertLocalTask(
+            taskRepository.getTask("inflight-edit-1")!!.copy(
+                summary = "Edit v2",
+                updatedAt = Instant.parse("2026-12-03T10:01:00Z"),
+            ),
+        )
+        allowPut1Response.countDown()
+
+        val outcome1 = withTimeout(5_000) { sync1Deferred.await() }
+        assertThat(outcome1).isInstanceOf(SyncOutcome.Success::class.java)
+
+        val afterSync1 = taskRepository.getTask("inflight-edit-1")!!
+        assertThat(afterSync1.summary).isEqualTo("Edit v2")
+        assertThat(afterSync1.syncState).isEqualTo(SyncState.PENDING_UPDATE)
+        assertThat(afterSync1.etag).isEqualTo("\"etag-v1\"")
+
+        // Second sync pushes Edit v2 with If-Match: "etag-v1"
+        val outcome2 = coordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
+        assertThat(outcome2).isInstanceOf(SyncOutcome.Success::class.java)
+        assertThat(putRequests).hasSize(2)
+        assertThat(putRequests[1].first).isEqualTo("\"etag-v1\"")
+        assertThat(putRequests[1].second).contains("Edit v2")
+        assertThat(taskRepository.getTask("inflight-edit-1")?.syncState).isEqualTo(SyncState.SYNCED)
+
+        // Scenario 2: Concurrent local delete arrives while Edit v3 PUT is in-flight
+        taskRepository.upsertLocalTask(
+            taskRepository.getTask("inflight-edit-1")!!.copy(
+                summary = "Edit v3",
+                updatedAt = Instant.parse("2026-12-03T10:02:00Z"),
+            ),
+        )
+        val put3Arrived = CountDownLatch(1)
+        val allowPut3Response = CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.method) {
+                    "PUT" -> {
+                        put3Arrived.countDown()
+                        allowPut3Response.await(5, TimeUnit.SECONDS)
+                        MockResponse.Builder().code(204).addHeader("ETag", "\"etag-v3\"").build()
+                    }
+                    "REPORT" -> {
+                        val v3Ics = IcsCodec.exportTasks(
+                            listOf(v1Task.copy(summary = "Edit v3", etag = "\"etag-v3\"")),
+                        )
+                        val body = if (deleteRequests.isNotEmpty()) {
+                            """<D:multistatus xmlns:D="DAV:"/>"""
+                        } else {
+                            """
+                            <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+                              <D:response>
+                                <D:href>/dav/calendars/alice/tasks/uid-inflight-edit-1.ics</D:href>
+                                <D:propstat>
+                                  <D:prop><D:getetag>"etag-v3"</D:getetag><C:calendar-data><![CDATA[$v3Ics]]></C:calendar-data></D:prop>
+                                  <D:status>HTTP/1.1 200 OK</D:status>
+                                </D:propstat>
+                              </D:response>
+                            </D:multistatus>
+                            """.trimIndent()
+                        }
+                        MockResponse.Builder().code(207).body(body).build()
+                    }
+                    "DELETE" -> {
+                        deleteRequests += request.headers["If-Match"]
+                        MockResponse.Builder().code(204).build()
+                    }
+                    else -> MockResponse.Builder().code(404).build()
+                }
+            }
+        }
+
+        val sync3Deferred = async(Dispatchers.Default) {
+            coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+        }
+        assertThat(put3Arrived.await(5, TimeUnit.SECONDS)).isTrue()
+        taskRepository.deleteLocalTask("inflight-edit-1")
+        allowPut3Response.countDown()
+
+        withTimeout(5_000) { sync3Deferred.await() }
+        val tombstoned = taskRepository.getTask("inflight-edit-1")!!
+        assertThat(tombstoned.syncState).isEqualTo(SyncState.PENDING_DELETE)
+        assertThat(tombstoned.etag).isEqualTo("\"etag-v3\"")
+
+        val deleteSyncOutcome = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+        assertThat(deleteSyncOutcome).isEqualTo(SyncOutcome.Success(syncedCollections = 1, pulledTasks = 0, pushedMutations = 1))
+        assertThat(deleteRequests).containsExactly("\"etag-v3\"")
+        assertThat(taskRepository.getTask("inflight-edit-1")).isNull()
+        assertThat(taskRepository.getPendingOperations()).isEmpty()
+    }
+
+    @Test
+    fun resolveConflictKeepLocal_deleteConflict_concurrentImportDuringInFlightDelete_preservesReimportedTask() =
+        runBlocking {
+            val server = serverRule.server
+            val colUrl = server.url("/dav/calendars/alice/tasks/").toString()
+            settingsRepository.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = server.url("/dav/").toString(),
+                    username = "alice",
+                    password = "secret",
+                    selectedCollectionUrls = listOf(colUrl),
+                )
+            }
+
+            taskRepository.applyRemoteSyncResult(
+                collectionId = colUrl,
+                remoteTasks = listOf(
+                    TodoTask(
+                        id = "del-cas-1",
+                        uid = "uid-del-cas-1",
+                        collectionId = colUrl,
+                        summary = "Original remote",
+                        etag = "\"etag-1\"",
+                        remoteHref = "${colUrl}uid-del-cas-1.ics",
+                        syncState = SyncState.SYNCED,
+                    ),
+                ),
+            )
+            taskRepository.deleteLocalTask("del-cas-1")
+
+            val serverV2Ics = IcsCodec.exportTasks(
+                listOf(
+                    TodoTask(
+                        id = "del-cas-1",
+                        uid = "uid-del-cas-1",
+                        collectionId = colUrl,
+                        summary = "Server v2",
+                        etag = "\"etag-2\"",
+                    ),
+                ),
+            )
+            val reportV2Body = """
+                <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+                  <D:response>
+                    <D:href>/dav/calendars/alice/tasks/uid-del-cas-1.ics</D:href>
+                    <D:propstat>
+                      <D:prop><D:getetag>"etag-2"</D:getetag><C:calendar-data><![CDATA[$serverV2Ics]]></C:calendar-data></D:prop>
+                      <D:status>HTTP/1.1 200 OK</D:status>
+                    </D:propstat>
+                  </D:response>
+                </D:multistatus>
+            """.trimIndent()
+
+            // Initial sync triggers 412 conflict on DELETE
+            server.enqueue(MockResponse.Builder().code(412).build())
+            server.enqueue(MockResponse.Builder().code(207).body(reportV2Body).build())
+            val conflictOutcome = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+            assertThat(conflictOutcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            assertThat(taskRepository.getTask("del-cas-1")?.syncState).isEqualTo(SyncState.CONFLICT)
+
+            val deleteArrived = CountDownLatch(1)
+            val allowDeleteResponse = CountDownLatch(1)
+            val putIfNoneMatchHeaders = CopyOnWriteArrayList<String?>()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    return when (request.method) {
+                        "REPORT" -> MockResponse.Builder().code(207).body(reportV2Body).build()
+                        "DELETE" -> {
+                            deleteArrived.countDown()
+                            allowDeleteResponse.await(5, TimeUnit.SECONDS)
+                            MockResponse.Builder().code(204).build()
+                        }
+                        "PUT" -> {
+                            putIfNoneMatchHeaders += request.headers["If-None-Match"]
+                            // Return 503 so follow-up sync inside resolveConflictKeepLocal leaves task in PENDING_CREATE
+                            MockResponse.Builder().code(503).build()
+                        }
+                        else -> MockResponse.Builder().code(404).build()
+                    }
+                }
+            }
+
+            val resolveDeferred = async(Dispatchers.Default) {
+                coordinator.resolveConflictKeepLocal("del-cas-1")
+            }
+            assertThat(deleteArrived.await(5, TimeUnit.SECONDS)).isTrue()
+
+            // While DELETE is in-flight, user re-imports the same UID into the collection
+            taskRepository.importTasks(
+                tasks = listOf(
+                    TodoTask(
+                        id = "uid-del-cas-1",
+                        uid = "uid-del-cas-1",
+                        collectionId = colUrl,
+                        summary = "Reimported during delete",
+                        updatedAt = Instant.parse("2026-12-03T11:00:00Z"),
+                    ),
+                ),
+                collectionId = colUrl,
+            )
+            allowDeleteResponse.countDown()
+
+            val resolveOutcome = withTimeout(5_000) { resolveDeferred.await() }
+            assertThat(resolveOutcome).isInstanceOf(SyncOutcome.Failure::class.java)
+
+            val preserved = taskRepository.getTask("del-cas-1")
+            assertThat(preserved).isNotNull()
+            assertThat(preserved!!.summary).isEqualTo("Reimported during delete")
+            assertThat(preserved.syncState).isEqualTo(SyncState.PENDING_CREATE)
+            assertThat(preserved.etag).isNull()
+            assertThat(preserved.remoteHref).isNull()
+            assertThat(putIfNoneMatchHeaders).containsExactly("*")
+            val pending = taskRepository.getPendingOperations().single()
+            assertThat(pending.operation).isEqualTo(MutationOperation.CREATE)
+            assertThat(pending.expectedEtag).isNull()
+        }
+
+    @Test
+    fun directCalDav_pendingCreate_deletedLocallyDuringInFlightPut_issuesDeleteAndDoesNotResurrectOnReport() =
+        runBlocking {
+            val server = serverRule.server
+            val colUrl = server.url("/dav/calendars/alice/tasks/").toString()
+            settingsRepository.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = server.url("/dav/").toString(),
+                    username = "alice",
+                    password = "secret",
+                    selectedCollectionUrls = listOf(colUrl),
+                )
+            }
+
+            val created = taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "u-create",
+                    uid = "u-create",
+                    collectionId = colUrl,
+                    summary = "Transient task",
+                    updatedAt = Instant.parse("2026-12-03T10:00:00Z"),
+                ),
+            )
+
+            val putArrived = CountDownLatch(1)
+            val allowPutResponse = CountDownLatch(1)
+            val deleteHeaders = CopyOnWriteArrayList<String?>()
+            val deletedOnServer = AtomicInteger(0)
+
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    return when (request.method) {
+                        "PUT" -> {
+                            putArrived.countDown()
+                            allowPutResponse.await(5, TimeUnit.SECONDS)
+                            MockResponse.Builder().code(201).addHeader("ETag", "\"etag-c1\"").build()
+                        }
+                        "DELETE" -> {
+                            deleteHeaders += request.headers["If-Match"]
+                            deletedOnServer.incrementAndGet()
+                            MockResponse.Builder().code(204).build()
+                        }
+                        "REPORT" -> {
+                            val body = if (deletedOnServer.get() > 0) {
+                                """<D:multistatus xmlns:D="DAV:"/>"""
+                            } else {
+                                val ics = IcsCodec.exportTasks(listOf(created))
+                                """
+                                <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+                                  <D:response>
+                                    <D:href>/dav/calendars/alice/tasks/u-create.ics</D:href>
+                                    <D:propstat>
+                                      <D:prop><D:getetag>"etag-c1"</D:getetag><C:calendar-data><![CDATA[$ics]]></C:calendar-data></D:prop>
+                                      <D:status>HTTP/1.1 200 OK</D:status>
+                                    </D:propstat>
+                                  </D:response>
+                                </D:multistatus>
+                                """.trimIndent()
+                            }
+                            MockResponse.Builder().code(207).body(body).build()
+                        }
+                        else -> MockResponse.Builder().code(404).build()
+                    }
+                }
+            }
+
+            val syncDeferred = async(Dispatchers.Default) {
+                coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+            }
+            assertThat(putArrived.await(5, TimeUnit.SECONDS)).isTrue()
+
+            // Delete PENDING_CREATE locally while PUT is in-flight
+            taskRepository.deleteLocalTask("u-create")
+            assertThat(taskRepository.getTask("u-create")).isNull()
+            allowPutResponse.countDown()
+
+            val outcome = withTimeout(5_000) { syncDeferred.await() }
+            assertThat(outcome).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(deleteHeaders).containsExactly("\"etag-c1\"")
+            assertThat(taskRepository.getTask("u-create")).isNull()
+            assertThat(taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first().map { it.uid })
+                .doesNotContain("u-create")
+            assertThat(taskRepository.getPendingOperations()).isEmpty()
+        }
+
+    @Test
+    fun directCalDav_uidWithHash_encodesRemoteHrefSoDeleteAfterFailedReportUsesEncodedPath() =
+        runTest(testDispatcher) {
+            val server = serverRule.server
+            val colUrl = server.url("/dav/tasks/").toString()
+            settingsRepository.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = server.url("/dav/").toString(),
+                    username = "alice",
+                    password = "secret",
+                    selectedCollectionUrls = listOf(colUrl),
+                )
+            }
+
+            taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "hash-id",
+                    uid = "task#frag",
+                    collectionId = colUrl,
+                    summary = "Hash UID task",
+                    updatedAt = Instant.parse("2026-12-03T10:00:00Z"),
+                ),
+            )
+
+            // Sync #1: PUT succeeds (201), REPORT fails with 500 so remoteHref comes solely from push path
+            server.enqueue(MockResponse.Builder().code(201).addHeader("ETag", "\"etag-hash-1\"").build())
+            server.enqueue(MockResponse.Builder().code(500).build())
+
+            val firstSync = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+            assertThat(firstSync).isInstanceOf(SyncOutcome.Failure::class.java)
+
+            val afterFirstPush = taskRepository.getTask("hash-id")!!
+            assertThat(afterFirstPush.syncState).isEqualTo(SyncState.SYNCED)
+            assertThat(afterFirstPush.remoteHref).endsWith("/dav/tasks/task%23frag.ics")
+
+            // Delete locally and sync #2 -> DELETE must target /dav/tasks/task%23frag.ics (NOT /dav/tasks/task)
+            taskRepository.deleteLocalTask("hash-id")
+            server.enqueue(MockResponse.Builder().code(204).build())
+            server.enqueue(MockResponse.Builder().code(207).body("""<D:multistatus xmlns:D="DAV:"/>""").build())
+
+            val secondSync = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+            assertThat(secondSync).isEqualTo(SyncOutcome.Success(syncedCollections = 1, pulledTasks = 0, pushedMutations = 1))
+            assertThat(taskRepository.getTask("hash-id")).isNull()
+
+            val putReq = server.takeRequest()
+            val failedReportReq = server.takeRequest()
+            val deleteReq = server.takeRequest()
+            assertThat(putReq.method).isEqualTo("PUT")
+            assertThat(putReq.target).isEqualTo("/dav/tasks/task%23frag.ics")
+            assertThat(failedReportReq.method).isEqualTo("REPORT")
+            assertThat(deleteReq.method).isEqualTo("DELETE")
+            assertThat(deleteReq.target).isEqualTo("/dav/tasks/task%23frag.ics")
+            assertThat(deleteReq.headers["If-Match"]).isEqualTo("\"etag-hash-1\"")
+        }
+
+    @Test
+    fun directCalDav_pendingCreateDeletedDuringPut_cleanupDelete500OnSync1_retriesAndDeletesOnSync2() =
+        runBlocking {
+            val server = serverRule.server
+            val colUrl = server.url("/dav/calendars/alice/tasks/").toString()
+            settingsRepository.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = server.url("/dav/").toString(),
+                    username = "alice",
+                    password = "secret",
+                    selectedCollectionUrls = listOf(colUrl),
+                )
+            }
+
+            taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "u-ghost",
+                    uid = "u-ghost",
+                    collectionId = colUrl,
+                    summary = "Transient ghost",
+                    updatedAt = Instant.parse("2026-12-03T10:00:00Z"),
+                ),
+            )
+
+            val putArrived = CountDownLatch(1)
+            val allowPutResponse = CountDownLatch(1)
+            val deleteAttempt = AtomicInteger(0)
+            val deleteIfMatches = CopyOnWriteArrayList<String?>()
+
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    return when (request.method) {
+                        "PUT" -> {
+                            putArrived.countDown()
+                            allowPutResponse.await(5, TimeUnit.SECONDS)
+                            MockResponse.Builder().code(201).addHeader("ETag", "\"etag-ghost-1\"").build()
+                        }
+                        "DELETE" -> {
+                            deleteIfMatches += request.headers["If-Match"]
+                            if (deleteAttempt.incrementAndGet() == 1) {
+                                MockResponse.Builder().code(500).build()
+                            } else {
+                                MockResponse.Builder().code(204).build()
+                            }
+                        }
+                        "REPORT" -> MockResponse.Builder().code(207)
+                            .body("""<D:multistatus xmlns:D="DAV:"/>""").build()
+                        else -> MockResponse.Builder().code(404).build()
+                    }
+                }
+            }
+
+            val sync1 = async(Dispatchers.Default) {
+                coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+            }
+            assertThat(putArrived.await(5, TimeUnit.SECONDS)).isTrue()
+
+            taskRepository.deleteLocalTask("u-ghost")
+            assertThat(taskRepository.getTask("u-ghost")).isNull()
+            allowPutResponse.countDown()
+
+            val firstOutcome = withTimeout(5_000) { sync1.await() }
+            assertThat(firstOutcome).isInstanceOf(SyncOutcome.Failure::class.java)
+            assertThat((firstOutcome as SyncOutcome.Failure).retryable).isTrue()
+            assertThat(taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first().map { it.uid })
+                .doesNotContain("u-ghost")
+            val pendingAfterSync1 = taskRepository.getPendingOperations().single()
+            assertThat(pendingAfterSync1.operation).isEqualTo(MutationOperation.DELETE)
+            assertThat(pendingAfterSync1.expectedEtag).isEqualTo("\"etag-ghost-1\"")
+
+            val secondOutcome = coordinator.syncNow(SyncTrigger.PERIODIC)
+            assertThat(secondOutcome).isEqualTo(
+                SyncOutcome.Success(syncedCollections = 1, pulledTasks = 0, pushedMutations = 1),
+            )
+            assertThat(deleteIfMatches).containsExactly("\"etag-ghost-1\"", "\"etag-ghost-1\"")
+            assertThat(taskRepository.getTask("u-ghost")).isNull()
+            assertThat(taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first().map { it.uid })
+                .doesNotContain("u-ghost")
+            assertThat(taskRepository.getPendingOperations()).isEmpty()
+        }
+
+    @Test
+    fun directCalDav_pendingCreateDeletedDuringPut_cleanupDelete412_doesNotResurrectOnSameSyncReport() =
+        runBlocking {
+            val server = serverRule.server
+            val colUrl = server.url("/dav/calendars/alice/tasks/").toString()
+            settingsRepository.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = server.url("/dav/").toString(),
+                    username = "alice",
+                    password = "secret",
+                    selectedCollectionUrls = listOf(colUrl),
+                )
+            }
+
+            val created = taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "u-ghost-412",
+                    uid = "u-ghost-412",
+                    collectionId = colUrl,
+                    summary = "Ghost 412",
+                    updatedAt = Instant.parse("2026-12-03T10:00:00Z"),
+                ),
+            )
+
+            val putArrived = CountDownLatch(1)
+            val allowPutResponse = CountDownLatch(1)
+            val deleteAttempt = AtomicInteger(0)
+
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    return when (request.method) {
+                        "PUT" -> {
+                            putArrived.countDown()
+                            allowPutResponse.await(5, TimeUnit.SECONDS)
+                            MockResponse.Builder().code(201).addHeader("ETag", "\"etag-412-1\"").build()
+                        }
+                        "DELETE" -> {
+                            if (deleteAttempt.incrementAndGet() == 1) {
+                                MockResponse.Builder().code(412).build()
+                            } else {
+                                MockResponse.Builder().code(204).build()
+                            }
+                        }
+                        "REPORT" -> {
+                            val body = if (deleteAttempt.get() >= 2) {
+                                """<D:multistatus xmlns:D="DAV:"/>"""
+                            } else {
+                                val ics = IcsCodec.exportTasks(listOf(created))
+                                """
+                                <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+                                  <D:response>
+                                    <D:href>/dav/calendars/alice/tasks/u-ghost-412.ics</D:href>
+                                    <D:propstat>
+                                      <D:prop><D:getetag>"etag-412-2"</D:getetag><C:calendar-data><![CDATA[$ics]]></C:calendar-data></D:prop>
+                                      <D:status>HTTP/1.1 200 OK</D:status>
+                                    </D:propstat>
+                                  </D:response>
+                                </D:multistatus>
+                                """.trimIndent()
+                            }
+                            MockResponse.Builder().code(207).body(body).build()
+                        }
+                        else -> MockResponse.Builder().code(404).build()
+                    }
+                }
+            }
+
+            val sync1 = async(Dispatchers.Default) {
+                coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+            }
+            assertThat(putArrived.await(5, TimeUnit.SECONDS)).isTrue()
+
+            taskRepository.deleteLocalTask("u-ghost-412")
+            assertThat(taskRepository.getTask("u-ghost-412")).isNull()
+            allowPutResponse.countDown()
+
+            val firstOutcome = withTimeout(5_000) { sync1.await() }
+            assertThat(firstOutcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            // Same-sync REPORT must NOT resurrect u-ghost-412 into active tasks or mark it visible CONFLICT
+            assertThat(taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first().map { it.uid })
+                .doesNotContain("u-ghost-412")
+            assertThat(taskRepository.getTask("u-ghost-412")?.syncState).isEqualTo(SyncState.PENDING_DELETE)
+            assertThat(taskRepository.getPendingOperations().single().operation).isEqualTo(MutationOperation.DELETE)
+
+            // Sync #2 completes DELETE cleanly
+            val secondOutcome = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+            assertThat(secondOutcome).isEqualTo(
+                SyncOutcome.Success(syncedCollections = 1, pulledTasks = 0, pushedMutations = 1),
+            )
+            assertThat(taskRepository.getTask("u-ghost-412")).isNull()
+            assertThat(taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()).isEmpty()
+            assertThat(taskRepository.getPendingOperations()).isEmpty()
+        }
+}
