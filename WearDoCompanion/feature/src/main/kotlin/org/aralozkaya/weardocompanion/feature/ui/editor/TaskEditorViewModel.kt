@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.aralozkaya.weardo.shared.data.repository.SettingsRepository
 import org.aralozkaya.weardo.shared.data.repository.TaskRepository
+import org.aralozkaya.weardo.shared.model.ErrorMessageFormatter
 import org.aralozkaya.weardo.shared.model.RecurrenceFrequency
 import org.aralozkaya.weardo.shared.model.RecurrenceRule
 import org.aralozkaya.weardo.shared.model.ReminderAction
@@ -25,8 +26,11 @@ import org.aralozkaya.weardo.shared.model.TaskValidation
 import org.aralozkaya.weardo.shared.model.TodoTask
 import org.aralozkaya.weardo.shared.sync.RecurrenceRuleCodec
 import org.aralozkaya.weardo.shared.sync.SyncCoordinator
+import org.aralozkaya.weardo.shared.sync.SyncOutcome
 import org.aralozkaya.weardo.shared.sync.SyncTrigger
 import org.aralozkaya.weardocompanion.feature.alerts.ReminderScheduler
+import org.aralozkaya.weardocompanion.feature.di.PhoneSyncStatusTracker
+import org.aralozkaya.weardocompanion.feature.di.PhoneSyncStatusTrackerRegistry
 import java.time.Instant
 import java.util.UUID
 
@@ -79,6 +83,7 @@ class TaskEditorViewModel(
     private val reminderScheduler: ReminderScheduler,
     private val ioDispatcher: CoroutineDispatcher,
     private val nowProvider: () -> Instant = { Instant.now() },
+    private val syncStatusTracker: PhoneSyncStatusTracker = PhoneSyncStatusTrackerRegistry.forCoordinator(syncCoordinator),
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(TaskEditorUiState())
@@ -213,7 +218,9 @@ class TaskEditorViewModel(
                             _uiState.update {
                                 it.copy(
                                     isLoaded = true,
-                                    validationErrors = listOf(t.message ?: "Failed loading task."),
+                                    validationErrors = listOf(
+                                        ErrorMessageFormatter.fromThrowable(t, "Failed loading task."),
+                                    ),
                                     validationErrorEventId = it.validationErrorEventId + 1,
                                 )
                             }
@@ -553,9 +560,27 @@ class TaskEditorViewModel(
                     val syncConfig = settingsRepository.getSyncConfig()
                     if (syncConfig.mode != SyncMode.LOCAL_ONLY) {
                         try {
-                            syncCoordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+                            when (val outcome = syncCoordinator.syncNow(SyncTrigger.LOCAL_MUTATION)) {
+                                is SyncOutcome.Success -> Unit
+                                is SyncOutcome.PartialConflict -> {
+                                    syncStatusTracker.recordError(
+                                        rawMessage = outcome.message,
+                                        fallback = "Task saved locally, but sync reported conflicts.",
+                                    )
+                                }
+                                is SyncOutcome.Failure -> {
+                                    syncStatusTracker.recordError(
+                                        rawMessage = outcome.reason,
+                                        fallback = "Task saved locally, but sync failed.",
+                                    )
+                                }
+                            }
                         } catch (t: Throwable) {
                             if (t is CancellationException) throw t
+                            syncStatusTracker.recordThrowable(
+                                throwable = t,
+                                fallback = "Task saved locally, but sync failed.",
+                            )
                         }
                     }
                     synchronized(saveLock) {
@@ -569,7 +594,9 @@ class TaskEditorViewModel(
                         if (activeSaveToken == saveToken) {
                             _uiState.update {
                                 it.copy(
-                                    validationErrors = listOf(t.message ?: "Failed saving task."),
+                                    validationErrors = listOf(
+                                        ErrorMessageFormatter.fromThrowable(t, "Failed saving task."),
+                                    ),
                                     validationErrorEventId = it.validationErrorEventId + 1,
                                 )
                             }
@@ -627,9 +654,27 @@ class TaskEditorViewModel(
                     val syncConfig = settingsRepository.getSyncConfig()
                     if (syncConfig.mode != SyncMode.LOCAL_ONLY) {
                         try {
-                            syncCoordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+                            when (val outcome = syncCoordinator.syncNow(SyncTrigger.LOCAL_MUTATION)) {
+                                is SyncOutcome.Success -> Unit
+                                is SyncOutcome.PartialConflict -> {
+                                    syncStatusTracker.recordError(
+                                        rawMessage = outcome.message,
+                                        fallback = "Task deleted locally, but sync reported conflicts.",
+                                    )
+                                }
+                                is SyncOutcome.Failure -> {
+                                    syncStatusTracker.recordError(
+                                        rawMessage = outcome.reason,
+                                        fallback = "Task deleted locally, but sync failed.",
+                                    )
+                                }
+                            }
                         } catch (t: Throwable) {
                             if (t is CancellationException) throw t
+                            syncStatusTracker.recordThrowable(
+                                throwable = t,
+                                fallback = "Task deleted locally, but sync failed.",
+                            )
                         }
                     }
                     synchronized(saveLock) {
@@ -643,7 +688,9 @@ class TaskEditorViewModel(
                         if (activeSaveToken == saveToken) {
                             _uiState.update {
                                 it.copy(
-                                    validationErrors = listOf(t.message ?: "Failed deleting task."),
+                                    validationErrors = listOf(
+                                        ErrorMessageFormatter.fromThrowable(t, "Failed deleting task."),
+                                    ),
                                     validationErrorEventId = it.validationErrorEventId + 1,
                                 )
                             }

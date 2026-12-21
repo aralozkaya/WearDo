@@ -1,6 +1,7 @@
 package org.aralozkaya.weardo.feature.di
 
 import android.content.Context
+import android.os.SystemClock
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
@@ -9,11 +10,15 @@ import androidx.room.Room
 import androidx.wear.tiles.TileService
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import org.aralozkaya.weardo.feature.alerts.WatchReminderScheduler
 import org.aralozkaya.weardo.feature.alerts.WatchReminderSchedulerContract
 import org.aralozkaya.weardo.feature.complications.PlayServicesWatchComplicationUpdateRequester
@@ -34,6 +39,7 @@ import org.aralozkaya.weardo.shared.data.repository.RoomTaskRepository
 import org.aralozkaya.weardo.shared.data.repository.SettingsRepository
 import org.aralozkaya.weardo.shared.data.repository.TaskRepository
 import org.aralozkaya.weardo.shared.data.repository.TinkCredentialStore
+import org.aralozkaya.weardo.shared.model.ErrorMessageFormatter
 import org.aralozkaya.weardo.shared.model.SyncMode
 import org.aralozkaya.weardo.shared.model.TaskFilter
 import org.aralozkaya.weardo.shared.sync.DefaultSyncCoordinator
@@ -52,6 +58,7 @@ private val Context.wearDoWatchDataStore: DataStore<Preferences> by preferencesD
 data class WatchSyncStatusSnapshot(
     val lastSyncedAt: Instant? = null,
     val lastSyncMessage: String? = null,
+    val lastErrorMessage: String? = null,
     val isPeriodicScheduled: Boolean = false,
     val updateSeq: Long = 0L,
 )
@@ -65,7 +72,26 @@ class InMemoryWatchSyncStatusTracker : WatchSyncStatusTracker {
         _status.value = _status.value.copy(
             lastSyncedAt = at,
             lastSyncMessage = message,
+            lastErrorMessage = null,
             updateSeq = nextSeq.incrementAndGet(),
+        )
+    }
+
+    fun recordSyncError(message: String) {
+        val normalized = ErrorMessageFormatter.normalizeUserError(message, "Sync failed.")
+        _status.value = _status.value.copy(
+            lastSyncMessage = normalized,
+            lastErrorMessage = normalized,
+            updateSeq = nextSeq.incrementAndGet(),
+        )
+    }
+
+    fun clearSyncError() {
+        val current = _status.value
+        val activeError = current.lastErrorMessage ?: return
+        _status.value = current.copy(
+            lastSyncMessage = if (current.lastSyncMessage == activeError) null else current.lastSyncMessage,
+            lastErrorMessage = null,
         )
     }
 
@@ -81,10 +107,93 @@ class InMemoryWatchSyncStatusTracker : WatchSyncStatusTracker {
 class PlatformWatchWidgetRefresher(
     context: Context,
     private val complicationUpdateRequester: WatchComplicationUpdateRequester,
+    private val scope: CoroutineScope? = null,
+    private val coalesceWindowMs: Long = 250L,
+    private val elapsedRealtimeMs: () -> Long = { SystemClock.elapsedRealtime() },
 ) : WatchWidgetRefresher {
     private val appContext = context.applicationContext
+    private val lock = Any()
+    private var lastDispatchElapsedMs: Long = Long.MIN_VALUE
+    private var isDispatching: Boolean = false
+    private var trailingPending: Boolean = false
+    private var trailingJob: Job? = null
+    private val refreshScope: CoroutineScope by lazy {
+        scope ?: CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    }
 
     override fun refreshAll() {
+        val nowMs = elapsedRealtimeMs()
+        val delayMs: Long? = synchronized(lock) {
+            val elapsed = if (lastDispatchElapsedMs == Long.MIN_VALUE) {
+                coalesceWindowMs
+            } else {
+                nowMs - lastDispatchElapsedMs
+            }
+            if (!isDispatching && elapsed >= coalesceWindowMs) {
+                isDispatching = true
+                trailingPending = false
+                lastDispatchElapsedMs = nowMs
+                null
+            } else {
+                trailingPending = true
+                if (trailingJob?.isActive != true) {
+                    (coalesceWindowMs - elapsed).coerceAtLeast(16L)
+                } else {
+                    -1L
+                }
+            }
+        }
+        if (delayMs == null) {
+            try {
+                dispatchPlatformUpdates()
+            } finally {
+                val shouldFlushTrailing = synchronized(lock) {
+                    isDispatching = false
+                    trailingPending && trailingJob?.isActive != true
+                }
+                if (shouldFlushTrailing) {
+                    scheduleTrailingFlush(coalesceWindowMs)
+                }
+            }
+        } else if (delayMs >= 0L) {
+            scheduleTrailingFlush(delayMs)
+        }
+    }
+
+    private fun scheduleTrailingFlush(waitMs: Long) {
+        synchronized(lock) {
+            if (trailingJob?.isActive == true) return
+            trailingJob = refreshScope.launch {
+                delay(waitMs)
+                val shouldRun = synchronized(lock) {
+                    trailingJob = null
+                    if (trailingPending && !isDispatching) {
+                        trailingPending = false
+                        isDispatching = true
+                        lastDispatchElapsedMs = elapsedRealtimeMs()
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (shouldRun) {
+                    try {
+                        dispatchPlatformUpdates()
+                    } finally {
+                        val reschedule = synchronized(lock) {
+                            isDispatching = false
+                            trailingPending
+                        }
+                        if (reschedule) {
+                            scheduleTrailingFlush(coalesceWindowMs)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun dispatchPlatformUpdates() {
         val tileServices = listOf(
             CompactSummaryTileService::class.java,
             SplitNextTasksTileService::class.java,
@@ -170,7 +279,17 @@ fun createWatchPostSyncHook(
                 at = nowProvider(),
             )
         }
-        is SyncOutcome.Failure -> Unit
+        is SyncOutcome.Failure -> {
+            val normalizedReason = ErrorMessageFormatter.normalizeUserError(outcome.reason, "Sync failed.")
+            if (syncStatusTracker is InMemoryWatchSyncStatusTracker) {
+                syncStatusTracker.recordSyncError(normalizedReason)
+            } else {
+                syncStatusTracker.recordSyncResult(
+                    message = normalizedReason,
+                    at = nowProvider(),
+                )
+            }
+        }
     }
 }
 
@@ -233,6 +352,7 @@ class DefaultWearDoWatchContainer(
                 widgetRefresher = widgetRefresher,
                 syncStatusTracker = syncStatusTracker,
             ),
+            enableOutboundRelay = false,
         )
     }
 
@@ -251,6 +371,7 @@ class DefaultWearDoWatchContainer(
         PlatformWatchWidgetRefresher(
             context = appContext,
             complicationUpdateRequester = complicationUpdateRequester,
+            scope = receiverScope,
         )
     }
 

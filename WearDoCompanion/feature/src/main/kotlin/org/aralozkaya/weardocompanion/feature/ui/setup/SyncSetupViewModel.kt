@@ -19,6 +19,7 @@ import org.aralozkaya.weardo.shared.data.repository.SettingsRepository
 import org.aralozkaya.weardo.shared.data.repository.TaskRepository
 import org.aralozkaya.weardo.shared.model.CalDavCredentials
 import org.aralozkaya.weardo.shared.model.CalDavDirectory
+import org.aralozkaya.weardo.shared.model.ErrorMessageFormatter
 import org.aralozkaya.weardo.shared.model.SyncConfig
 import org.aralozkaya.weardo.shared.model.SyncMode
 import org.aralozkaya.weardo.shared.model.TaskFilter
@@ -148,7 +149,7 @@ class SyncSetupViewModel(
                 _uiState.update {
                     it.copy(
                         isLoaded = true,
-                        errorMessage = t.message ?: "Failed loading sync configuration.",
+                        errorMessage = ErrorMessageFormatter.fromThrowable(t, "Failed loading sync configuration."),
                     )
                 }
             }
@@ -294,7 +295,7 @@ class SyncSetupViewModel(
                     }
                 } catch (t: Throwable) {
                     if (t is CancellationException) throw t
-                    pendingError = t.message ?: "Failed discovering CalDAV directories."
+                    pendingError = ErrorMessageFormatter.fromThrowable(t, "Failed discovering CalDAV directories.")
                 } finally {
                     finishDiscover(
                         discoveredResult = discoveredResult,
@@ -353,7 +354,7 @@ class SyncSetupViewModel(
                                 dmfsTaskLists = emptyList(),
                                 isCheckingDmfs = false,
                                 errorMessage = if (isDavx5Mode) {
-                                    t.message ?: "Failed checking DAVx⁵ task provider availability."
+                                    ErrorMessageFormatter.fromThrowable(t, "Failed checking DAVx⁵ task provider availability.")
                                 } else {
                                     current.errorMessage
                                 },
@@ -496,16 +497,22 @@ class SyncSetupViewModel(
                                     "Sync saved (${interval}m). Pulled ${outcome.pulledTasks}, pushed ${outcome.pushedMutations}."
                             }
                             is SyncOutcome.PartialConflict -> {
-                                pendingStatus = outcome.message
+                                pendingStatus = ErrorMessageFormatter.normalizeUserError(
+                                    rawMessage = outcome.message,
+                                    fallback = "Sync saved with task conflicts.",
+                                )
                             }
                             is SyncOutcome.Failure -> {
-                                pendingError = outcome.reason
+                                pendingError = ErrorMessageFormatter.normalizeUserError(
+                                    rawMessage = outcome.reason,
+                                    fallback = "Failed syncing with CalDAV server.",
+                                )
                             }
                         }
                     }
                 } catch (t: Throwable) {
                     if (t is CancellationException) throw t
-                    pendingError = t.message ?: "Failed saving sync configuration."
+                    pendingError = ErrorMessageFormatter.fromThrowable(t, "Failed saving sync configuration.")
                 } finally {
                     finishSaveSync(pendingStatus = pendingStatus, pendingError = pendingError)
                 }
@@ -597,7 +604,7 @@ class SyncSetupViewModel(
                     }
                 } catch (t: Throwable) {
                     if (t is CancellationException) throw t
-                    pendingError = t.message ?: "Failed pushing sync configuration to watch."
+                    pendingError = ErrorMessageFormatter.fromThrowable(t, "Failed pushing sync configuration to watch.")
                 } finally {
                     finishPush(pendingStatus = pendingStatus, pendingError = pendingError)
                 }

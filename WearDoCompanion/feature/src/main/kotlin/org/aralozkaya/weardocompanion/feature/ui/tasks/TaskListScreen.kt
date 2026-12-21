@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -70,6 +71,9 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SearchBar
 import androidx.compose.material3.SearchBarDefaults
 import androidx.compose.material3.SearchBarValue
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarData
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -83,6 +87,7 @@ import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.material3.rememberSearchBarState
 import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -227,7 +232,11 @@ fun TaskListScreen(
         val event = uiState.statusMessageEvent ?: return@LaunchedEffect
         snackbarHostState.currentSnackbarData?.dismiss()
         try {
-            snackbarHostState.showSnackbar(event.message)
+            snackbarHostState.showSnackbar(
+                message = event.message,
+                withDismissAction = event.isError,
+                duration = if (event.isError) SnackbarDuration.Long else SnackbarDuration.Short,
+            )
         } finally {
             viewModel.clearStatusMessage(event.id)
         }
@@ -270,7 +279,14 @@ fun TaskListScreen(
         modifier = modifier
             .fillMaxSize()
             .testTag(WearDoTestTags.TASK_LIST_SCREEN),
-        snackbarHost = { SnackbarHost(snackbarHostState) },
+        snackbarHost = {
+            SnackbarHost(snackbarHostState) { data ->
+                WearDoSnackbar(
+                    data = data,
+                    isError = data.visuals.withDismissAction,
+                )
+            }
+        },
         topBar = {
             MediumFlexibleTopAppBar(
                 title = { Text(if (isCompanionMode) "WearDo Companion" else "WearDo") },
@@ -761,13 +777,18 @@ fun TaskListScreen(
     }
 
     if (!isCompanionMode) {
+        CompositionLocalProvider(
+            LocalContentColor provides MaterialTheme.colorScheme.onSurface,
+        ) {
         ExpandedFullScreenSearchBar(
         state = searchBarState,
         inputField = { searchInputField(true) },
         modifier = Modifier.testTag(WearDoTestTags.FULL_SCREEN_SEARCH_BAR),
     ) {
         LazyColumn(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .imePadding(),
             contentPadding = PaddingValues(
                 start = 16.dp,
                 end = 16.dp,
@@ -827,6 +848,7 @@ fun TaskListScreen(
             }
         }
     }
+        }
     }
 }
 
@@ -1078,5 +1100,67 @@ private fun TaskCardItem(
                 }
             }
         }
+    }
+}
+
+@Composable
+internal fun WearDoSnackbar(
+    data: SnackbarData,
+    isError: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val containerColor = if (isError) {
+        MaterialTheme.colorScheme.errorContainer
+    } else {
+        MaterialTheme.colorScheme.inverseSurface
+    }
+    val contentColor = if (isError) {
+        MaterialTheme.colorScheme.onErrorContainer
+    } else {
+        MaterialTheme.colorScheme.inverseOnSurface
+    }
+    val actionColor = if (isError) {
+        MaterialTheme.colorScheme.onErrorContainer
+    } else {
+        MaterialTheme.colorScheme.inversePrimary
+    }
+    val actionLabel = data.visuals.actionLabel
+    Snackbar(
+        modifier = modifier.padding(12.dp),
+        action = if (actionLabel != null) {
+            {
+                TextButton(
+                    colors = ButtonDefaults.textButtonColors(contentColor = actionColor),
+                    onClick = { data.performAction() },
+                ) {
+                    Text(actionLabel)
+                }
+            }
+        } else {
+            null
+        },
+        dismissAction = if (data.visuals.withDismissAction) {
+            {
+                IconButton(onClick = { data.dismiss() }) {
+                    Icon(
+                        imageVector = CompanionIcons.Close,
+                        contentDescription = "Dismiss",
+                    )
+                }
+            }
+        } else {
+            null
+        },
+        containerColor = containerColor,
+        contentColor = contentColor,
+        actionContentColor = actionColor,
+        dismissActionContentColor = contentColor,
+    ) {
+        Text(
+            text = data.visuals.message,
+            maxLines = Int.MAX_VALUE,
+            softWrap = true,
+            overflow = TextOverflow.Clip,
+        )
     }
 }

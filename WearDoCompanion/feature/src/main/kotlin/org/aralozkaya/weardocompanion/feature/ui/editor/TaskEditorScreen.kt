@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -50,7 +51,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
-import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -86,6 +86,7 @@ import org.aralozkaya.weardo.shared.model.ReminderRelation
 import org.aralozkaya.weardo.shared.model.TaskStatus
 import org.aralozkaya.weardocompanion.feature.ui.WearDoTestTags
 import org.aralozkaya.weardocompanion.feature.ui.rememberContainerTransformBounds
+import org.aralozkaya.weardocompanion.feature.ui.tasks.WearDoSnackbar
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
@@ -174,12 +175,13 @@ fun TaskEditorScreen(
             .nestedScroll(scrollBehavior.nestedScrollConnection)
             .testTag(WearDoTestTags.EDITOR_SCREEN),
         snackbarHost = {
-            SnackbarHost(snackbarHostState) { data ->
-                Snackbar(
-                    snackbarData = data,
-                    containerColor = MaterialTheme.colorScheme.errorContainer,
-                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                    dismissActionContentColor = MaterialTheme.colorScheme.onErrorContainer,
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier.imePadding(),
+            ) { data ->
+                WearDoSnackbar(
+                    data = data,
+                    isError = true,
                     modifier = Modifier.testTag(WearDoTestTags.EDITOR_ERROR_BANNER),
                 )
             }
@@ -249,6 +251,7 @@ fun TaskEditorScreen(
                     end = padding.calculateEndPadding(layoutDirection),
                     top = padding.calculateTopPadding(),
                 )
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(
                     start = 16.dp,

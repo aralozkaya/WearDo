@@ -55,6 +55,8 @@ interface WearDoAppContainer {
     val watchInstallClient: WatchInstallClient
     val watchInstallCoordinator: WatchInstallCoordinator
     val dataLayerSyncHandler: CompanionDataLayerSyncHandler
+    val syncStatusTracker: PhoneSyncStatusTracker
+        get() = PhoneSyncStatusTrackerRegistry.forCoordinator(syncCoordinator)
     val ioDispatcher: CoroutineDispatcher
     val mainDispatcher: CoroutineDispatcher
     val receiverScope: CoroutineScope
@@ -207,6 +209,10 @@ class DefaultWearDoAppContainer(
             wearDataLayerClient = wearDataLayerClient,
             reminderScheduler = reminderScheduler,
         )
+    }
+
+    override val syncStatusTracker: PhoneSyncStatusTracker by lazy {
+        PhoneSyncStatusTrackerRegistry.forCoordinator(syncCoordinator)
     }
 
     override val receiverScope: CoroutineScope by lazy {

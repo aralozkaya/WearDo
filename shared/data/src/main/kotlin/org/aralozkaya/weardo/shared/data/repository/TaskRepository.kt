@@ -3,6 +3,8 @@ package org.aralozkaya.weardo.shared.data.repository
 import androidx.room.withTransaction
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
@@ -42,6 +44,16 @@ data class PendingMutation(
 interface TaskRepository {
     fun observeTasks(filter: TaskFilter = TaskFilter()): Flow<List<TodoTask>>
     fun observeTask(id: String): Flow<TodoTask?>
+    fun observeTaskByUid(uid: String): Flow<TodoTask?> =
+        observeTasks(TaskFilter(includeCompleted = true))
+            .map { tasks -> tasks.firstOrNull { it.uid == uid } }
+            .distinctUntilChanged()
+    fun observeTaskSummaryByUid(uid: String): Flow<String?> =
+        observeTaskByUid(uid)
+            .map { it?.summary }
+            .distinctUntilChanged()
+    suspend fun getTaskSummaryByUid(uid: String): String? =
+        observeTaskByUid(uid).first()?.summary
     fun observeSubtasks(parentUid: String): Flow<List<TodoTask>>
     suspend fun getTask(id: String): TodoTask?
     suspend fun upsertLocalTask(task: TodoTask): TodoTask
@@ -89,16 +101,34 @@ class RoomTaskRepository(
             .map { rows ->
                 PriorityStatusUtils.filterAndSort(rows.map { it.toDomain() }, filter)
             }
+            .distinctUntilChanged()
             .flowOn(ioDispatcher)
 
     override fun observeTask(id: String): Flow<TodoTask?> =
         taskDao.observeTaskById(id)
             .map { it?.toDomain() }
+            .distinctUntilChanged()
             .flowOn(ioDispatcher)
+
+    override fun observeTaskByUid(uid: String): Flow<TodoTask?> =
+        taskDao.observeTaskByUid(uid)
+            .map { it?.toDomain() }
+            .distinctUntilChanged()
+            .flowOn(ioDispatcher)
+
+    override fun observeTaskSummaryByUid(uid: String): Flow<String?> =
+        taskDao.observeTaskSummaryByUid(uid)
+            .distinctUntilChanged()
+            .flowOn(ioDispatcher)
+
+    override suspend fun getTaskSummaryByUid(uid: String): String? = withContext(ioDispatcher) {
+        taskDao.getTaskSummaryByUid(uid)
+    }
 
     override fun observeSubtasks(parentUid: String): Flow<List<TodoTask>> =
         taskDao.observeSubtasks(parentUid)
             .map { rows -> rows.map { it.toDomain() } }
+            .distinctUntilChanged()
             .flowOn(ioDispatcher)
 
     override suspend fun getTask(id: String): TodoTask? = withContext(ioDispatcher) {

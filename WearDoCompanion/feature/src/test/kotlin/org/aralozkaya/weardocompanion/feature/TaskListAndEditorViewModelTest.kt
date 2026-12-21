@@ -1240,4 +1240,173 @@ class TaskListAndEditorViewModelTest {
         val internalFlow = isSyncingField.get(vm) as kotlinx.coroutines.flow.StateFlow<Boolean>
         assertThat(internalFlow.value).isFalse()
     }
+
+    @Test
+    fun taskList_toggleComplete_surfacesNormalizedSyncOutcomeFailureAndThrowable() = runBlocking {
+        container.settingsRepository.updateSyncConfig {
+            it.copy(
+                mode = SyncMode.DIRECT_CALDAV,
+                serverUrl = "https://cal.example.com/dav/",
+                username = "alice",
+                password = "secret",
+                selectedCollectionUrls = listOf("https://cal.example.com/dav/tasks/"),
+            )
+        }
+        val task = container.taskRepository.upsertLocalTask(
+            TodoTask(
+                id = "toggle-err-1",
+                uid = "uid-toggle-err-1",
+                collectionId = "https://cal.example.com/dav/tasks/",
+                summary = "Toggle Sync Fail Task",
+            ),
+        )
+
+        var mode = 0
+        val failingCoordinator = object : SyncCoordinator {
+            override suspend fun syncNow(trigger: SyncTrigger): SyncOutcome {
+                return if (mode == 0) {
+                    SyncOutcome.Failure("ro", retryable = false)
+                } else {
+                    throw IllegalStateException("xy")
+                }
+            }
+
+            override fun schedulePeriodicSync(intervalMinutes: Int) = Unit
+            override fun cancelPeriodicSync() = Unit
+        }
+
+        val vm = createTrackedViewModel {
+            TaskListViewModel(
+                taskRepository = container.taskRepository,
+                settingsRepository = container.settingsRepository,
+                syncCoordinator = failingCoordinator,
+                icsFileService = container.icsFileService,
+                reminderScheduler = container.reminderScheduler,
+                watchInstallCoordinator = container.watchInstallCoordinator,
+                ioDispatcher = Dispatchers.IO,
+                nowProvider = { fixedNow },
+            )
+        }
+        val collectorJob = launch { vm.uiState.collect { } }
+        try {
+            vm.toggleComplete(task.id)
+            val afterOutcomeFailure = withTimeout(5_000) {
+                vm.uiState.first { it.statusMessageEvent != null }
+            }
+            assertThat(afterOutcomeFailure.statusMessage).isEqualTo("Failed syncing task changes. (ro)")
+            assertThat(afterOutcomeFailure.statusMessageEvent?.isError).isTrue()
+            val firstEventId = afterOutcomeFailure.statusMessageEvent!!.id
+
+            mode = 1
+            vm.toggleComplete(task.id)
+            val afterThrowable = withTimeout(5_000) {
+                vm.uiState.first { (it.statusMessageEvent?.id ?: 0L) > firstEventId }
+            }
+            assertThat(afterThrowable.statusMessage)
+                .isEqualTo("Failed syncing task changes. (IllegalStateException: xy)")
+            assertThat(afterThrowable.statusMessageEvent?.isError).isTrue()
+        } finally {
+            collectorJob.cancel()
+        }
+    }
+
+    @Test
+    fun editor_saveAndDelete_navigateBackOfflineFirstWhileSurfacingSyncFailureToTaskList() = runBlocking {
+        container.settingsRepository.updateSyncConfig {
+            it.copy(
+                mode = SyncMode.DIRECT_CALDAV,
+                serverUrl = "https://cal.example.com/dav/",
+                username = "alice",
+                password = "secret",
+                selectedCollectionUrls = listOf("https://cal.example.com/dav/tasks/"),
+            )
+        }
+        var nextOutcome: SyncOutcome = SyncOutcome.Failure(
+            reason = "HTTP 502 Bad Gateway: Upstream CalDAV error while saving task",
+            retryable = true,
+        )
+        val sharedCoordinator = object : SyncCoordinator {
+            override suspend fun syncNow(trigger: SyncTrigger): SyncOutcome = nextOutcome
+            override fun schedulePeriodicSync(intervalMinutes: Int) = Unit
+            override fun cancelPeriodicSync() = Unit
+        }
+
+        val listVm = createTrackedViewModel {
+            TaskListViewModel(
+                taskRepository = container.taskRepository,
+                settingsRepository = container.settingsRepository,
+                syncCoordinator = sharedCoordinator,
+                icsFileService = container.icsFileService,
+                reminderScheduler = container.reminderScheduler,
+                watchInstallCoordinator = container.watchInstallCoordinator,
+                ioDispatcher = Dispatchers.IO,
+                nowProvider = { fixedNow },
+            )
+        }
+        val editorVm = createTrackedViewModel {
+            TaskEditorViewModel(
+                taskRepository = container.taskRepository,
+                settingsRepository = container.settingsRepository,
+                syncCoordinator = sharedCoordinator,
+                reminderScheduler = container.reminderScheduler,
+                ioDispatcher = Dispatchers.IO,
+                nowProvider = { fixedNow },
+            )
+        }
+
+        val listCollector = launch { listVm.uiState.collect { } }
+        try {
+            editorVm.load(taskId = null, initialParentUid = null)
+            withTimeout(5_000) { editorVm.uiState.first { it.isLoaded } }
+
+            editorVm.updateSummary("Offline-First Sync Error Task")
+            editorVm.saveTask()
+            val afterSave = withTimeout(5_000) {
+                editorVm.uiState.first { it.savedSuccessfully && !it.isSaving }
+            }
+            assertThat(afterSave.savedSuccessfully).isTrue()
+
+            val listAfterSave = withTimeout(5_000) {
+                listVm.uiState.first { it.statusMessageEvent != null }
+            }
+            assertThat(listAfterSave.statusMessage)
+                .isEqualTo("HTTP 502 Bad Gateway: Upstream CalDAV error while saving task")
+            assertThat(listAfterSave.statusMessageEvent?.isError).isTrue()
+            val saveEventId = listAfterSave.statusMessageEvent!!.id
+            listVm.clearStatusMessage(saveEventId)
+
+            val savedTask = container.taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+                .single { it.summary == "Offline-First Sync Error Task" }
+
+            nextOutcome = SyncOutcome.Failure(reason = "ro", retryable = false)
+            val deleteEditorVm = createTrackedViewModel {
+                TaskEditorViewModel(
+                    taskRepository = container.taskRepository,
+                    settingsRepository = container.settingsRepository,
+                    syncCoordinator = sharedCoordinator,
+                    reminderScheduler = container.reminderScheduler,
+                    ioDispatcher = Dispatchers.IO,
+                    nowProvider = { fixedNow },
+                )
+            }
+            deleteEditorVm.load(taskId = savedTask.id, initialParentUid = null)
+            withTimeout(5_000) { deleteEditorVm.uiState.first { it.isLoaded && it.isEditingExisting } }
+
+            deleteEditorVm.deleteTask()
+            val afterDelete = withTimeout(5_000) {
+                deleteEditorVm.uiState.first { it.deletedSuccessfully && !it.isSaving }
+            }
+            assertThat(afterDelete.deletedSuccessfully).isTrue()
+            assertThat(container.taskRepository.getTask(savedTask.id)).isNull()
+
+            val listAfterDelete = withTimeout(5_000) {
+                listVm.uiState.first { (it.statusMessageEvent?.id ?: 0L) > saveEventId }
+            }
+            assertThat(listAfterDelete.statusMessage)
+                .isEqualTo("Task deleted locally, but sync failed. (ro)")
+            assertThat(listAfterDelete.statusMessageEvent?.isError).isTrue()
+        } finally {
+            listCollector.cancel()
+        }
+    }
 }

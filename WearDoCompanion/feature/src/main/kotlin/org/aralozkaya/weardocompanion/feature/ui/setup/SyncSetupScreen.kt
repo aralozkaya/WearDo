@@ -12,10 +12,12 @@ import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -36,7 +38,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
-import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -54,12 +55,15 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import org.aralozkaya.weardo.shared.model.SyncMode
 import org.aralozkaya.weardo.shared.sync.DmfsAvailability
 import org.aralozkaya.weardocompanion.feature.ui.WearDoTestTags
+import org.aralozkaya.weardocompanion.feature.ui.tasks.WearDoSnackbar
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
@@ -107,25 +111,13 @@ fun SyncSetupScreen(
             .nestedScroll(scrollBehavior.nestedScrollConnection)
             .testTag(WearDoTestTags.SETUP_SCREEN),
         snackbarHost = {
-            SnackbarHost(snackbarHostState) { data ->
-                val isError = uiState.errorMessage != null
-                Snackbar(
-                    snackbarData = data,
-                    containerColor = if (isError) {
-                        MaterialTheme.colorScheme.errorContainer
-                    } else {
-                        MaterialTheme.colorScheme.inverseSurface
-                    },
-                    contentColor = if (isError) {
-                        MaterialTheme.colorScheme.onErrorContainer
-                    } else {
-                        MaterialTheme.colorScheme.inverseOnSurface
-                    },
-                    dismissActionContentColor = if (isError) {
-                        MaterialTheme.colorScheme.onErrorContainer
-                    } else {
-                        MaterialTheme.colorScheme.inverseOnSurface
-                    },
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier.imePadding(),
+            ) { data ->
+                WearDoSnackbar(
+                    data = data,
+                    isError = data.visuals.withDismissAction,
                 )
             }
         },
@@ -151,6 +143,7 @@ fun SyncSetupScreen(
                     end = padding.calculateEndPadding(layoutDirection),
                     top = padding.calculateTopPadding(),
                 )
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(
                     start = 16.dp,
@@ -217,6 +210,10 @@ fun SyncSetupScreen(
                             label = { Text("Server / Principal URL") },
                             placeholder = { Text("https://cloud.example.com/remote.php/dav") },
                             singleLine = true,
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Uri,
+                                imeAction = ImeAction.Next,
+                            ),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag(WearDoTestTags.INPUT_SERVER_URL),
@@ -226,6 +223,9 @@ fun SyncSetupScreen(
                             onValueChange = viewModel::updateUsername,
                             label = { Text("Username") },
                             singleLine = true,
+                            keyboardOptions = KeyboardOptions(
+                                imeAction = ImeAction.Next,
+                            ),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag(WearDoTestTags.INPUT_USERNAME),
@@ -236,6 +236,10 @@ fun SyncSetupScreen(
                             label = { Text("App Password / Password") },
                             visualTransformation = PasswordVisualTransformation(),
                             singleLine = true,
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Password,
+                                imeAction = ImeAction.Done,
+                            ),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .testTag(WearDoTestTags.INPUT_PASSWORD),

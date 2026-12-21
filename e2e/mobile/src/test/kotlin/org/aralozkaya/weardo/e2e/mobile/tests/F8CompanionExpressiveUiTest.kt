@@ -1,6 +1,8 @@
 package org.aralozkaya.weardo.e2e.mobile.tests
 
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
@@ -568,6 +570,90 @@ class F8CompanionExpressiveUiTest {
                     .fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.onNodeWithText("Remote T3-15").assertIsDisplayed()
+    }
+
+    @Test
+    fun r3_phoneMutationCalDavFailures_surfaceFullMultiLineSnackbarWithoutTruncation() {
+        server.configureStandardNextcloudCollections()
+        val collectionUrl = server.url("/dav/calendars/alice/tasks-only/")
+        val longDetail =
+            "SabreDAV VObject validation rejected property on line 14 — " +
+                "invalid DTSTART timezone parameter in VTODO component; verify server calendar configuration " +
+                "and collection ACL permissions before retrying."
+        runBlocking {
+            host.container.settingsRepository.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = server.wellKnownUrl(),
+                    username = "alice",
+                    password = "secret",
+                    selectedCollectionUrls = listOf(collectionUrl),
+                )
+            }
+            host.container.taskRepository.upsertLocalTask(
+                VTodoFixtureFactory.minimalTask(
+                    uid = "phone-err-1",
+                    collectionId = collectionUrl,
+                    summary = "Toggle Fail Task",
+                ),
+            )
+        }
+
+        // 1. Toggle completion hits HTTP 500 XML error -> full multi-line Snackbar without truncation
+        server.enqueueStatus(
+            code = 500,
+            body = """
+                <?xml version="1.0" encoding="utf-8"?>
+                <d:error xmlns:d="DAV:" xmlns:s="http://sabredav.org/ns">
+                  <s:message>$longDetail</s:message>
+                </d:error>
+            """.trimIndent(),
+            methodFilter = "PUT",
+        )
+
+        composeRule.setContent {
+            WearDoCompanionApp(container = host.container, autoCheckWatchInstallOnStart = false)
+        }
+
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag(WearDoTestTags.taskCheckbox("phone-err-1")).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag(WearDoTestTags.TASK_LIST_LAZY_COLUMN)
+            .performScrollToNode(hasTestTag(WearDoTestTags.taskItem("phone-err-1")))
+        composeRule.onNodeWithTag(WearDoTestTags.taskCheckbox("phone-err-1")).performClick()
+
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithText(longDetail, substring = true).fetchSemanticsNodes().isNotEmpty()
+        }
+        val snackbarNode = composeRule.onNodeWithText(longDetail, substring = true).assertIsDisplayed()
+        val textLayouts = mutableListOf<TextLayoutResult>()
+        snackbarNode.fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action?.invoke(textLayouts)
+        assertThat(textLayouts).isNotEmpty()
+        val layout = textLayouts.first()
+        assertThat(layout.layoutInput.maxLines).isEqualTo(Int.MAX_VALUE)
+        assertThat(layout.layoutInput.softWrap).isTrue()
+        assertThat(layout.layoutInput.overflow).isEqualTo(TextOverflow.Clip)
+        assertThat(layout.didOverflowHeight).isFalse()
+        assertThat(layout.multiParagraph.didExceedMaxLines).isFalse()
+
+        composeRule.onAllNodes(hasContentDescription("Dismiss")).onFirst().performClick()
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithText(longDetail, substring = true).fetchSemanticsNodes().isEmpty()
+        }
+
+        // 2. Editor save hits HTTP 400 with short "ro" body -> navigates back offline-first and shows full error Snackbar
+        server.enqueueStatus(code = 400, body = "ro", methodFilter = "PUT")
+        composeRule.onNodeWithTag(WearDoTestTags.FAB_CREATE_TASK).performClick()
+        composeRule.onNodeWithTag(WearDoTestTags.EDITOR_SCREEN).assertIsDisplayed()
+        composeRule.onNodeWithTag(WearDoTestTags.INPUT_SUMMARY).performTextInput("Save Fail Task")
+        composeRule.onNodeWithTag(WearDoTestTags.BTN_SAVE_TASK).performClick()
+
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag(WearDoTestTags.TASK_LIST_SCREEN).fetchSemanticsNodes().isNotEmpty() &&
+                composeRule.onAllNodesWithText("PUT failed with HTTP 400: ro", substring = true)
+                    .fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText("PUT failed with HTTP 400: ro", substring = true).assertIsDisplayed()
     }
 
     private fun assertTaskPresentAfterScroll(id: String) {

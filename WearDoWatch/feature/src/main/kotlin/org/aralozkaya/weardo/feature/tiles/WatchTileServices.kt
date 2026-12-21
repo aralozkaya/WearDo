@@ -16,6 +16,7 @@ import androidx.wear.protolayout.material3.PrimaryLayoutMargins
 import androidx.wear.protolayout.material3.TitleCardStyle
 import androidx.wear.protolayout.material3.Typography
 import androidx.wear.protolayout.material3.buttonGroup
+import androidx.wear.protolayout.material3.materialScopeWithResources
 import androidx.wear.protolayout.material3.primaryLayout
 import androidx.wear.protolayout.material3.text
 import androidx.wear.protolayout.material3.textButton
@@ -43,7 +44,10 @@ import java.time.Instant
 
 abstract class BaseWearDoTileService(
     private val layoutOption: TileLayoutOption,
-) : Material3TileService() {
+) : Material3TileService(
+    allowDynamicTheme = true,
+    defaultColorScheme = expressiveWatchTileColorScheme(),
+) {
 
     private companion object {
         val TILE_SAFE_MARGINS = PrimaryLayoutMargins.customizedPrimaryLayoutMargin(
@@ -87,11 +91,18 @@ abstract class BaseWearDoTileService(
             applicationContext.packageName,
             "org.aralozkaya.weardo.MainActivity",
         )
-        val layout = when (layoutOption) {
-            TileLayoutOption.COMPACT_SUMMARY -> buildCompactSummaryLayout(snapshot, launchComponent)
-            TileLayoutOption.SPLIT_NEXT_TASKS -> buildSplitNextTasksLayout(snapshot, launchComponent)
-            TileLayoutOption.FULL_PAGE_TASK_LIST -> buildFullPageTaskListLayout(snapshot, launchComponent)
-            TileLayoutOption.SIMPLE_TASK_LIST -> buildSimpleTaskListLayout(snapshot, launchComponent)
+        val layout = if (snapshot.useDynamicColor) {
+            buildLayoutForOption(snapshot, launchComponent)
+        } else {
+            materialScopeWithResources(
+                context = applicationContext,
+                protoLayoutScope = requestParams.scope,
+                deviceConfiguration = requestParams.deviceConfiguration,
+                allowDynamicTheme = false,
+                defaultColorScheme = expressiveWatchTileColorScheme(),
+            ) {
+                buildLayoutForOption(snapshot, launchComponent)
+            }
         }
 
         return TileBuilders.Tile.Builder()
@@ -101,6 +112,16 @@ abstract class BaseWearDoTileService(
                 TimelineBuilders.Timeline.fromLayoutElement(layout),
             )
             .build()
+    }
+
+    private fun MaterialScope.buildLayoutForOption(
+        snapshot: WatchTileSnapshot,
+        launchComponent: ComponentName,
+    ): LayoutElementBuilders.LayoutElement = when (layoutOption) {
+        TileLayoutOption.COMPACT_SUMMARY -> buildCompactSummaryLayout(snapshot, launchComponent)
+        TileLayoutOption.SPLIT_NEXT_TASKS -> buildSplitNextTasksLayout(snapshot, launchComponent)
+        TileLayoutOption.FULL_PAGE_TASK_LIST -> buildFullPageTaskListLayout(snapshot, launchComponent)
+        TileLayoutOption.SIMPLE_TASK_LIST -> buildSimpleTaskListLayout(snapshot, launchComponent)
     }
 
     private fun MaterialScope.openAppClickable(
@@ -248,7 +269,7 @@ abstract class BaseWearDoTileService(
                         },
                         content = {
                             text(
-                                text = "Tap to add a task".layoutString,
+                                text = "Tap below to open".layoutString,
                                 typography = Typography.BODY_SMALL,
                                 color = colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -448,7 +469,7 @@ abstract class BaseWearDoTileService(
                         },
                         content = {
                             text(
-                                text = "Tap below to add or change filter".layoutString,
+                                text = "Tap below to open or filter".layoutString,
                                 typography = Typography.BODY_SMALL,
                                 color = colorScheme.onSurfaceVariant,
                                 maxLines = if (isSmallDisplay) 1 else 2,
@@ -798,40 +819,35 @@ abstract class BaseWearDoTileService(
                     }
                     .build()
 
-                val bottomLabel = when {
-                    visibleTasks.isEmpty() -> "Add task"
-                    overflowCount > 0 -> "+$overflowCount more"
-                    else -> "Open"
-                }
-                val bottomClickable = if (visibleTasks.isEmpty()) {
-                    createTaskClickable(launchComponent)
+                val bottomBar = if (visibleTasks.isEmpty()) {
+                    null
                 } else {
-                    openAppClickable(launchComponent)
+                    val bottomLabel = if (overflowCount > 0) "+$overflowCount more" else "Open"
+                    LayoutElementBuilders.Box.Builder()
+                        .setWidth(expand())
+                        .setHeight(dp(bottomBarHeight))
+                        .setModifiers(
+                            ModifiersBuilders.Modifiers.Builder()
+                                .setPadding(
+                                    ModifiersBuilders.Padding.Builder()
+                                        .setStart(dp(bottomSideInsetDp))
+                                        .setEnd(dp(bottomSideInsetDp))
+                                        .build(),
+                                )
+                                .build(),
+                        )
+                        .addContent(
+                            simpleListPill(
+                                label = bottomLabel,
+                                onClick = openAppClickable(launchComponent),
+                                contentDesc = if (overflowCount > 0) "$overflowCount more tasks. Tap to open WearDo." else bottomLabel,
+                                backgroundColor = colorScheme.primary.prop,
+                                textColor = colorScheme.onPrimary,
+                                heightDp = bottomBarHeight,
+                            ),
+                        )
+                        .build()
                 }
-                val bottomBar = LayoutElementBuilders.Box.Builder()
-                    .setWidth(expand())
-                    .setHeight(dp(bottomBarHeight))
-                    .setModifiers(
-                        ModifiersBuilders.Modifiers.Builder()
-                            .setPadding(
-                                ModifiersBuilders.Padding.Builder()
-                                    .setStart(dp(bottomSideInsetDp))
-                                    .setEnd(dp(bottomSideInsetDp))
-                                    .build(),
-                            )
-                            .build(),
-                    )
-                    .addContent(
-                        simpleListPill(
-                            label = bottomLabel,
-                            onClick = bottomClickable,
-                            contentDesc = if (overflowCount > 0) "$overflowCount more tasks. Tap to open WearDo." else bottomLabel,
-                            backgroundColor = colorScheme.primary.prop,
-                            textColor = colorScheme.onPrimary,
-                            heightDp = bottomBarHeight,
-                        ),
-                    )
-                    .build()
 
                 LayoutElementBuilders.Column.Builder()
                     .setWidth(expand())
@@ -839,8 +855,12 @@ abstract class BaseWearDoTileService(
                     .addContent(topBar)
                     .addContent(LayoutElementBuilders.Spacer.Builder().setHeight(dp(2f)).build())
                     .addContent(listBody)
-                    .addContent(LayoutElementBuilders.Spacer.Builder().setHeight(dp(2f)).build())
-                    .addContent(bottomBar)
+                    .apply {
+                        if (bottomBar != null) {
+                            addContent(LayoutElementBuilders.Spacer.Builder().setHeight(dp(2f)).build())
+                            addContent(bottomBar)
+                        }
+                    }
                     .build()
             },
         )
@@ -914,8 +934,6 @@ abstract class BaseWearDoTileService(
         val hasPaging = slice.totalPages > 1
         val rightLabel = if (hasPaging) {
             "${slice.safePage + 1}/${slice.totalPages} ›"
-        } else if (slice.tasks.isEmpty()) {
-            "Add"
         } else {
             "Open"
         }

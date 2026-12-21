@@ -34,6 +34,7 @@ data class WatchTileSnapshot(
     val widgetFilter: WidgetTaskFilter = WidgetTaskFilter.OPEN,
     val widgetSortOrder: TaskSortOrder = TaskSortOrder.DUE_DATE,
     val pageIndex: Int = 0,
+    val useDynamicColor: Boolean = true,
 )
 
 object WatchTileDataLoader {
@@ -134,7 +135,7 @@ object WatchTileDataLoader {
         now: Instant = Instant.now(),
         layoutOption: TileLayoutOption = TileLayoutOption.FULL_PAGE_TASK_LIST,
     ): WatchTileSnapshot {
-        val settings = container.settingsRepository.getAppSettings()
+        val settings = container.settingsRepository.observeAppSettings().first()
         val widgetSort = settings.widgetSortOrderFor(layoutOption)
         val allTasks = container.taskRepository
             .observeTasks(TaskFilter(includeCompleted = true, sortOrder = widgetSort))
@@ -145,6 +146,7 @@ object WatchTileDataLoader {
             now = now,
             widgetFilter = settings.widgetFilterFor(layoutOption),
             pageIndex = settings.widgetPageFor(layoutOption),
+            useDynamicColor = settings.useDynamicColor,
         )
     }
 
@@ -155,6 +157,7 @@ object WatchTileDataLoader {
         widgetFilter: WidgetTaskFilter = WidgetTaskFilter.OPEN,
         pageIndex: Int = 0,
         zoneId: ZoneId = ZoneId.systemDefault(),
+        useDynamicColor: Boolean = true,
     ): WatchTileSnapshot {
         val visibleTasks = allTasks.filter { it.syncState != SyncState.PENDING_DELETE }
         val sortedActive = PriorityStatusUtils.sortTasks(
@@ -190,6 +193,7 @@ object WatchTileDataLoader {
             widgetFilter = widgetFilter,
             widgetSortOrder = sortOrder,
             pageIndex = pageIndex.coerceAtLeast(0),
+            useDynamicColor = useDynamicColor,
         )
     }
 }

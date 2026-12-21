@@ -2,7 +2,6 @@ package org.aralozkaya.weardo.feature.ui.detail
 
 import org.aralozkaya.weardo.feature.ui.WatchIcons
 
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -60,6 +59,7 @@ fun WatchTaskDetailScreen(
     onDeleteConfirm: () -> Unit,
     onNavigateBack: () -> Unit,
     modifier: Modifier = Modifier,
+    onDismissError: () -> Unit = {},
 ) {
     LaunchedEffect(uiState.deleted) {
         if (uiState.deleted) {
@@ -106,7 +106,7 @@ fun WatchTaskDetailScreen(
                 .testTag(WearDoWatchTestTags.WATCH_TASK_DETAIL_LIST),
         ) {
             if (task == null) {
-                item(key = "missing_task") {
+                item(key = "missing_task", contentType = "missing_task") {
                     Card(
                         onClick = onNavigateBack,
                         transformation = SurfaceTransformation(transformationSpec),
@@ -122,15 +122,12 @@ fun WatchTaskDetailScreen(
                     }
                 }
             } else {
-                item(key = "summary_header") {
-                    val titleColor by animateColorAsState(
-                        targetValue = if (isDone) {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        } else {
-                            MaterialTheme.colorScheme.onSurface
-                        },
-                        label = "detailTitleColor",
-                    )
+                item(key = "summary_header", contentType = "summary_header") {
+                    val titleColor = if (isDone) {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    } else {
+                        MaterialTheme.colorScheme.onSurface
+                    }
                     Card(
                         onClick = { onEditClick(task.id) },
                         transformation = SurfaceTransformation(transformationSpec),
@@ -161,7 +158,7 @@ fun WatchTaskDetailScreen(
                 }
 
                 task.description?.takeIf { it.isNotBlank() }?.let { desc ->
-                    item(key = "description") {
+                    item(key = "description", contentType = "info_card") {
                         DetailInfoCard(
                             label = "Description",
                             value = desc,
@@ -170,7 +167,7 @@ fun WatchTaskDetailScreen(
                 }
 
                 task.dtStart?.let { start ->
-                    item(key = "dtStart") {
+                    item(key = "dtStart", contentType = "info_card") {
                         DetailInfoCard(
                             label = "Start",
                             value = DateTimeUtils.formatDisplayDateTime(start),
@@ -179,7 +176,7 @@ fun WatchTaskDetailScreen(
                 }
 
                 task.due?.let { due ->
-                    item(key = "due") {
+                    item(key = "due", contentType = "info_card") {
                         DetailInfoCard(
                             label = "Due",
                             value = DateTimeUtils.formatDisplayDateTime(due),
@@ -188,7 +185,7 @@ fun WatchTaskDetailScreen(
                 }
 
                 if (task.categories.isNotEmpty()) {
-                    item(key = "categories") {
+                    item(key = "categories", contentType = "info_card") {
                         DetailInfoCard(
                             label = "Categories",
                             value = task.categories.joinToString(", "),
@@ -197,7 +194,7 @@ fun WatchTaskDetailScreen(
                 }
 
                 task.recurrenceRule?.takeIf { it.isNotBlank() }?.let { rrule ->
-                    item(key = "rrule") {
+                    item(key = "rrule", contentType = "info_card") {
                         DetailInfoCard(
                             label = "Recurrence",
                             value = rrule,
@@ -206,7 +203,7 @@ fun WatchTaskDetailScreen(
                 }
 
                 if (task.reminders.isNotEmpty()) {
-                    item(key = "reminders") {
+                    item(key = "reminders", contentType = "info_card") {
                         val reminderSummary = task.reminders.joinToString(", ") {
                             DateTimeUtils.formatOffsetMinutes(it.offsetMinutes)
                         }
@@ -218,7 +215,7 @@ fun WatchTaskDetailScreen(
                 }
 
                 task.parentUid?.takeIf { it.isNotBlank() }?.let { parentUid ->
-                    item(key = "parent") {
+                    item(key = "parent", contentType = "info_card") {
                         DetailInfoCard(
                             label = "Parent",
                             value = uiState.parentSummary ?: parentUid,
@@ -232,7 +229,11 @@ fun WatchTaskDetailScreen(
                         title = "Subtasks (${uiState.subtasks.size})",
                         transformationSpec = transformationSpec,
                     )
-                    items(items = uiState.subtasks, key = { "sub_${it.id}" }) { subtask ->
+                    items(
+                        items = uiState.subtasks,
+                        key = { "sub_${it.id}" },
+                        contentType = { "subtask_checkbox" },
+                    ) { subtask ->
                         val subDone = PriorityStatusUtils.isDone(subtask.status)
                         CheckboxButton(
                             checked = subDone,
@@ -253,7 +254,7 @@ fun WatchTaskDetailScreen(
                     }
                 }
 
-                item(key = "add_subtask_action") {
+                item(key = "add_subtask_action", contentType = "action_button") {
                     FilledTonalButton(
                         onClick = { onAddSubtaskClick(task.uid) },
                         transformation = SurfaceTransformation(transformationSpec),
@@ -275,7 +276,7 @@ fun WatchTaskDetailScreen(
                     )
                 }
 
-                item(key = "delete_action") {
+                item(key = "delete_action", contentType = "delete_button") {
                     Button(
                         onClick = { showDeleteDialog = true },
                         transformation = SurfaceTransformation(transformationSpec),
@@ -324,6 +325,33 @@ fun WatchTaskDetailScreen(
             },
             title = { Text("Delete task?") },
             text = { Text("This will remove the task from watch and sync deletion.") },
+        )
+
+        AlertDialog(
+            visible = uiState.errorMessage != null,
+            onDismissRequest = onDismissError,
+            title = { Text("Sync error") },
+            text = {
+                Text(
+                    text = uiState.errorMessage.orEmpty(),
+                    softWrap = true,
+                    maxLines = Int.MAX_VALUE,
+                    overflow = TextOverflow.Clip,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag(WearDoWatchTestTags.WATCH_DETAIL_ERROR_TEXT),
+                )
+            },
+            edgeButton = {
+                EdgeButton(
+                    onClick = onDismissError,
+                    buttonSize = EdgeButtonSize.Small,
+                    modifier = Modifier.testTag(WearDoWatchTestTags.WATCH_ERROR_DIALOG_OK),
+                ) {
+                    Text("OK")
+                }
+            },
+            modifier = Modifier.testTag(WearDoWatchTestTags.WATCH_ERROR_DIALOG),
         )
     }
 }

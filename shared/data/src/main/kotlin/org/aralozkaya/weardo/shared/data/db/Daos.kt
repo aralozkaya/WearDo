@@ -20,6 +20,16 @@ interface TaskDao {
     fun observeTaskById(id: String): Flow<TaskWithReminders?>
 
     @Transaction
+    @Query("SELECT * FROM tasks WHERE uid = :uid AND syncState != 'PENDING_DELETE' LIMIT 1")
+    fun observeTaskByUid(uid: String): Flow<TaskWithReminders?>
+
+    @Query("SELECT summary FROM tasks WHERE uid = :uid AND syncState != 'PENDING_DELETE' LIMIT 1")
+    fun observeTaskSummaryByUid(uid: String): Flow<String?>
+
+    @Query("SELECT summary FROM tasks WHERE uid = :uid AND syncState != 'PENDING_DELETE' LIMIT 1")
+    suspend fun getTaskSummaryByUid(uid: String): String?
+
+    @Transaction
     @Query("SELECT * FROM tasks WHERE parentUid = :parentUid AND syncState != 'PENDING_DELETE'")
     fun observeSubtasks(parentUid: String): Flow<List<TaskWithReminders>>
 

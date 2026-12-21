@@ -199,6 +199,7 @@ class DataStoreSettingsRepository(
     override fun observeAppSettings(): Flow<AppSettings> =
         preferencesDataStore.data
             .map(::decodeAppSettings)
+            .distinctUntilChanged()
             .flowOn(ioDispatcher)
 
     override suspend fun getAppSettings(): AppSettings = withContext(ioDispatcher) {
@@ -323,6 +324,7 @@ class DataStoreSettingsRepository(
     override fun observeDirectories(): Flow<List<CalDavDirectory>> =
         directoryDao.observeDirectories()
             .map { rows -> rows.map { it.toDomain() } }
+            .distinctUntilChanged()
             .flowOn(ioDispatcher)
 
     override suspend fun saveDirectories(directories: List<CalDavDirectory>) {

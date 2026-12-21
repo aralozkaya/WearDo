@@ -31,6 +31,8 @@ import org.aralozkaya.weardo.shared.data.db.WearDoDatabase
 import org.aralozkaya.weardo.shared.data.repository.DataStoreSettingsRepository
 import org.aralozkaya.weardo.shared.data.repository.InMemoryCredentialStore
 import org.aralozkaya.weardo.shared.data.repository.RoomTaskRepository
+import org.aralozkaya.weardo.shared.model.CalDavDirectory
+import org.aralozkaya.weardo.shared.model.SyncConfig
 import org.aralozkaya.weardo.shared.model.SyncMode
 import org.aralozkaya.weardo.shared.model.SyncState
 import org.aralozkaya.weardo.shared.model.TaskFilter
@@ -1600,5 +1602,154 @@ class DefaultSyncCoordinatorDirectCalDavTest {
             assertThat(taskRepository.getTask("u-ghost-412")).isNull()
             assertThat(taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()).isEmpty()
             assertThat(taskRepository.getPendingOperations()).isEmpty()
+        }
+
+    @Test
+    fun directCalDav_enableOutboundRelayFalse_suppressesDataLayerRelay_whileTruePublishes() =
+        runTest(testDispatcher) {
+            val server = serverRule.server
+            val colUrl = server.url("/dav/calendars/alice/tasks/").toString()
+            settingsRepository.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = server.url("/dav/").toString(),
+                    username = "alice",
+                    password = "secret",
+                    selectedCollectionUrls = listOf(colUrl),
+                    relayFallbackEnabled = true,
+                )
+            }
+
+            var pushedConfigs = 0
+            var publishedSnapshots = 0
+            val spyDataLayer = object : WearDataLayerClient {
+                override suspend fun isWatchAppInstalled(): Boolean = true
+                override suspend fun getConnectedNodes(): List<WearNodeInfo> = emptyList()
+                override suspend fun pushSyncConfig(config: SyncConfig): Boolean {
+                    pushedConfigs++
+                    return true
+                }
+                override suspend fun readLatestSyncConfig(): SyncConfig? = null
+                override suspend fun publishTasksSnapshot(tasks: List<TodoTask>, directories: List<CalDavDirectory>): Boolean {
+                    publishedSnapshots++
+                    return true
+                }
+                override suspend fun readLatestTasksSnapshot(): WearTasksSnapshotPayload? = null
+                override suspend fun sendSyncRequest(request: WearSyncRequestPayload): Int = 0
+                override suspend fun sendTaskMutation(mutation: WearTaskMutationPayload): Int = 0
+            }
+
+            val emptyMultistatus = """<D:multistatus xmlns:D="DAV:"/>"""
+            server.enqueue(MockResponse.Builder().code(207).body(emptyMultistatus).build())
+            val watchCoordinator = DefaultSyncCoordinator(
+                taskRepository = taskRepository,
+                settingsRepository = settingsRepository,
+                calDavClient = calDavClient,
+                wearDataLayerClient = spyDataLayer,
+                ioDispatcher = testDispatcher,
+                enableOutboundRelay = false,
+            )
+            val watchOutcome = watchCoordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
+            assertThat(watchOutcome).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(pushedConfigs).isEqualTo(0)
+            assertThat(publishedSnapshots).isEqualTo(0)
+
+            server.enqueue(MockResponse.Builder().code(207).body(emptyMultistatus).build())
+            val phoneCoordinator = DefaultSyncCoordinator(
+                taskRepository = taskRepository,
+                settingsRepository = settingsRepository,
+                calDavClient = calDavClient,
+                wearDataLayerClient = spyDataLayer,
+                ioDispatcher = testDispatcher,
+                enableOutboundRelay = true,
+            )
+            val phoneOutcome = phoneCoordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
+            assertThat(phoneOutcome).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(pushedConfigs).isEqualTo(1)
+            assertThat(publishedSnapshots).isEqualTo(1)
+        }
+
+    @Test
+    fun directCalDav_unexpectedExceptions_convertToNormalizedFailureReasons_andPropagateCancellation() =
+        runTest(testDispatcher) {
+            val server = serverRule.server
+            val colUrl = server.url("/dav/calendars/alice/tasks/").toString()
+            settingsRepository.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = server.url("/dav/").toString(),
+                    username = "alice",
+                    password = "secret",
+                    selectedCollectionUrls = emptyList(),
+                )
+            }
+
+            var throwMode = "none"
+            val throwingClient = CalDavClient(
+                baseClient = okhttp3.OkHttpClient.Builder()
+                    .addInterceptor { chain ->
+                        when (throwMode) {
+                            "short" -> throw IllegalStateException("ro")
+                            "null_msg" -> throw RuntimeException(null as String?)
+                            "cancel" -> throw CancellationException("User cancelled")
+                            else -> chain.proceed(chain.request())
+                        }
+                    }
+                    .build(),
+                ioDispatcher = testDispatcher,
+            )
+            val resilientCoordinator = DefaultSyncCoordinator(
+                taskRepository = taskRepository,
+                settingsRepository = settingsRepository,
+                calDavClient = throwingClient,
+                ioDispatcher = testDispatcher,
+            )
+
+            // 1. Unexpected IllegalStateException("ro") during resolveTargetCollections -> normalized Failure
+            throwMode = "short"
+            val discoveryFailure = resilientCoordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
+            assertThat(discoveryFailure).isInstanceOf(SyncOutcome.Failure::class.java)
+            val discoveryReason = (discoveryFailure as SyncOutcome.Failure).reason
+            assertThat(discoveryReason).contains("CalDAV discovery failed")
+            assertThat(discoveryReason).contains("IllegalStateException: ro")
+
+            // 2. Unexpected RuntimeException(null) during mutation push & REPORT pull -> normalized Failure
+            settingsRepository.updateSyncConfig { it.copy(selectedCollectionUrls = listOf(colUrl)) }
+            taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "ex-1",
+                    uid = "uid-ex-1",
+                    collectionId = colUrl,
+                    summary = "Conflict task",
+                    syncState = SyncState.CONFLICT,
+                ),
+            )
+            throwMode = "null_msg"
+            val pushFailure = resilientCoordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
+            assertThat(pushFailure).isInstanceOf(SyncOutcome.Failure::class.java)
+            assertThat((pushFailure as SyncOutcome.Failure).reason).contains("RuntimeException")
+
+            // Mark ex-1 as CONFLICT so push skips it and REPORT pull path is exercised
+            taskRepository.markMutationConflict("ex-1", "HTTP 412")
+            val pullFailure = resilientCoordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
+            assertThat(pullFailure).isInstanceOf(SyncOutcome.Failure::class.java)
+            assertThat((pullFailure as SyncOutcome.Failure).reason).contains("RuntimeException")
+
+            // 3. resolveConflictKeepLocal & resolveConflictAcceptServer convert unexpected RuntimeException("ro") cleanly
+            throwMode = "short"
+            val keepLocalFailure = resilientCoordinator.resolveConflictKeepLocal("ex-1")
+            assertThat(keepLocalFailure).isInstanceOf(SyncOutcome.Failure::class.java)
+            assertThat((keepLocalFailure as SyncOutcome.Failure).reason).contains("IllegalStateException: ro")
+
+            val acceptServerFailure = resilientCoordinator.resolveConflictAcceptServer("ex-1")
+            assertThat(acceptServerFailure).isInstanceOf(SyncOutcome.Failure::class.java)
+            assertThat((acceptServerFailure as SyncOutcome.Failure).reason).contains("IllegalStateException: ro")
+
+            // 4. CancellationException still propagates
+            throwMode = "cancel"
+            val cancelCaught = runCatching {
+                resilientCoordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
+            }.exceptionOrNull()
+            assertThat(cancelCaught).isInstanceOf(CancellationException::class.java)
         }
 }

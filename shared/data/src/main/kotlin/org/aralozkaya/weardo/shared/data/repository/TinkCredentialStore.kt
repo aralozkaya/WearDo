@@ -17,6 +17,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
@@ -29,10 +30,13 @@ import kotlinx.serialization.json.Json
 import org.aralozkaya.weardo.shared.data.repository.DataStoreRetryUtils.updateDataWithMoveRetry
 import org.aralozkaya.weardo.shared.model.CalDavCredentials
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.charset.StandardCharsets
 import java.security.GeneralSecurityException
+import java.security.KeyStore
+import kotlinx.coroutines.CancellationException
 
 @Serializable
 internal data class StoredCredentialsPayload(
@@ -57,6 +61,30 @@ private object StoredCredentialsSerializer : Serializer<StoredCredentialsPayload
 
     override suspend fun writeTo(t: StoredCredentialsPayload, output: OutputStream) {
         output.write(json.encodeToString(t).toByteArray(StandardCharsets.UTF_8))
+    }
+}
+
+private class RecoveringCredentialSerializer(
+    private val delegate: Serializer<StoredCredentialsPayload>,
+) : Serializer<StoredCredentialsPayload> {
+    override val defaultValue: StoredCredentialsPayload = delegate.defaultValue
+
+    override suspend fun readFrom(input: InputStream): StoredCredentialsPayload {
+        return try {
+            delegate.readFrom(input)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (ce: CorruptionException) {
+            throw ce
+        } catch (ex: GeneralSecurityException) {
+            throw CorruptionException("Corrupted encrypted credentials payload", ex)
+        } catch (ex: Exception) {
+            throw CorruptionException("Unreadable encrypted credentials payload", ex)
+        }
+    }
+
+    override suspend fun writeTo(t: StoredCredentialsPayload, output: OutputStream) {
+        delegate.writeTo(t, output)
     }
 }
 
@@ -109,12 +137,14 @@ class TinkCredentialStore private constructor(
                     )
                 }
             }
+            .distinctUntilChanged()
             .flowOn(ioDispatcher)
 
     companion object {
         private const val KEYSET_NAME = "weardo_credentials_keyset"
         private const val KEYSET_PREFS = "weardo_credentials_keyset_prefs"
-        private const val MASTER_KEY_URI = "android-keystore://weardo_credentials_master_key"
+        private const val MASTER_KEY_ALIAS = "weardo_credentials_master_key"
+        private const val MASTER_KEY_URI = "android-keystore://$MASTER_KEY_ALIAS"
         private const val STORE_FILENAME = "weardo_credentials.pb"
 
         @SuppressLint("ApplySharedPref")
@@ -126,39 +156,74 @@ class TinkCredentialStore private constructor(
             val appContext = context.applicationContext
             val storeFile = File(appContext.filesDir, "datastore/$STORE_FILENAME")
 
-            val keysetManagerBuilder = AndroidKeysetManager.Builder()
+            fun buildAead(): Aead = AndroidKeysetManager.Builder()
                 .withSharedPref(appContext, KEYSET_NAME, KEYSET_PREFS)
                 .withKeyTemplate(KeyTemplates.get("AES256_GCM"))
                 .withMasterKeyUri(MASTER_KEY_URI)
+                .build()
+                .keysetHandle
+                .getPrimitive(RegistryConfiguration.get(), Aead::class.java)
 
             val aead: Aead = try {
-                keysetManagerBuilder.build().keysetHandle.getPrimitive(
-                    RegistryConfiguration.get(),
-                    Aead::class.java,
-                )
-            } catch (ex: GeneralSecurityException) {
-                // Recover from invalidated/corrupted keystore by resetting prefs & regenerating keyset.
-                appContext.getSharedPreferences(KEYSET_PREFS, Context.MODE_PRIVATE).edit().clear().commit()
-                storeFile.delete()
-                keysetManagerBuilder.build().keysetHandle.getPrimitive(
-                    RegistryConfiguration.get(),
-                    Aead::class.java,
-                )
+                buildAead()
+            } catch (ex: Exception) {
+                if (ex !is GeneralSecurityException &&
+                    ex !is IOException &&
+                    ex !is IllegalStateException &&
+                    ex !is IllegalArgumentException
+                ) {
+                    throw ex
+                }
+                // Recover from invalidated/corrupted keystore or keyset prefs by resetting state & regenerating keyset.
+                resetCorruptedKeysetState(appContext, storeFile)
+                buildAead()
             }
 
-            val serializer = AeadSerializer(
+            return createWithAead(aead = aead, storeFile = storeFile, ioDispatcher = ioDispatcher)
+        }
+
+        @SuppressLint("ApplySharedPref")
+        private fun resetCorruptedKeysetState(appContext: Context, storeFile: File) {
+            runCatching {
+                appContext.getSharedPreferences(KEYSET_PREFS, Context.MODE_PRIVATE).edit().clear().commit()
+            }
+            runCatching {
+                appContext.deleteSharedPreferences(KEYSET_PREFS)
+            }
+            runCatching {
+                storeFile.delete()
+                storeFile.parentFile?.listFiles()?.forEach { file ->
+                    if (file.name.startsWith(STORE_FILENAME)) {
+                        file.delete()
+                    }
+                }
+            }
+            runCatching {
+                val keyStore = KeyStore.getInstance("AndroidKeyStore")
+                keyStore.load(null)
+                if (keyStore.containsAlias(MASTER_KEY_ALIAS)) {
+                    keyStore.deleteEntry(MASTER_KEY_ALIAS)
+                }
+            }
+        }
+
+        internal fun createWithAead(
+            aead: Aead,
+            storeFile: File,
+            ioDispatcher: CoroutineDispatcher,
+            scope: CoroutineScope = CoroutineScope(ioDispatcher + SupervisorJob()),
+        ): TinkCredentialStore {
+            val baseSerializer = AeadSerializer(
                 aead = aead,
                 wrappedSerializer = StoredCredentialsSerializer,
                 associatedData = "weardo.credentials.v1".toByteArray(StandardCharsets.UTF_8),
             )
-
             val dataStore = DataStoreFactory.create(
-                serializer = serializer,
+                serializer = RecoveringCredentialSerializer(baseSerializer),
                 corruptionHandler = ReplaceFileCorruptionHandler { StoredCredentialsPayload() },
-                scope = CoroutineScope(ioDispatcher + SupervisorJob()),
+                scope = scope,
                 produceFile = { storeFile },
             )
-
             return TinkCredentialStore(dataStore, ioDispatcher)
         }
 

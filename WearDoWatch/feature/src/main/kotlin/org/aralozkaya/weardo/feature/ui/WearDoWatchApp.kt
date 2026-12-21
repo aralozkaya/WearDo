@@ -17,6 +17,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavType
 import androidx.navigation.navArgument
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import androidx.wear.compose.material3.AppScaffold
 import androidx.wear.compose.material3.TimeText
 import androidx.wear.compose.navigation.SwipeDismissableNavHost
@@ -35,7 +37,12 @@ import org.aralozkaya.weardo.feature.ui.tasks.WatchFilterScreen
 import org.aralozkaya.weardo.feature.ui.tasks.WatchTaskListScreen
 import org.aralozkaya.weardo.feature.ui.tasks.WatchTaskListViewModel
 import org.aralozkaya.weardo.feature.ui.theme.WearDoWatchTheme
-import org.aralozkaya.weardo.shared.model.AppSettings
+import org.aralozkaya.weardo.shared.model.ThemeMode
+
+private data class WatchThemeSettings(
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val useDynamicColor: Boolean = true,
+)
 
 object WatchRoutes {
     const val TASK_LIST = "watch_tasks"
@@ -62,14 +69,23 @@ fun WearDoWatchApp(
     initialTaskRequestId: Long = 0L,
     initialCreateTaskRequestId: Long = 0L,
 ) {
-    val appSettings by container.settingsRepository.observeAppSettings()
-        .collectAsStateWithLifecycle(initialValue = AppSettings())
+    val themeSettingsFlow = remember(container) {
+        container.settingsRepository.observeAppSettings()
+            .map { settings ->
+                WatchThemeSettings(
+                    themeMode = settings.themeMode,
+                    useDynamicColor = settings.useDynamicColor,
+                )
+            }
+            .distinctUntilChanged()
+    }
+    val themeSettings by themeSettingsFlow.collectAsStateWithLifecycle(initialValue = WatchThemeSettings())
     val context = LocalContext.current
 
     CompositionLocalProvider(LocalWearDoWatchContainer provides container) {
         WearDoWatchTheme(
-            themeMode = appSettings.themeMode,
-            useDynamicColor = appSettings.useDynamicColor,
+            themeMode = themeSettings.themeMode,
+            useDynamicColor = themeSettings.useDynamicColor,
         ) {
             val navController = rememberSwipeDismissableNavController()
             val factory = remember(container, context) {
@@ -169,6 +185,7 @@ fun WearDoWatchApp(
                                 },
                                 onDeleteConfirm = vm::deleteTask,
                                 onNavigateBack = { navController.popBackStack() },
+                                onDismissError = vm::clearErrorMessage,
                             )
                         }
 
@@ -274,6 +291,7 @@ private class WearDoWatchViewModelFactory(
                 reminderScheduler = container.reminderScheduler,
                 widgetRefresher = container.widgetRefresher,
                 ioDispatcher = container.ioDispatcher,
+                syncStatusTracker = container.syncStatusTracker,
             ) as T
             WatchTaskEditorViewModel::class.java -> WatchTaskEditorViewModel(
                 taskRepository = container.taskRepository,
@@ -282,6 +300,7 @@ private class WearDoWatchViewModelFactory(
                 reminderScheduler = container.reminderScheduler,
                 widgetRefresher = container.widgetRefresher,
                 ioDispatcher = container.ioDispatcher,
+                syncStatusTracker = container.syncStatusTracker,
             ) as T
             WatchSettingsViewModel::class.java -> WatchSettingsViewModel(
                 settingsRepository = container.settingsRepository,

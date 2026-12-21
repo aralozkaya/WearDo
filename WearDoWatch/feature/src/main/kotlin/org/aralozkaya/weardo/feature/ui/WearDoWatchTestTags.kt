@@ -35,6 +35,7 @@ object WearDoWatchTestTags {
     const val WATCH_DETAIL_ADD_SUBTASK_BUTTON = "watch_detail_add_subtask_button"
     const val WATCH_DETAIL_DELETE_BUTTON = "watch_detail_delete_button"
     const val WATCH_DETAIL_CONFIRM_DELETE = "watch_detail_confirm_delete"
+    const val WATCH_DETAIL_ERROR_TEXT = "watch_detail_error_text"
     fun detailSubtaskRow(subtaskId: String): String = "watch_detail_subtask_$subtaskId"
 
     const val WATCH_TASK_EDITOR_SCREEN = "watch_task_editor_screen"

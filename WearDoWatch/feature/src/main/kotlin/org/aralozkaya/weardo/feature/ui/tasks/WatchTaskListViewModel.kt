@@ -1,28 +1,31 @@
 package org.aralozkaya.weardo.feature.ui.tasks
 
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import org.aralozkaya.weardo.feature.alerts.WatchReminderNotificationPoster
 import org.aralozkaya.weardo.feature.alerts.WatchReminderSchedulerContract
 import org.aralozkaya.weardo.feature.di.InMemoryWatchSyncStatusTracker
-import org.aralozkaya.weardo.feature.di.WatchSyncStatusSnapshot
 import org.aralozkaya.weardo.feature.sync.WatchWidgetRefresher
 import org.aralozkaya.weardo.shared.data.repository.SettingsRepository
 import org.aralozkaya.weardo.shared.data.repository.TaskRepository
-import org.aralozkaya.weardo.shared.model.AppSettings
 import org.aralozkaya.weardo.shared.model.DateTimeUtils
+import org.aralozkaya.weardo.shared.model.ErrorMessageFormatter
 import org.aralozkaya.weardo.shared.model.PriorityStatusUtils
 import org.aralozkaya.weardo.shared.model.SyncConfig
 import org.aralozkaya.weardo.shared.model.SyncMode
@@ -45,16 +48,23 @@ enum class WatchQuickFilter {
     HIGH_PRIORITY,
 }
 
+@Immutable
+data class WatchTaskRowUi(
+    val id: String,
+    val summary: String,
+    val isDone: Boolean,
+    val metaText: String? = null,
+)
+
 data class WatchTaskListUiState(
-    val allTasks: List<TodoTask> = emptyList(),
-    val visibleTasks: List<TodoTask> = emptyList(),
-    val subtaskCountsByParentUid: Map<String, Int> = emptyMap(),
+    val visibleRows: List<WatchTaskRowUi> = emptyList(),
     val quickFilter: WatchQuickFilter = WatchQuickFilter.OPEN,
     val sortOrder: TaskSortOrder = TaskSortOrder.DUE_DATE,
     val showCompletedTasks: Boolean = true,
     val compactWatchCards: Boolean = false,
     val hapticsEnabled: Boolean = true,
     val syncConfig: SyncConfig = SyncConfig(),
+    val isLoading: Boolean = true,
     val isSyncing: Boolean = false,
     val lastSyncedAt: Instant? = null,
     val isPeriodicScheduled: Boolean = false,
@@ -62,7 +72,7 @@ data class WatchTaskListUiState(
     val conflictCount: Int = 0,
     val statusMessage: String? = null,
     val errorMessage: String? = null,
-    val needsCompanionSetup: Boolean = true,
+    val needsCompanionSetup: Boolean = false,
 )
 
 class WatchTaskListViewModel(
@@ -88,35 +98,53 @@ class WatchTaskListViewModel(
     private var pendingManualSyncTrigger: SyncTrigger? = null
     private val mutationMutex = Mutex()
 
-    private data class RepoData(
-        val tasks: List<TodoTask> = emptyList(),
-        val appSettings: AppSettings = AppSettings(),
-        val syncConfig: SyncConfig = SyncConfig(),
+    private data class ListUiPrefs(
+        val sortOrder: TaskSortOrder = TaskSortOrder.DUE_DATE,
+        val showCompletedTasks: Boolean = true,
+        val compactWatchCards: Boolean = false,
+        val hapticsEnabled: Boolean = true,
     )
 
-    private val repoDataFlow = combine(
-        taskRepository.observeTasks(TaskFilter(includeCompleted = true)),
-        settingsRepository.observeAppSettings(),
-        settingsRepository.observeSyncConfig(),
-    ) { tasks, appSettings, syncConfig ->
-        RepoData(tasks, appSettings, syncConfig)
-    }.onStart { emit(RepoData()) }
+    private data class ProcessedTaskList(
+        val visibleRows: List<WatchTaskRowUi>,
+        val quickFilter: WatchQuickFilter,
+        val pendingMutationCount: Int,
+        val conflictCount: Int,
+    )
 
-    val uiState: StateFlow<WatchTaskListUiState> = combine(
-        repoDataFlow,
-        syncStatusTracker.status,
-        combine(quickFilterFlow, isSyncingFlow) { q, s -> q to s },
-        combine(statusMessageFlow, errorMessageFlow) { m, e -> m to e },
-    ) { repo, syncStatus, (quickFilter, isSyncing), (statusMessage, errorMessage) ->
-        val includeCompleted = when (quickFilter) {
-            WatchQuickFilter.ALL -> true
-            else -> false
+    private data class RepoMeta(
+        val prefs: ListUiPrefs,
+        val syncConfig: SyncConfig,
+        val needsCompanionSetup: Boolean,
+    )
+
+    private val listPrefsFlow: Flow<ListUiPrefs> = settingsRepository.observeAppSettings()
+        .map { settings ->
+            ListUiPrefs(
+                sortOrder = settings.sortOrder,
+                showCompletedTasks = settings.showCompletedTasks,
+                compactWatchCards = settings.compactWatchCards,
+                hapticsEnabled = settings.hapticsEnabled,
+            )
         }
+        .distinctUntilChanged()
+
+    private val sortOrderFlow: Flow<TaskSortOrder> = listPrefsFlow
+        .map { it.sortOrder }
+        .distinctUntilChanged()
+
+    // Decoupled from syncStatusTracker.status so sync ticks never re-sort or re-group tasks.
+    private val processedTasksFlow: Flow<ProcessedTaskList?> = combine(
+        taskRepository.observeTasks(TaskFilter(includeCompleted = true)),
+        sortOrderFlow,
+        quickFilterFlow,
+    ) { tasks, sortOrder, quickFilter ->
+        val includeCompleted = quickFilter == WatchQuickFilter.ALL
         val baseFiltered = PriorityStatusUtils.filterAndSort(
-            tasks = repo.tasks,
+            tasks = tasks,
             filter = TaskFilter(
                 includeCompleted = includeCompleted,
-                sortOrder = repo.appSettings.sortOrder,
+                sortOrder = sortOrder,
             ),
         )
         val now = nowProvider()
@@ -126,56 +154,109 @@ class WatchTaskListViewModel(
             WatchQuickFilter.DUE_TODAY -> baseFiltered.filter { DateTimeUtils.isDueToday(it, now, zoneId) }
             WatchQuickFilter.HIGH_PRIORITY -> baseFiltered.filter { ReminderTriggerCalculator.isHighPriority(it) }
         }
-        val subtaskCounts = repo.tasks
+        val subtaskCounts = tasks
             .mapNotNull { it.parentUid?.takeIf { p -> p.isNotBlank() } }
             .groupingBy { it }
             .eachCount()
 
-        val needsSetup = when (repo.syncConfig.mode) {
-            SyncMode.LOCAL_ONLY -> repo.syncConfig.serverUrl.isBlank()
-            SyncMode.DIRECT_CALDAV -> repo.syncConfig.serverUrl.isBlank()
-            SyncMode.COMPANION_RELAY,
-            SyncMode.DAVX5_RELAY,
-            SyncMode.DAVX5_PROVIDER -> false
+        val rows = finalVisible.map { task ->
+            val isDone = PriorityStatusUtils.isDone(task.status)
+            val subtaskCount = subtaskCounts[task.uid] ?: 0
+            val metaParts = buildList {
+                if (task.priority > 0) add("P${task.priority}")
+                task.due?.let { add(DateTimeUtils.formatDisplayDate(it, zoneId)) }
+                if (task.percentComplete in 1..99) add("${task.percentComplete}%")
+                if (subtaskCount > 0) add("$subtaskCount sub")
+            }
+            WatchTaskRowUi(
+                id = task.id,
+                summary = task.summary,
+                isDone = isDone,
+                metaText = metaParts.takeIf { it.isNotEmpty() }?.joinToString(" · "),
+            )
         }
-
-        WatchTaskListUiState(
-            allTasks = repo.tasks,
-            visibleTasks = finalVisible,
-            subtaskCountsByParentUid = subtaskCounts,
+        ProcessedTaskList(
+            visibleRows = rows,
             quickFilter = quickFilter,
-            sortOrder = repo.appSettings.sortOrder,
-            showCompletedTasks = repo.appSettings.showCompletedTasks,
-            compactWatchCards = repo.appSettings.compactWatchCards,
-            hapticsEnabled = repo.appSettings.hapticsEnabled,
-            syncConfig = repo.syncConfig,
-            isSyncing = isSyncing,
-            lastSyncedAt = syncStatus.lastSyncedAt,
-            isPeriodicScheduled = syncStatus.isPeriodicScheduled,
-            pendingMutationCount = repo.tasks.count {
+            pendingMutationCount = tasks.count {
                 it.syncState == SyncState.PENDING_CREATE ||
                     it.syncState == SyncState.PENDING_UPDATE ||
                     it.syncState == SyncState.PENDING_DELETE
             },
-            conflictCount = repo.tasks.count { it.syncState == SyncState.CONFLICT },
-            statusMessage = statusMessage ?: syncStatus.lastSyncMessage,
-            errorMessage = errorMessage,
+            conflictCount = tasks.count { it.syncState == SyncState.CONFLICT },
+        )
+    }
+        .distinctUntilChanged()
+        .flowOn(ioDispatcher)
+        .map<ProcessedTaskList, ProcessedTaskList?> { it }
+        .onStart { emit(null) }
+
+    private val repoMetaFlow: Flow<RepoMeta?> = combine(
+        listPrefsFlow,
+        settingsRepository.observeSyncConfig().distinctUntilChanged(),
+    ) { prefs, syncConfig ->
+        val needsSetup = when (syncConfig.mode) {
+            SyncMode.LOCAL_ONLY -> syncConfig.serverUrl.isBlank()
+            SyncMode.DIRECT_CALDAV -> syncConfig.serverUrl.isBlank()
+            SyncMode.COMPANION_RELAY,
+            SyncMode.DAVX5_RELAY,
+            SyncMode.DAVX5_PROVIDER -> false
+        }
+        RepoMeta(
+            prefs = prefs,
+            syncConfig = syncConfig,
             needsCompanionSetup = needsSetup,
         )
-    }.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = run {
-            val initialSyncStatus = syncStatusTracker.status.value
-            WatchTaskListUiState(
-                isSyncing = isSyncingFlow.value,
-                lastSyncedAt = initialSyncStatus.lastSyncedAt,
-                isPeriodicScheduled = initialSyncStatus.isPeriodicScheduled,
-                statusMessage = statusMessageFlow.value ?: initialSyncStatus.lastSyncMessage,
-                errorMessage = errorMessageFlow.value,
-            )
-        },
-    )
+    }
+        .distinctUntilChanged()
+        .flowOn(ioDispatcher)
+        .map<RepoMeta, RepoMeta?> { it }
+        .onStart { emit(null) }
+
+    val uiState: StateFlow<WatchTaskListUiState> = combine(
+        processedTasksFlow,
+        repoMetaFlow,
+        syncStatusTracker.status,
+        combine(quickFilterFlow, isSyncingFlow) { q, s -> q to s },
+        combine(statusMessageFlow, errorMessageFlow) { m, e -> m to e },
+    ) { processed, meta, syncStatus, (quickFilter, isSyncing), (statusMessage, errorMessage) ->
+        val activeError = errorMessage ?: syncStatus.lastErrorMessage
+        WatchTaskListUiState(
+            visibleRows = processed?.visibleRows ?: emptyList(),
+            quickFilter = processed?.quickFilter ?: quickFilter,
+            sortOrder = meta?.prefs?.sortOrder ?: TaskSortOrder.DUE_DATE,
+            showCompletedTasks = meta?.prefs?.showCompletedTasks ?: true,
+            compactWatchCards = meta?.prefs?.compactWatchCards ?: false,
+            hapticsEnabled = meta?.prefs?.hapticsEnabled ?: true,
+            syncConfig = meta?.syncConfig ?: SyncConfig(),
+            isLoading = processed == null || meta == null,
+            isSyncing = isSyncing,
+            lastSyncedAt = syncStatus.lastSyncedAt,
+            isPeriodicScheduled = syncStatus.isPeriodicScheduled,
+            pendingMutationCount = processed?.pendingMutationCount ?: 0,
+            conflictCount = processed?.conflictCount ?: 0,
+            statusMessage = statusMessage ?: syncStatus.lastSyncMessage,
+            errorMessage = activeError,
+            needsCompanionSetup = meta?.needsCompanionSetup ?: false,
+        )
+    }
+        .distinctUntilChanged()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = run {
+                val initialSyncStatus = syncStatusTracker.status.value
+                WatchTaskListUiState(
+                    isLoading = true,
+                    isSyncing = isSyncingFlow.value,
+                    lastSyncedAt = initialSyncStatus.lastSyncedAt,
+                    isPeriodicScheduled = initialSyncStatus.isPeriodicScheduled,
+                    statusMessage = statusMessageFlow.value ?: initialSyncStatus.lastSyncMessage,
+                    errorMessage = errorMessageFlow.value ?: initialSyncStatus.lastErrorMessage,
+                    needsCompanionSetup = false,
+                )
+            },
+        )
 
     fun setQuickFilter(filter: WatchQuickFilter) {
         quickFilterFlow.value = filter
@@ -202,16 +283,39 @@ class WatchTaskListViewModel(
                         reminderScheduler.scheduleTaskReminders(updated)
                     }
                     widgetRefresher.refreshAll()
+                    val preSeq = syncStatusTracker.status.value.updateSeq
                     val config = settingsRepository.getSyncConfig()
                     if (config.mode != SyncMode.LOCAL_ONLY) {
-                        val preSeq = syncStatusTracker.status.value.updateSeq
                         try {
-                            syncCoordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+                            when (val outcome = syncCoordinator.syncNow(SyncTrigger.LOCAL_MUTATION)) {
+                                is SyncOutcome.Failure -> {
+                                    val err = ErrorMessageFormatter.normalizeUserError(outcome.reason, "Sync failed.")
+                                    statusMessageFlow.value = err
+                                    errorMessageFlow.value = err
+                                    if (syncStatusTracker.status.value.updateSeq == preSeq) {
+                                        syncStatusTracker.recordSyncError(err)
+                                    }
+                                }
+                                is SyncOutcome.PartialConflict -> {
+                                    val msg = ErrorMessageFormatter.normalizeUserError(
+                                        outcome.message,
+                                        "Sync conflict detected.",
+                                    )
+                                    statusMessageFlow.value = msg
+                                    if (syncStatusTracker.status.value.updateSeq == preSeq) {
+                                        syncStatusTracker.recordSyncResult(msg, nowProvider())
+                                    }
+                                }
+                                is SyncOutcome.Success -> {
+                                    errorMessageFlow.value = null
+                                }
+                            }
                         } catch (t: Throwable) {
                             if (t is CancellationException) throw t
-                            val err = t.message ?: "Sync failed"
+                            val err = ErrorMessageFormatter.fromThrowable(t, "Sync failed.")
                             statusMessageFlow.value = err
                             errorMessageFlow.value = err
+                            syncStatusTracker.recordSyncError(err)
                         }
                         if (syncStatusTracker.status.value.updateSeq == preSeq) {
                             widgetRefresher.refreshAll()
@@ -220,7 +324,7 @@ class WatchTaskListViewModel(
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                val err = t.message ?: "Failed updating task"
+                val err = ErrorMessageFormatter.fromThrowable(t, "Failed updating task.")
                 statusMessageFlow.value = err
                 errorMessageFlow.value = err
             }
@@ -240,12 +344,35 @@ class WatchTaskListViewModel(
                     if (config.mode != SyncMode.LOCAL_ONLY) {
                         val preSeq = syncStatusTracker.status.value.updateSeq
                         try {
-                            syncCoordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+                            when (val outcome = syncCoordinator.syncNow(SyncTrigger.LOCAL_MUTATION)) {
+                                is SyncOutcome.Failure -> {
+                                    val err = ErrorMessageFormatter.normalizeUserError(outcome.reason, "Sync failed.")
+                                    statusMessageFlow.value = err
+                                    errorMessageFlow.value = err
+                                    if (syncStatusTracker.status.value.updateSeq == preSeq) {
+                                        syncStatusTracker.recordSyncError(err)
+                                    }
+                                }
+                                is SyncOutcome.PartialConflict -> {
+                                    val msg = ErrorMessageFormatter.normalizeUserError(
+                                        outcome.message,
+                                        "Sync conflict detected.",
+                                    )
+                                    statusMessageFlow.value = msg
+                                    if (syncStatusTracker.status.value.updateSeq == preSeq) {
+                                        syncStatusTracker.recordSyncResult(msg, nowProvider())
+                                    }
+                                }
+                                is SyncOutcome.Success -> {
+                                    errorMessageFlow.value = null
+                                }
+                            }
                         } catch (t: Throwable) {
                             if (t is CancellationException) throw t
-                            val err = t.message ?: "Sync failed"
+                            val err = ErrorMessageFormatter.fromThrowable(t, "Sync failed.")
                             statusMessageFlow.value = err
                             errorMessageFlow.value = err
+                            syncStatusTracker.recordSyncError(err)
                         }
                         if (syncStatusTracker.status.value.updateSeq == preSeq) {
                             widgetRefresher.refreshAll()
@@ -254,7 +381,7 @@ class WatchTaskListViewModel(
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                val err = t.message ?: "Failed deleting task"
+                val err = ErrorMessageFormatter.fromThrowable(t, "Failed deleting task.")
                 statusMessageFlow.value = err
                 errorMessageFlow.value = err
             }
@@ -291,12 +418,35 @@ class WatchTaskListViewModel(
                 if (config.mode != SyncMode.LOCAL_ONLY) {
                     val preSeq = syncStatusTracker.status.value.updateSeq
                     try {
-                        syncCoordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+                        when (val outcome = syncCoordinator.syncNow(SyncTrigger.LOCAL_MUTATION)) {
+                            is SyncOutcome.Failure -> {
+                                val err = ErrorMessageFormatter.normalizeUserError(outcome.reason, "Sync failed.")
+                                statusMessageFlow.value = err
+                                errorMessageFlow.value = err
+                                if (syncStatusTracker.status.value.updateSeq == preSeq) {
+                                    syncStatusTracker.recordSyncError(err)
+                                }
+                            }
+                            is SyncOutcome.PartialConflict -> {
+                                val msg = ErrorMessageFormatter.normalizeUserError(
+                                    outcome.message,
+                                    "Sync conflict detected.",
+                                )
+                                statusMessageFlow.value = msg
+                                if (syncStatusTracker.status.value.updateSeq == preSeq) {
+                                    syncStatusTracker.recordSyncResult(msg, nowProvider())
+                                }
+                            }
+                            is SyncOutcome.Success -> {
+                                errorMessageFlow.value = null
+                            }
+                        }
                     } catch (t: Throwable) {
                         if (t is CancellationException) throw t
-                        val err = t.message ?: "Sync failed"
+                        val err = ErrorMessageFormatter.fromThrowable(t, "Sync failed.")
                         statusMessageFlow.value = err
                         errorMessageFlow.value = err
+                        syncStatusTracker.recordSyncError(err)
                     }
                     if (syncStatusTracker.status.value.updateSeq == preSeq) {
                         widgetRefresher.refreshAll()
@@ -304,7 +454,7 @@ class WatchTaskListViewModel(
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                val err = t.message ?: "Failed adding task"
+                val err = ErrorMessageFormatter.fromThrowable(t, "Failed adding task.")
                 statusMessageFlow.value = err
                 errorMessageFlow.value = err
             }
@@ -349,21 +499,30 @@ class WatchTaskListViewModel(
                                         widgetRefresher.refreshAll()
                                         syncStatusTracker.recordSyncResult(msg, nowProvider())
                                     }
+                                    errorMessageFlow.value = null
                                     statusMessageFlow.value = msg
                                 }
                                 is SyncOutcome.PartialConflict -> {
+                                    val msg = ErrorMessageFormatter.normalizeUserError(
+                                        outcome.message,
+                                        "Sync conflict detected.",
+                                    )
                                     val hookHandled = syncStatusTracker.status.value.updateSeq != preSeq
                                     if (!hookHandled) {
                                         val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
                                         reminderScheduler.syncSchedules(allTasks)
                                         widgetRefresher.refreshAll()
-                                        syncStatusTracker.recordSyncResult(outcome.message, nowProvider())
+                                        syncStatusTracker.recordSyncResult(msg, nowProvider())
                                     }
-                                    statusMessageFlow.value = outcome.message
+                                    statusMessageFlow.value = msg
                                 }
                                 is SyncOutcome.Failure -> {
-                                    statusMessageFlow.value = outcome.reason
-                                    errorMessageFlow.value = outcome.reason
+                                    val err = ErrorMessageFormatter.normalizeUserError(outcome.reason, "Sync failed.")
+                                    statusMessageFlow.value = err
+                                    errorMessageFlow.value = err
+                                    if (syncStatusTracker.status.value.updateSeq == preSeq) {
+                                        syncStatusTracker.recordSyncError(err)
+                                    }
                                 }
                             }
                         }
@@ -382,9 +541,10 @@ class WatchTaskListViewModel(
                     }
                 } catch (t: Throwable) {
                     if (t is CancellationException) throw t
-                    val err = t.message ?: "Sync failed"
+                    val err = ErrorMessageFormatter.fromThrowable(t, "Sync failed.")
                     statusMessageFlow.value = err
                     errorMessageFlow.value = err
+                    syncStatusTracker.recordSyncError(err)
                 } finally {
                     if (!completedNormally) {
                         synchronized(syncLock) {
@@ -434,10 +594,13 @@ class WatchTaskListViewModel(
     }
 
     fun clearErrorMessage() {
-        val currentError = errorMessageFlow.value
-        if (currentError != null && statusMessageFlow.value == currentError) {
+        val currentLocal = errorMessageFlow.value
+        val currentTracker = syncStatusTracker.status.value.lastErrorMessage
+        val activeError = currentLocal ?: currentTracker
+        if (activeError != null && statusMessageFlow.value == activeError) {
             statusMessageFlow.value = null
         }
         errorMessageFlow.value = null
+        syncStatusTracker.clearSyncError()
     }
 }

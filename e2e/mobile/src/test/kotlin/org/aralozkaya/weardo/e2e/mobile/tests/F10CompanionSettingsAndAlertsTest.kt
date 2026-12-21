@@ -5,6 +5,7 @@ import android.app.AlarmManager
 import android.app.Application
 import android.app.NotificationManager
 import android.content.Intent
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assertIsDisplayed
@@ -28,6 +29,8 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.work.WorkManager
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
@@ -632,6 +635,46 @@ class F10CompanionSettingsAndAlertsTest {
         composeRule.onNodeWithTag(WearDoTestTags.taskCheckbox(created.id)).performClick()
         composeRule.waitUntil(5_000) {
             composeRule.onAllNodesWithTag(WearDoTestTags.taskItem(created.id)).fetchSemanticsNodes().isEmpty()
+        }
+    }
+
+    @Test
+    fun r3_phoneSyncStatusTracker_normalizesFragmentaryErrorsAndSurfacesFullSnackbarOnTaskList() {
+        val tracker = host.container.syncStatusTracker
+        val fragEvent = tracker.recordError(rawMessage = "ro", fallback = "Sync failed.")
+        assertThat(fragEvent.isError).isTrue()
+        assertThat(fragEvent.message).isEqualTo("Sync failed. (ro)")
+
+        val nullEvent = tracker.recordError(rawMessage = "null", fallback = "CalDAV sync failed.")
+        assertThat(nullEvent.message).isEqualTo("CalDAV sync failed.")
+
+        val throwableEvent = tracker.recordThrowable(
+            throwable = IllegalStateException("ro", java.io.IOException("Socket reset by peer")),
+            fallback = "Sync failed.",
+        )
+        assertThat(throwableEvent.message).isEqualTo("Sync failed. (IllegalStateException: ro; Socket reset by peer)")
+
+        composeRule.setContent {
+            WearDoCompanionApp(container = host.container, autoCheckWatchInstallOnStart = false)
+        }
+
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithText(throwableEvent.message).fetchSemanticsNodes().isNotEmpty()
+        }
+        val snackbarNode = composeRule.onNodeWithText(throwableEvent.message).assertIsDisplayed()
+        val textLayouts = mutableListOf<TextLayoutResult>()
+        snackbarNode.fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action?.invoke(textLayouts)
+        assertThat(textLayouts).isNotEmpty()
+        val layout = textLayouts.first()
+        assertThat(layout.layoutInput.maxLines).isEqualTo(Int.MAX_VALUE)
+        assertThat(layout.layoutInput.softWrap).isTrue()
+        assertThat(layout.layoutInput.overflow).isEqualTo(TextOverflow.Clip)
+        assertThat(layout.didOverflowHeight).isFalse()
+        assertThat(layout.multiParagraph.didExceedMaxLines).isFalse()
+
+        composeRule.onAllNodes(hasContentDescription("Dismiss")).onFirst().performClick()
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithText(throwableEvent.message).fetchSemanticsNodes().isEmpty()
         }
     }
 

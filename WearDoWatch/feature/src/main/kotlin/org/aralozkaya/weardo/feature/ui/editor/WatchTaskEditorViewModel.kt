@@ -11,9 +11,11 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.aralozkaya.weardo.feature.alerts.WatchReminderSchedulerContract
+import org.aralozkaya.weardo.feature.di.InMemoryWatchSyncStatusTracker
 import org.aralozkaya.weardo.feature.sync.WatchWidgetRefresher
 import org.aralozkaya.weardo.shared.data.repository.SettingsRepository
 import org.aralozkaya.weardo.shared.data.repository.TaskRepository
+import org.aralozkaya.weardo.shared.model.ErrorMessageFormatter
 import org.aralozkaya.weardo.shared.model.RecurrenceFrequency
 import org.aralozkaya.weardo.shared.model.RecurrenceRule
 import org.aralozkaya.weardo.shared.model.ReminderAction
@@ -27,6 +29,7 @@ import org.aralozkaya.weardo.shared.model.TaskValidation
 import org.aralozkaya.weardo.shared.model.TodoTask
 import org.aralozkaya.weardo.shared.sync.RecurrenceRuleCodec
 import org.aralozkaya.weardo.shared.sync.SyncCoordinator
+import org.aralozkaya.weardo.shared.sync.SyncOutcome
 import org.aralozkaya.weardo.shared.sync.SyncTrigger
 import java.time.Instant
 import java.util.UUID
@@ -79,6 +82,7 @@ class WatchTaskEditorViewModel(
     private val widgetRefresher: WatchWidgetRefresher,
     private val ioDispatcher: CoroutineDispatcher,
     private val nowProvider: () -> Instant = { Instant.now() },
+    private val syncStatusTracker: InMemoryWatchSyncStatusTracker? = null,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(WatchTaskEditorUiState())
@@ -211,7 +215,9 @@ class WatchTaskEditorViewModel(
                             _uiState.update {
                                 it.copy(
                                     isLoaded = true,
-                                    validationErrors = listOf(t.message ?: "Failed loading task."),
+                                    validationErrors = listOf(
+                                        ErrorMessageFormatter.fromThrowable(t, "Failed loading task."),
+                                    ),
                                 )
                             }
                         }
@@ -483,12 +489,34 @@ class WatchTaskEditorViewModel(
                     widgetRefresher.refreshAll()
                     val syncConfig = settingsRepository.getSyncConfig()
                     if (syncConfig.mode != SyncMode.LOCAL_ONLY) {
+                        val preSeq = syncStatusTracker?.status?.value?.updateSeq
                         try {
-                            syncCoordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+                            when (val outcome = syncCoordinator.syncNow(SyncTrigger.LOCAL_MUTATION)) {
+                                is SyncOutcome.Failure -> {
+                                    val err = ErrorMessageFormatter.normalizeUserError(outcome.reason, "Sync failed.")
+                                    if (syncStatusTracker != null && syncStatusTracker.status.value.updateSeq == preSeq) {
+                                        syncStatusTracker.recordSyncError(err)
+                                    }
+                                }
+                                is SyncOutcome.PartialConflict -> {
+                                    val msg = ErrorMessageFormatter.normalizeUserError(
+                                        outcome.message,
+                                        "Sync conflict detected.",
+                                    )
+                                    if (syncStatusTracker != null && syncStatusTracker.status.value.updateSeq == preSeq) {
+                                        syncStatusTracker.recordSyncResult(msg, nowProvider())
+                                    }
+                                }
+                                is SyncOutcome.Success -> Unit
+                            }
                         } catch (t: Throwable) {
                             if (t is CancellationException) throw t
+                            val err = ErrorMessageFormatter.fromThrowable(t, "Sync failed.")
+                            syncStatusTracker?.recordSyncError(err)
                         }
-                        widgetRefresher.refreshAll()
+                        if (syncStatusTracker == null || syncStatusTracker.status.value.updateSeq == preSeq) {
+                            widgetRefresher.refreshAll()
+                        }
                     }
                     synchronized(saveLock) {
                         if (activeSaveToken == saveToken) {
@@ -500,7 +528,11 @@ class WatchTaskEditorViewModel(
                     synchronized(saveLock) {
                         if (activeSaveToken == saveToken) {
                             _uiState.update {
-                                it.copy(validationErrors = listOf(t.message ?: "Failed saving task."))
+                                it.copy(
+                                    validationErrors = listOf(
+                                        ErrorMessageFormatter.fromThrowable(t, "Failed saving task."),
+                                    ),
+                                )
                             }
                         }
                     }
@@ -556,12 +588,34 @@ class WatchTaskEditorViewModel(
                     widgetRefresher.refreshAll()
                     val syncConfig = settingsRepository.getSyncConfig()
                     if (syncConfig.mode != SyncMode.LOCAL_ONLY) {
+                        val preSeq = syncStatusTracker?.status?.value?.updateSeq
                         try {
-                            syncCoordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+                            when (val outcome = syncCoordinator.syncNow(SyncTrigger.LOCAL_MUTATION)) {
+                                is SyncOutcome.Failure -> {
+                                    val err = ErrorMessageFormatter.normalizeUserError(outcome.reason, "Sync failed.")
+                                    if (syncStatusTracker != null && syncStatusTracker.status.value.updateSeq == preSeq) {
+                                        syncStatusTracker.recordSyncError(err)
+                                    }
+                                }
+                                is SyncOutcome.PartialConflict -> {
+                                    val msg = ErrorMessageFormatter.normalizeUserError(
+                                        outcome.message,
+                                        "Sync conflict detected.",
+                                    )
+                                    if (syncStatusTracker != null && syncStatusTracker.status.value.updateSeq == preSeq) {
+                                        syncStatusTracker.recordSyncResult(msg, nowProvider())
+                                    }
+                                }
+                                is SyncOutcome.Success -> Unit
+                            }
                         } catch (t: Throwable) {
                             if (t is CancellationException) throw t
+                            val err = ErrorMessageFormatter.fromThrowable(t, "Sync failed.")
+                            syncStatusTracker?.recordSyncError(err)
                         }
-                        widgetRefresher.refreshAll()
+                        if (syncStatusTracker == null || syncStatusTracker.status.value.updateSeq == preSeq) {
+                            widgetRefresher.refreshAll()
+                        }
                     }
                     synchronized(saveLock) {
                         if (activeSaveToken == saveToken) {
@@ -573,7 +627,11 @@ class WatchTaskEditorViewModel(
                     synchronized(saveLock) {
                         if (activeSaveToken == saveToken) {
                             _uiState.update {
-                                it.copy(validationErrors = listOf(t.message ?: "Failed deleting task."))
+                                it.copy(
+                                    validationErrors = listOf(
+                                        ErrorMessageFormatter.fromThrowable(t, "Failed deleting task."),
+                                    ),
+                                )
                             }
                         }
                     }

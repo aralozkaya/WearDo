@@ -7,11 +7,27 @@
     kotlinx.serialization.KSerializer serializer(...);
 }
 -keep class org.aralozkaya.weardo.shared.model.**$$serializer { *; }
+-keepclassmembers class org.aralozkaya.weardo.shared.sync.** {
+    *** Companion;
+}
+-keepclasseswithmembers class org.aralozkaya.weardo.shared.sync.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-keep class org.aralozkaya.weardo.shared.sync.**$$serializer { *; }
+-keepclassmembers class org.aralozkaya.weardo.shared.data.repository.StoredCredentialsPayload {
+    *** Companion;
+}
+-keepclasseswithmembers class org.aralozkaya.weardo.shared.data.repository.StoredCredentialsPayload {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-keep class org.aralozkaya.weardo.shared.data.repository.StoredCredentialsPayload$$serializer { *; }
 
-# biweekly uses reflection and service loading for RFC 5545 scribes/properties
--keep class biweekly.io.scribe.** { *; }
--keep class biweekly.property.** { *; }
--keep class biweekly.component.** { *; }
+# biweekly loads package-relative classpath resources (biweekly/biweekly.properties,
+# biweekly/messages.properties) via Class.getResourceAsStream / ResourceBundle and uses
+# reflection across scribes, properties, components, and CaseClasses parameters.
+# Renaming or moving biweekly classes out of the biweekly package breaks resource lookup.
+-keep class biweekly.** { *; }
+-keep class com.github.mangstadt.vinnie.** { *; }
 -dontwarn biweekly.**
 -dontwarn com.fasterxml.jackson.**
 

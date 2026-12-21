@@ -9,10 +9,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import org.aralozkaya.weardo.shared.data.db.MutationOperation
 import org.aralozkaya.weardo.shared.data.db.WearDoDatabase
 import org.aralozkaya.weardo.shared.data.repository.RoomTaskRepository
@@ -823,5 +826,87 @@ class WearDoDatabaseAndRepositoryTest {
             assertThat(op.operation).isEqualTo(MutationOperation.DELETE)
             assertThat(op.expectedEtag).isEqualTo("\"etag-strong\"")
             assertThat(op.remoteHref).isEqualTo("${colA}u1.ics")
+        }
+
+    @Test
+    fun observeTasks_distinctUntilChanged_andTargetedUidSummaryQueriesWorkWithoutFullScanEmissions() =
+        runBlocking {
+            val ioRepo = RoomTaskRepository(
+                database = database,
+                ioDispatcher = Dispatchers.IO,
+                clockNow = { now },
+            )
+            ioRepo.upsertLocalTask(
+                TodoTask(
+                    id = "p-1",
+                    uid = "parent-uid-1",
+                    collectionId = "c1",
+                    summary = "Parent Title",
+                    updatedAt = now,
+                ),
+            )
+
+            val c1Emissions = mutableListOf<List<TodoTask>>()
+            val parentSummaryEmissions = mutableListOf<String?>()
+            val c1Job = launch(Dispatchers.IO) {
+                ioRepo.observeTasks(TaskFilter(collectionId = "c1")).collect {
+                    synchronized(c1Emissions) { c1Emissions += it }
+                }
+            }
+            val summaryJob = launch(Dispatchers.IO) {
+                ioRepo.observeTaskSummaryByUid("parent-uid-1").collect {
+                    synchronized(parentSummaryEmissions) { parentSummaryEmissions += it }
+                }
+            }
+            try {
+                withTimeout(5_000) {
+                    while (synchronized(c1Emissions) { c1Emissions.size } < 1 ||
+                        synchronized(parentSummaryEmissions) { parentSummaryEmissions.size } < 1
+                    ) {
+                        delay(10)
+                    }
+                }
+
+                // Touch tasks table for another collection c2 -> c1 and parent-uid-1 summary must NOT re-emit
+                ioRepo.upsertLocalTask(
+                    TodoTask(
+                        id = "other-1",
+                        uid = "other-uid-1",
+                        collectionId = "c2",
+                        summary = "Other collection task",
+                        updatedAt = now,
+                    ),
+                )
+                delay(100)
+                assertThat(synchronized(c1Emissions) { c1Emissions.size }).isEqualTo(1)
+                assertThat(synchronized(parentSummaryEmissions) { parentSummaryEmissions.size }).isEqualTo(1)
+                assertThat(ioRepo.getTaskSummaryByUid("parent-uid-1")).isEqualTo("Parent Title")
+                assertThat(ioRepo.observeTaskByUid("parent-uid-1").first()?.summary).isEqualTo("Parent Title")
+
+                // Update parent summary -> targeted summary flow emits updated summary
+                now = now.plusSeconds(10)
+                ioRepo.upsertLocalTask(
+                    ioRepo.getTask("p-1")!!.copy(summary = "Updated Parent Title"),
+                )
+                withTimeout(5_000) {
+                    while (synchronized(parentSummaryEmissions) { parentSummaryEmissions.lastOrNull() != "Updated Parent Title" }) {
+                        delay(10)
+                    }
+                }
+                assertThat(ioRepo.getTaskSummaryByUid("parent-uid-1")).isEqualTo("Updated Parent Title")
+
+                // Delete parent -> targeted summary flow emits null
+                ioRepo.deleteLocalTask("p-1")
+                withTimeout(5_000) {
+                    while (synchronized(parentSummaryEmissions) { parentSummaryEmissions.lastOrNull() != null }) {
+                        delay(10)
+                    }
+                }
+                assertThat(ioRepo.getTaskSummaryByUid("parent-uid-1")).isNull()
+                assertThat(ioRepo.observeTaskByUid("parent-uid-1").first()).isNull()
+            } finally {
+                c1Job.cancel()
+                summaryJob.cancel()
+            }
         }
 }

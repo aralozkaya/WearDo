@@ -9,7 +9,6 @@ WearDo strictly enforces **permissive open-source licensing** (Apache-2.0, MIT, 
 | Library | Maven Coordinate & Version | License (SPDX) | Copyright / Author | Source URL | Modules Used In |
 |---|---|---|---|---|---|
 | **Android Gradle Plugin (AGP)** | `com.android.tools.build:gradle:9.5.3` | Apache-2.0 | Google LLC / AOSP | https://developer.android.com/studio/releases/gradle-plugin | Root build |
-| **Gradle Foojay Toolchain Resolver** *(settings plugin, build only)* | `org.gradle.toolchains.foojay-resolver-convention:1.0.0` | Apache-2.0 | Gradle Inc. | https://github.com/gradle/foojay-toolchains | `settings.gradle.kts` |
 | **Kotlin Stdlib, Compiler, Serialization & Compose Plugins** | `org.jetbrains.kotlin:*:2.4.21` | Apache-2.0 | JetBrains s.r.o. and Kotlin Contributors | https://github.com/JetBrains/kotlin | All modules |
 | **KSP (Kotlin Symbol Processing)** | `com.google.devtools.ksp:2.3.6` | Apache-2.0 | Google LLC | https://github.com/google/ksp | `:shared:data` |
 | **Kotlinx Coroutines** | `org.jetbrains.kotlinx:kotlinx-coroutines-{core,android,play-services,test}:1.11.0` | Apache-2.0 | JetBrains s.r.o. | https://github.com/Kotlin/kotlinx.coroutines | `:shared:caldav`, `:shared:data`, `:shared:sync`, `:mobile:feature`, `:mobile`, `:wear:feature`, `:wear`, `:e2e` |

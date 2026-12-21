@@ -14,10 +14,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -36,7 +38,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -53,6 +54,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -67,6 +70,7 @@ import org.aralozkaya.weardocompanion.feature.ui.CompanionIcons
 import org.aralozkaya.weardocompanion.feature.ui.WearDoTestTags
 import org.aralozkaya.weardocompanion.feature.ui.components.WatchInstallBannerCard
 import org.aralozkaya.weardocompanion.feature.ui.components.rememberNotificationPermissionState
+import org.aralozkaya.weardocompanion.feature.ui.tasks.WearDoSnackbar
 import org.aralozkaya.weardocompanion.feature.watchinstall.WatchInstallCoordinator
 import org.aralozkaya.weardocompanion.feature.watchinstall.WatchInstallState
 
@@ -135,25 +139,13 @@ fun OnboardingScreen(
             .fillMaxSize()
             .testTag(WearDoTestTags.ONBOARDING_SCREEN),
         snackbarHost = {
-            SnackbarHost(snackbarHostState) { data ->
-                val isError = uiState.errorMessage != null
-                Snackbar(
-                    snackbarData = data,
-                    containerColor = if (isError) {
-                        MaterialTheme.colorScheme.errorContainer
-                    } else {
-                        MaterialTheme.colorScheme.inverseSurface
-                    },
-                    contentColor = if (isError) {
-                        MaterialTheme.colorScheme.onErrorContainer
-                    } else {
-                        MaterialTheme.colorScheme.inverseOnSurface
-                    },
-                    dismissActionContentColor = if (isError) {
-                        MaterialTheme.colorScheme.onErrorContainer
-                    } else {
-                        MaterialTheme.colorScheme.inverseOnSurface
-                    },
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier.imePadding(),
+            ) { data ->
+                WearDoSnackbar(
+                    data = data,
+                    isError = data.visuals.withDismissAction,
                 )
             }
         },
@@ -181,6 +173,7 @@ fun OnboardingScreen(
                     end = padding.calculateEndPadding(layoutDirection),
                     top = padding.calculateTopPadding(),
                 )
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(
                     start = 16.dp,
@@ -268,6 +261,10 @@ fun OnboardingScreen(
                                             label = { Text("Server / Principal URL") },
                                             placeholder = { Text("https://cloud.example.com/remote.php/dav") },
                                             singleLine = true,
+                                            keyboardOptions = KeyboardOptions(
+                                                keyboardType = KeyboardType.Uri,
+                                                imeAction = ImeAction.Next,
+                                            ),
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .testTag(WearDoTestTags.INPUT_SERVER_URL),
@@ -277,6 +274,9 @@ fun OnboardingScreen(
                                             onValueChange = viewModel::updateUsername,
                                             label = { Text("Username") },
                                             singleLine = true,
+                                            keyboardOptions = KeyboardOptions(
+                                                imeAction = ImeAction.Next,
+                                            ),
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .testTag(WearDoTestTags.INPUT_USERNAME),
@@ -287,6 +287,10 @@ fun OnboardingScreen(
                                             label = { Text("App Password / Password") },
                                             visualTransformation = PasswordVisualTransformation(),
                                             singleLine = true,
+                                            keyboardOptions = KeyboardOptions(
+                                                keyboardType = KeyboardType.Password,
+                                                imeAction = ImeAction.Done,
+                                            ),
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .testTag(WearDoTestTags.INPUT_PASSWORD),

@@ -6,6 +6,9 @@ import android.content.Context
 import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasTestTag
 import androidx.activity.compose.setContent
@@ -37,6 +40,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import org.aralozkaya.weardo.shared.model.ReminderRelation
+import org.aralozkaya.weardo.shared.model.SyncMode
 import org.aralozkaya.weardo.shared.model.TaskFilter
 import org.aralozkaya.weardo.shared.model.TaskReminder
 import org.aralozkaya.weardo.shared.model.ThemeMode
@@ -808,5 +812,139 @@ class WearDoCompanionUiTest {
         composeRule.onNodeWithTag(WearDoTestTags.SWITCH_SHOW_COMPLETED).assertDoesNotExist()
         composeRule.onNodeWithTag(WearDoTestTags.BTN_SETTINGS_IMPORT_ICS).assertDoesNotExist()
         composeRule.onNodeWithTag(WearDoTestTags.BTN_EXACT_ALARM_SETTINGS).assertDoesNotExist()
+    }
+
+    @Test
+    fun editorSave_syncOutcomeFailure_surfacesFullMultiLineSnackbarOnTaskListWithoutTruncation() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val fullErrorMessage =
+            "HTTP 502 Bad Gateway: CalDAV PUT failed on /dav/calendars/alice/tasks/ while synchronizing VTODO resource. " +
+                "Server detail: SabreDAV VObject validation rejected property on line 14 — " +
+                "invalid DTSTART timezone parameter in component; verify server calendar configuration and retry."
+        val failingCoordinator = object : SyncCoordinator {
+            override suspend fun syncNow(trigger: SyncTrigger): SyncOutcome =
+                SyncOutcome.Failure(fullErrorMessage, retryable = true)
+
+            override fun schedulePeriodicSync(intervalMinutes: Int) = Unit
+            override fun cancelPeriodicSync() = Unit
+        }
+        val failingContainer = TestWearDoAppContainer(
+            context = context,
+            tempDir = tempFolder.newFolder(),
+            ioDispatcher = Dispatchers.IO,
+            customSyncCoordinator = failingCoordinator,
+        )
+        try {
+            runBlocking {
+                failingContainer.settingsRepository.updateSyncConfig {
+                    it.copy(
+                        mode = SyncMode.DIRECT_CALDAV,
+                        serverUrl = "https://cal.example.com/dav/",
+                        username = "alice",
+                        password = "secret",
+                        selectedCollectionUrls = listOf("https://cal.example.com/dav/tasks/"),
+                    )
+                }
+            }
+
+            composeRule.setContent {
+                WearDoCompanionApp(
+                    container = failingContainer,
+                    autoCheckWatchInstallOnStart = false,
+                )
+            }
+
+            composeRule.onNodeWithTag(WearDoTestTags.FAB_CREATE_TASK).performClick()
+            composeRule.onNodeWithTag(WearDoTestTags.EDITOR_SCREEN).assertIsDisplayed()
+            composeRule.onNodeWithTag(WearDoTestTags.INPUT_SUMMARY).performTextInput("Editor Sync Fail Task")
+            composeRule.onNodeWithTag(WearDoTestTags.BTN_SAVE_TASK).performClick()
+
+            composeRule.waitUntil(5_000) {
+                composeRule.onAllNodesWithTag(WearDoTestTags.TASK_LIST_SCREEN).fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.waitUntil(5_000) {
+                composeRule.onAllNodesWithText(fullErrorMessage).fetchSemanticsNodes().isNotEmpty()
+            }
+            val snackbarTextNode = composeRule.onNodeWithText(fullErrorMessage).assertIsDisplayed()
+            val textLayouts = mutableListOf<TextLayoutResult>()
+            snackbarTextNode.fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action?.invoke(textLayouts)
+            assertThat(textLayouts).isNotEmpty()
+            val layout = textLayouts.first()
+            assertThat(layout.layoutInput.maxLines).isEqualTo(Int.MAX_VALUE)
+            assertThat(layout.layoutInput.softWrap).isTrue()
+            assertThat(layout.layoutInput.overflow).isEqualTo(TextOverflow.Clip)
+            assertThat(layout.hasVisualOverflow).isFalse()
+
+            composeRule.onNodeWithContentDescription("Dismiss").assertIsDisplayed().performClick()
+            composeRule.waitUntil(5_000) {
+                composeRule.onAllNodesWithText(fullErrorMessage).fetchSemanticsNodes().isEmpty()
+            }
+        } finally {
+            failingContainer.close()
+        }
+    }
+
+    @Test
+    fun syncSetup_longMultiLineSyncFailure_displaysFullSnackbarWithoutTruncation() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val fullErrorMessage =
+            "HTTP 403 Forbidden: CalDAV server denied access to /dav/calendars/alice/tasks/ while writing VTODO item. " +
+                "Verify app-specific password permissions, principal calendar-home-set discovery, and collection ACLs before retrying synchronization."
+        val failingCoordinator = object : SyncCoordinator {
+            override suspend fun syncNow(trigger: SyncTrigger): SyncOutcome =
+                SyncOutcome.Failure(fullErrorMessage, retryable = false)
+
+            override fun schedulePeriodicSync(intervalMinutes: Int) = Unit
+            override fun cancelPeriodicSync() = Unit
+        }
+        val failingContainer = TestWearDoAppContainer(
+            context = context,
+            tempDir = tempFolder.newFolder(),
+            ioDispatcher = Dispatchers.IO,
+            customSyncCoordinator = failingCoordinator,
+        )
+        try {
+            val setupVm = createTrackedViewModel {
+                org.aralozkaya.weardocompanion.feature.ui.setup.SyncSetupViewModel(
+                    settingsRepository = failingContainer.settingsRepository,
+                    taskRepository = failingContainer.taskRepository,
+                    calDavClient = failingContainer.calDavClient,
+                    dmfsTasksBridge = failingContainer.dmfsTasksBridge,
+                    wearDataLayerClient = failingContainer.wearDataLayerClient,
+                    syncCoordinator = failingContainer.syncCoordinator,
+                    ioDispatcher = Dispatchers.IO,
+                )
+            }
+            composeRule.setContent {
+                org.aralozkaya.weardocompanion.feature.ui.theme.WearDoTheme {
+                    org.aralozkaya.weardocompanion.feature.ui.setup.SyncSetupScreen(
+                        viewModel = setupVm,
+                        onNavigateBack = {},
+                    )
+                }
+            }
+
+            composeRule.onNodeWithTag(WearDoTestTags.MODE_DIRECT_CALDAV).performClick()
+            composeRule.onNodeWithTag(WearDoTestTags.INPUT_SERVER_URL)
+                .performScrollTo()
+                .performTextInput("https://cal.example.com/dav/")
+            composeRule.onNodeWithTag(WearDoTestTags.BTN_SAVE_AND_SYNC).performScrollTo().performClick()
+
+            composeRule.waitUntil(5_000) {
+                composeRule.onAllNodesWithText(fullErrorMessage).fetchSemanticsNodes().isNotEmpty()
+            }
+            val snackbarTextNode = composeRule.onNodeWithText(fullErrorMessage).assertIsDisplayed()
+            val textLayouts = mutableListOf<TextLayoutResult>()
+            snackbarTextNode.fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action?.invoke(textLayouts)
+            assertThat(textLayouts).isNotEmpty()
+            val layout = textLayouts.first()
+            assertThat(layout.layoutInput.maxLines).isEqualTo(Int.MAX_VALUE)
+            assertThat(layout.layoutInput.softWrap).isTrue()
+            assertThat(layout.layoutInput.overflow).isEqualTo(TextOverflow.Clip)
+            assertThat(layout.hasVisualOverflow).isFalse()
+            composeRule.onNodeWithContentDescription("Dismiss").assertIsDisplayed()
+        } finally {
+            failingContainer.close()
+        }
     }
 }

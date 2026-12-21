@@ -1,5 +1,12 @@
 package org.aralozkaya.weardo.e2e.wear.tests
 
+import android.os.Looper
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
@@ -22,16 +29,30 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
 import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeUp
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 import org.aralozkaya.weardo.e2e.harness.FakeCalDavServer
 import org.aralozkaya.weardo.e2e.harness.VTodoFixtureFactory
 import org.aralozkaya.weardo.e2e.wear.harness.WearE2eHostRule
 import org.aralozkaya.weardo.feature.ui.WearDoWatchApp
 import org.aralozkaya.weardo.feature.ui.WearDoWatchTestTags
+import org.aralozkaya.weardo.feature.ui.tasks.WatchTaskListScreen
+import org.aralozkaya.weardo.feature.ui.tasks.WatchTaskListUiState
+import org.aralozkaya.weardo.feature.ui.tasks.WatchTaskListViewModel
+import org.aralozkaya.weardo.feature.ui.theme.WearDoWatchTheme
+import org.aralozkaya.weardo.shared.data.repository.SettingsRepository
+import org.aralozkaya.weardo.shared.data.repository.TaskRepository
+import org.aralozkaya.weardo.shared.model.AppSettings
 import org.aralozkaya.weardo.shared.model.SyncConfig
 import org.aralozkaya.weardo.shared.model.SyncMode
 import org.aralozkaya.weardo.shared.model.SyncState
@@ -42,6 +63,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.time.Instant
 
@@ -507,6 +529,196 @@ class F12WatchComposeUiTest {
         val task = runBlocking { host.container.taskRepository.getTask("read-book") }
         assertThat(task).isNotNull()
         assertThat(task!!.status).isEqualTo(TaskStatus.NEEDS_ACTION)
+    }
+
+    @Test
+    fun r3_watchMutationCalDavFailures_surfaceFullNormalizedErrorInModalDialogWithoutTruncation() {
+        server.configureStandardNextcloudCollections()
+        val collectionPath = "/dav/calendars/alice/tasks-only/"
+        val collectionUrl = server.url(collectionPath)
+        val serverDetail = "SabreDAV VObject validation rejected property on line 12: invalid DTSTART parameter"
+        runBlocking {
+            host.container.settingsRepository.updateSyncConfig {
+                SyncConfig(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = server.wellKnownUrl(),
+                    username = "alice",
+                    password = "secret",
+                    selectedCollectionUrls = listOf(collectionUrl),
+                    relayFallbackEnabled = false,
+                )
+            }
+            host.container.taskRepository.upsertLocalTask(
+                VTodoFixtureFactory.minimalTask(
+                    uid = "err-w-1",
+                    collectionId = collectionUrl,
+                    summary = "Detail Error Target",
+                ),
+            )
+        }
+
+        // 1. Detail toggleComplete hits 500 XML error -> modal AlertDialog renders full unwrapped error
+        server.enqueueStatus(
+            code = 500,
+            body = """
+                <?xml version="1.0" encoding="utf-8"?>
+                <d:error xmlns:d="DAV:" xmlns:s="http://sabredav.org/ns">
+                  <s:message>$serverDetail</s:message>
+                </d:error>
+            """.trimIndent(),
+            methodFilter = "PUT",
+        )
+
+        composeRule.setContent {
+            WearDoWatchApp(container = host.container)
+        }
+
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_TASK_LIST)
+            .performScrollToNode(hasTestTag(WearDoWatchTestTags.taskCard("err-w-1")))
+        composeRule.onNodeWithTag(WearDoWatchTestTags.taskCard("err-w-1")).performClick()
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_TASK_DETAIL_SCREEN).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_TASK_DETAIL_LIST)
+            .performScrollToNode(hasTestTag(WearDoWatchTestTags.WATCH_DETAIL_DELETE_BUTTON))
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_TASK_DETAIL_LIST).performTouchInput {
+            swipeUp(startY = centerY + 40f, endY = centerY - 60f, durationMillis = 150)
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_DETAIL_TOGGLE_COMPLETE).performClick()
+
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_DETAIL_ERROR_TEXT).fetchSemanticsNodes().isNotEmpty()
+        }
+        val detailErrNode = composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_DETAIL_ERROR_TEXT).assertIsDisplayed()
+        val detailErrText = composeRule.onNodeWithText(serverDetail, substring = true).assertIsDisplayed()
+        val textLayouts = mutableListOf<TextLayoutResult>()
+        detailErrNode.fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action?.invoke(textLayouts)
+        assertThat(textLayouts).isNotEmpty()
+        assertThat(textLayouts.first().layoutInput.maxLines).isEqualTo(Int.MAX_VALUE)
+        assertThat(textLayouts.first().layoutInput.softWrap).isTrue()
+        assertThat(textLayouts.first().layoutInput.overflow).isEqualTo(TextOverflow.Clip)
+        assertThat(textLayouts.first().hasVisualOverflow).isFalse()
+        assertThat(detailErrText).isNotNull()
+
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_ERROR_DIALOG_OK).performClick()
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_ERROR_DIALOG).fetchSemanticsNodes().isEmpty()
+        }
+
+        // Navigate back to list and create a task while PUT returns fragmentary "ro"
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_TASK_DETAIL_LIST)
+            .performScrollToNode(hasTestTag(WearDoWatchTestTags.WATCH_DETAIL_EDIT_BUTTON))
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_DETAIL_EDIT_BUTTON).performClick()
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_TASK_EDITOR_SCREEN).fetchSemanticsNodes().isNotEmpty()
+        }
+        server.enqueueStatus(code = 400, body = "ro", methodFilter = "PUT")
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_EDITOR_SUMMARY_INPUT).performTextInput(" (Edited)")
+        scrollToRevealSaveButton()
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_EDITOR_SAVE_BUTTON).performClick()
+
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_ERROR_DIALOG).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText("PUT failed with HTTP 400: ro", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_ERROR_DIALOG_OK).performClick()
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_ERROR_DIALOG).fetchSemanticsNodes().isEmpty()
+        }
+    }
+
+    @Test
+    fun r4_watchTaskList_avoidsInitialEmptyOrSetupFlash_andDecouplesSyncStatusTicks() {
+        val suspendedTaskRepo = object : TaskRepository by host.container.taskRepository {
+            override fun observeTasks(filter: TaskFilter): Flow<List<TodoTask>> = flow { awaitCancellation() }
+        }
+        val suspendedSettingsRepo = object : SettingsRepository by host.container.settingsRepository {
+            override fun observeAppSettings(): Flow<AppSettings> = flow { awaitCancellation() }
+            override fun observeSyncConfig(): Flow<SyncConfig> = flow { awaitCancellation() }
+        }
+
+        val loadingVm = WatchTaskListViewModel(
+            taskRepository = suspendedTaskRepo,
+            settingsRepository = suspendedSettingsRepo,
+            syncCoordinator = host.container.syncCoordinator,
+            reminderScheduler = host.container.reminderScheduler,
+            widgetRefresher = host.container.widgetRefresher,
+            syncStatusTracker = host.container.syncStatusTracker,
+            ioDispatcher = Dispatchers.IO,
+        )
+        assertThat(loadingVm.uiState.value.isLoading).isTrue()
+        assertThat(loadingVm.uiState.value.needsCompanionSetup).isFalse()
+
+        composeRule.setContent {
+            WearDoWatchTheme {
+                WatchTaskListScreen(
+                    uiState = WatchTaskListUiState(isLoading = true, needsCompanionSetup = false),
+                    onOpenFilter = {},
+                    onToggleComplete = {},
+                    onDeleteTask = {},
+                    onTaskClick = {},
+                    onAddClick = {},
+                    onSyncNow = {},
+                    onOpenSettings = {},
+                )
+            }
+        }
+        composeRule.onNodeWithText("Loading tasks...").assertIsDisplayed()
+        composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_EMPTY_STATE).assertCountEquals(0)
+        composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_SETUP_GUIDANCE).assertCountEquals(0)
+    }
+
+    @Test
+    fun r4_watchTaskListViewModel_decouplesSyncStatusTicksFromVisibleRows() {
+        runBlocking {
+            host.container.taskRepository.upsertLocalTask(
+                VTodoFixtureFactory.minimalTask(uid = "r4-1", summary = "Stable Row"),
+            )
+        }
+        val realVm = WatchTaskListViewModel(
+            taskRepository = host.container.taskRepository,
+            settingsRepository = host.container.settingsRepository,
+            syncCoordinator = host.container.syncCoordinator,
+            reminderScheduler = host.container.reminderScheduler,
+            widgetRefresher = host.container.widgetRefresher,
+            syncStatusTracker = host.container.syncStatusTracker,
+            ioDispatcher = Dispatchers.IO,
+        )
+        var latestState = realVm.uiState.value
+        composeRule.setContent {
+            var state by remember { mutableStateOf(realVm.uiState.value) }
+            LaunchedEffect(realVm) {
+                realVm.uiState.collect {
+                    state = it
+                    latestState = it
+                }
+            }
+            WearDoWatchTheme {
+                WatchTaskListScreen(
+                    uiState = state,
+                    onOpenFilter = {},
+                    onToggleComplete = {},
+                    onDeleteTask = {},
+                    onTaskClick = {},
+                    onAddClick = {},
+                    onSyncNow = {},
+                    onOpenSettings = {},
+                )
+            }
+        }
+
+        composeRule.waitUntil(5_000) {
+            shadowOf(Looper.getMainLooper()).idle()
+            !latestState.isLoading && latestState.visibleRows.isNotEmpty()
+        }
+        val rowsBefore = latestState.visibleRows
+        host.container.syncStatusTracker.recordSyncResult("Tick sync", host.nowInstant)
+        composeRule.waitUntil(5_000) {
+            shadowOf(Looper.getMainLooper()).idle()
+            latestState.statusMessage == "Tick sync"
+        }
+        assertThat(latestState.visibleRows).isSameInstanceAs(rowsBefore)
     }
 
     private fun scrollToRevealAddButton() {

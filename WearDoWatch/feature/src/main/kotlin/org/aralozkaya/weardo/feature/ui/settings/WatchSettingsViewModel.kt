@@ -5,11 +5,15 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -24,6 +28,7 @@ import org.aralozkaya.weardo.shared.data.repository.TaskRepository
 import org.aralozkaya.weardo.shared.model.AppSettings
 import org.aralozkaya.weardo.shared.model.ComplicationOption
 import org.aralozkaya.weardo.shared.model.DisplayFormatters
+import org.aralozkaya.weardo.shared.model.ErrorMessageFormatter
 import org.aralozkaya.weardo.shared.model.SyncConfig
 import org.aralozkaya.weardo.shared.model.SyncMode
 import org.aralozkaya.weardo.shared.model.TaskFilter
@@ -42,6 +47,7 @@ data class WatchSettingsUiState(
     val syncConfig: SyncConfig = SyncConfig(),
     val syncStatus: WatchSyncStatusSnapshot = WatchSyncStatusSnapshot(),
     val canScheduleExactAlarms: Boolean = true,
+    val isLoading: Boolean = true,
     val isSyncing: Boolean = false,
     val statusMessage: String? = null,
     val errorMessage: String? = null,
@@ -70,12 +76,21 @@ class WatchSettingsViewModel(
     private var syncToken = 0L
     private var pendingManualSyncTrigger: SyncTrigger? = null
 
-    private val repoFlow = combine(
-        settingsRepository.observeAppSettings(),
-        settingsRepository.observeSyncConfig(),
+    private data class SettingsRepoData(
+        val appSettings: AppSettings,
+        val syncConfig: SyncConfig,
+    )
+
+    private val repoFlow: Flow<SettingsRepoData?> = combine(
+        settingsRepository.observeAppSettings().distinctUntilChanged(),
+        settingsRepository.observeSyncConfig().distinctUntilChanged(),
     ) { appSettings, syncConfig ->
-        appSettings to syncConfig
-    }.onStart { emit(AppSettings() to SyncConfig()) }
+        SettingsRepoData(appSettings, syncConfig)
+    }
+        .distinctUntilChanged()
+        .flowOn(ioDispatcher)
+        .map<SettingsRepoData, SettingsRepoData?> { it }
+        .onStart { emit(null) }
 
     val uiState: StateFlow<WatchSettingsUiState> = combine(
         repoFlow,
@@ -83,30 +98,34 @@ class WatchSettingsViewModel(
         exactAlarmAllowedFlow,
         isSyncingFlow,
         combine(statusMessageFlow, errorMessageFlow) { m, e -> m to e },
-    ) { (appSettings, syncConfig), syncStatus, exactAllowed, isSyncing, (status, error) ->
+    ) { repoData, syncStatus, exactAllowed, isSyncing, (status, error) ->
         WatchSettingsUiState(
-            appSettings = appSettings,
-            syncConfig = syncConfig,
+            appSettings = repoData?.appSettings ?: AppSettings(),
+            syncConfig = repoData?.syncConfig ?: SyncConfig(),
             syncStatus = syncStatus,
             canScheduleExactAlarms = exactAllowed,
+            isLoading = repoData == null,
             isSyncing = isSyncing,
             statusMessage = status ?: syncStatus.lastSyncMessage,
-            errorMessage = error,
+            errorMessage = error ?: syncStatus.lastErrorMessage,
         )
-    }.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = run {
-            val initialSyncStatus = syncStatusTracker.status.value
-            WatchSettingsUiState(
-                syncStatus = initialSyncStatus,
-                canScheduleExactAlarms = exactAlarmAllowedFlow.value,
-                isSyncing = isSyncingFlow.value,
-                statusMessage = statusMessageFlow.value ?: initialSyncStatus.lastSyncMessage,
-                errorMessage = errorMessageFlow.value,
-            )
-        },
-    )
+    }
+        .distinctUntilChanged()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = run {
+                val initialSyncStatus = syncStatusTracker.status.value
+                WatchSettingsUiState(
+                    syncStatus = initialSyncStatus,
+                    canScheduleExactAlarms = exactAlarmAllowedFlow.value,
+                    isLoading = true,
+                    isSyncing = isSyncingFlow.value,
+                    statusMessage = statusMessageFlow.value ?: initialSyncStatus.lastSyncMessage,
+                    errorMessage = errorMessageFlow.value ?: initialSyncStatus.lastErrorMessage,
+                )
+            },
+        )
 
     fun refreshExactAlarmCapability() {
         exactAlarmAllowedFlow.value = reminderScheduler.canScheduleExactAlarms()
@@ -211,7 +230,7 @@ class WatchSettingsViewModel(
                         succeeded = true
                     } catch (t: Throwable) {
                         if (t is CancellationException) throw t
-                        val err = t.message ?: "Failed to update settings"
+                        val err = ErrorMessageFormatter.fromThrowable(t, "Failed to update settings.")
                         publishStatus(err)
                         errorMessageFlow.value = err
                     }
@@ -221,7 +240,7 @@ class WatchSettingsViewModel(
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                val err = t.message ?: "Failed to update settings"
+                val err = ErrorMessageFormatter.fromThrowable(t, "Failed to update settings.")
                 publishStatus(err)
                 errorMessageFlow.value = err
             }
@@ -265,21 +284,30 @@ class WatchSettingsViewModel(
                                         widgetRefresher.refreshAll()
                                         syncStatusTracker.recordSyncResult(msg, nowProvider())
                                     }
+                                    errorMessageFlow.value = null
                                     publishStatus(msg)
                                 }
                                 is SyncOutcome.PartialConflict -> {
+                                    val msg = ErrorMessageFormatter.normalizeUserError(
+                                        outcome.message,
+                                        "Sync conflict detected.",
+                                    )
                                     val hookHandled = syncStatusTracker.status.value.updateSeq != preSeq
                                     if (!hookHandled) {
                                         val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
                                         reminderScheduler.syncSchedules(allTasks)
                                         widgetRefresher.refreshAll()
-                                        syncStatusTracker.recordSyncResult(outcome.message, nowProvider())
+                                        syncStatusTracker.recordSyncResult(msg, nowProvider())
                                     }
-                                    publishStatus(outcome.message)
+                                    publishStatus(msg)
                                 }
                                 is SyncOutcome.Failure -> {
-                                    publishStatus(outcome.reason)
-                                    errorMessageFlow.value = outcome.reason
+                                    val err = ErrorMessageFormatter.normalizeUserError(outcome.reason, "Sync failed.")
+                                    publishStatus(err)
+                                    errorMessageFlow.value = err
+                                    if (syncStatusTracker.status.value.updateSeq == preSeq) {
+                                        syncStatusTracker.recordSyncError(err)
+                                    }
                                 }
                             }
                         }
@@ -298,9 +326,10 @@ class WatchSettingsViewModel(
                     }
                 } catch (t: Throwable) {
                     if (t is CancellationException) throw t
-                    val err = t.message ?: "Sync failed"
+                    val err = ErrorMessageFormatter.fromThrowable(t, "Sync failed.")
                     publishStatus(err)
                     errorMessageFlow.value = err
+                    syncStatusTracker.recordSyncError(err)
                 } finally {
                     if (!completedNormally) {
                         synchronized(syncLock) {
@@ -360,7 +389,7 @@ class WatchSettingsViewModel(
                 publishStatus("Auto sync every ${DisplayFormatters.formatSyncIntervalLabel(safeInterval)}")
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                val err = t.message ?: "Failed to schedule periodic sync"
+                val err = ErrorMessageFormatter.fromThrowable(t, "Failed to schedule periodic sync.")
                 publishStatus(err)
                 errorMessageFlow.value = err
             }
@@ -376,7 +405,7 @@ class WatchSettingsViewModel(
                 publishStatus("Auto sync off")
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                val err = t.message ?: "Failed to cancel periodic sync"
+                val err = ErrorMessageFormatter.fromThrowable(t, "Failed to cancel periodic sync.")
                 publishStatus(err)
                 errorMessageFlow.value = err
             }
@@ -394,10 +423,13 @@ class WatchSettingsViewModel(
     }
 
     fun clearErrorMessage() {
-        val currentError = errorMessageFlow.value
-        if (currentError != null && statusMessageFlow.value == currentError) {
+        val currentLocal = errorMessageFlow.value
+        val currentTracker = syncStatusTracker.status.value.lastErrorMessage
+        val activeError = currentLocal ?: currentTracker
+        if (activeError != null && statusMessageFlow.value == activeError) {
             publishStatus(null)
         }
         errorMessageFlow.value = null
+        syncStatusTracker.clearSyncError()
     }
 }

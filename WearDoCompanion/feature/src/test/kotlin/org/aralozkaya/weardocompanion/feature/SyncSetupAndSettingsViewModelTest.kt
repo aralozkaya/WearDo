@@ -48,6 +48,8 @@ import org.aralozkaya.weardo.shared.sync.DmfsTasksBridge
 import org.aralozkaya.weardo.shared.sync.SyncCoordinator
 import org.aralozkaya.weardo.shared.sync.SyncOutcome
 import org.aralozkaya.weardo.shared.sync.SyncTrigger
+import org.aralozkaya.weardocompanion.feature.ui.onboarding.OnboardingStep
+import org.aralozkaya.weardocompanion.feature.ui.onboarding.OnboardingViewModel
 import org.aralozkaya.weardocompanion.feature.ui.settings.SettingsViewModel
 import org.aralozkaya.weardocompanion.feature.ui.setup.SyncSetupViewModel
 import org.aralozkaya.weardocompanion.feature.watchinstall.WatchInstallClient
@@ -817,4 +819,60 @@ class SyncSetupAndSettingsViewModelTest {
                 collector.cancel()
             }
         }
+
+    @Test
+    fun syncSetupAndOnboarding_normalizeFragmentarySyncOutcomeFailure() = runBlocking {
+        val failingCoordinator = object : SyncCoordinator {
+            override suspend fun syncNow(trigger: SyncTrigger): SyncOutcome =
+                SyncOutcome.Failure("ro", retryable = false)
+
+            override fun schedulePeriodicSync(intervalMinutes: Int) = Unit
+            override fun cancelPeriodicSync() = Unit
+        }
+
+        val setupVm = createTrackedViewModel {
+            SyncSetupViewModel(
+                settingsRepository = container.settingsRepository,
+                taskRepository = container.taskRepository,
+                calDavClient = container.calDavClient,
+                dmfsTasksBridge = container.dmfsTasksBridge,
+                wearDataLayerClient = container.wearDataLayerClient,
+                syncCoordinator = failingCoordinator,
+                ioDispatcher = Dispatchers.IO,
+            )
+        }
+        withTimeout(5_000) { setupVm.uiState.first { it.isLoaded } }
+
+        setupVm.selectMode(SyncMode.DIRECT_CALDAV)
+        setupVm.updateServerUrl("https://cal.example.com/dav/")
+        setupVm.saveAndSync()
+
+        val afterSetupSync = withTimeout(5_000) {
+            setupVm.uiState.first { !it.isSavingAndSyncing && it.errorMessage != null }
+        }
+        assertThat(afterSetupSync.errorMessage)
+            .isEqualTo("Failed syncing with CalDAV server. (ro)")
+
+        val onboardingVm = createTrackedViewModel {
+            OnboardingViewModel(
+                settingsRepository = container.settingsRepository,
+                calDavClient = container.calDavClient,
+                dmfsTasksBridge = container.dmfsTasksBridge,
+                wearDataLayerClient = container.wearDataLayerClient,
+                syncCoordinator = failingCoordinator,
+                reminderScheduler = container.reminderScheduler,
+                watchInstallCoordinator = container.watchInstallCoordinator,
+                ioDispatcher = Dispatchers.IO,
+            )
+        }
+        onboardingVm.selectMode(SyncMode.DIRECT_CALDAV)
+        onboardingVm.updateServerUrl("https://cal.example.com/dav/")
+        onboardingVm.saveSyncAndAdvance()
+
+        val afterOnboardingSync = withTimeout(5_000) {
+            onboardingVm.uiState.first { !it.isSavingSync && it.step == OnboardingStep.PERMISSIONS }
+        }
+        assertThat(afterOnboardingSync.errorMessage)
+            .isEqualTo("Saved configuration, but initial sync failed: Initial sync failed. (ro)")
+    }
 }

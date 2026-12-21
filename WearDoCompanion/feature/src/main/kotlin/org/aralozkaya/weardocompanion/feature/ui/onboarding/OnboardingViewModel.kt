@@ -14,6 +14,7 @@ import org.aralozkaya.weardo.shared.caldav.CalDavClient
 import org.aralozkaya.weardo.shared.data.repository.SettingsRepository
 import org.aralozkaya.weardo.shared.model.CalDavCredentials
 import org.aralozkaya.weardo.shared.model.CalDavDirectory
+import org.aralozkaya.weardo.shared.model.ErrorMessageFormatter
 import org.aralozkaya.weardo.shared.model.SyncConfig
 import org.aralozkaya.weardo.shared.model.SyncMode
 import org.aralozkaya.weardo.shared.model.isCompanionBridgeOnly
@@ -147,7 +148,11 @@ class OnboardingViewModel(
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                _uiState.update { it.copy(errorMessage = t.message ?: "Failed discovering CalDAV directories.") }
+                _uiState.update {
+                    it.copy(
+                        errorMessage = ErrorMessageFormatter.fromThrowable(t, "Failed discovering CalDAV directories."),
+                    )
+                }
             } finally {
                 _uiState.update { it.copy(isDiscovering = false) }
             }
@@ -173,7 +178,7 @@ class OnboardingViewModel(
                     it.copy(
                         dmfsAvailability = DmfsAvailability.ProviderMissing,
                         dmfsTaskLists = emptyList(),
-                        errorMessage = t.message ?: "Failed checking DAVx⁵ task provider.",
+                        errorMessage = ErrorMessageFormatter.fromThrowable(t, "Failed checking DAVx⁵ task provider."),
                     )
                 }
             } finally {
@@ -229,15 +234,34 @@ class OnboardingViewModel(
                     runCatching { wearDataLayerClient.pushSyncConfig(newConfig) }
                     when (val outcome = syncCoordinator.syncNow(SyncTrigger.CONFIG_PUSH)) {
                         is SyncOutcome.Failure -> {
-                            _uiState.update { it.copy(statusMessage = "Saved. Initial sync pending: ${outcome.reason}") }
+                            val normalized = ErrorMessageFormatter.normalizeUserError(
+                                rawMessage = outcome.reason,
+                                fallback = "Initial sync failed.",
+                            )
+                            _uiState.update {
+                                it.copy(errorMessage = "Saved configuration, but initial sync failed: $normalized")
+                            }
                         }
-                        else -> Unit
+                        is SyncOutcome.PartialConflict -> {
+                            val normalized = ErrorMessageFormatter.normalizeUserError(
+                                rawMessage = outcome.message,
+                                fallback = "Sync conflicts detected.",
+                            )
+                            _uiState.update {
+                                it.copy(statusMessage = "Saved. Initial sync reported conflicts: $normalized")
+                            }
+                        }
+                        is SyncOutcome.Success -> Unit
                     }
                 }
                 _uiState.update { it.copy(step = OnboardingStep.PERMISSIONS) }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                _uiState.update { it.copy(errorMessage = t.message ?: "Failed saving sync configuration.") }
+                _uiState.update {
+                    it.copy(
+                        errorMessage = ErrorMessageFormatter.fromThrowable(t, "Failed saving sync configuration."),
+                    )
+                }
             } finally {
                 _uiState.update { it.copy(isSavingSync = false) }
             }
@@ -270,7 +294,11 @@ class OnboardingViewModel(
                 watchInstallCoordinator.checkAndPromptIfNeeded(forcePrompt = true)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                _uiState.update { it.copy(errorMessage = t.message ?: "Failed checking watch installation.") }
+                _uiState.update {
+                    it.copy(
+                        errorMessage = ErrorMessageFormatter.fromThrowable(t, "Failed checking watch installation."),
+                    )
+                }
             }
         }
     }
@@ -288,7 +316,9 @@ class OnboardingViewModel(
                 _uiState.update { it.copy(completed = true) }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                _uiState.update { it.copy(errorMessage = t.message ?: "Failed finishing setup.") }
+                _uiState.update {
+                    it.copy(errorMessage = ErrorMessageFormatter.fromThrowable(t, "Failed finishing setup."))
+                }
             } finally {
                 _uiState.update { it.copy(isFinishing = false) }
             }
@@ -308,7 +338,9 @@ class OnboardingViewModel(
                 _uiState.update { it.copy(completed = true) }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                _uiState.update { it.copy(errorMessage = t.message ?: "Failed completing onboarding.") }
+                _uiState.update {
+                    it.copy(errorMessage = ErrorMessageFormatter.fromThrowable(t, "Failed completing onboarding."))
+                }
             } finally {
                 _uiState.update { it.copy(isFinishing = false) }
             }

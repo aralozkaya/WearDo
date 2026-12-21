@@ -74,6 +74,7 @@ fun WatchWidgetConfigScreen(
             items(
                 items = WidgetTaskFilter.entries,
                 key = { "wf_${it.name}" },
+                contentType = { "widget_filter_option" },
             ) { filter ->
                 RadioButton(
                     selected = filter == selectedFilter,
@@ -102,6 +103,7 @@ fun WatchWidgetConfigScreen(
             items(
                 items = TaskSortOrder.entries,
                 key = { "ws_${it.name}" },
+                contentType = { "widget_sort_option" },
             ) { order ->
                 RadioButton(
                     selected = order == selectedSortOrder,

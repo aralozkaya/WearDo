@@ -35,6 +35,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MediumFlexibleTopAppBar
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
@@ -61,6 +62,7 @@ import org.aralozkaya.weardo.shared.model.isCompanionBridgeOnly
 import org.aralozkaya.weardocompanion.feature.ui.WearDoTestTags
 import org.aralozkaya.weardocompanion.feature.ui.components.WatchInstallBannerCard
 import org.aralozkaya.weardocompanion.feature.ui.components.rememberNotificationPermissionState
+import org.aralozkaya.weardocompanion.feature.ui.tasks.WearDoSnackbar
 import org.aralozkaya.weardocompanion.feature.watchinstall.WatchInstallCoordinator
 import org.aralozkaya.weardocompanion.feature.watchinstall.WatchInstallState
 
@@ -90,8 +92,19 @@ fun SettingsScreen(
 
     LaunchedEffect(uiState.statusMessage) {
         val msg = uiState.statusMessage ?: return@LaunchedEffect
-        snackbarHostState.showSnackbar(msg)
-        viewModel.clearStatusMessage()
+        val isError = !msg.startsWith("Imported ") &&
+            !msg.startsWith("Exported ") &&
+            !msg.startsWith("No VTODO ")
+        snackbarHostState.currentSnackbarData?.dismiss()
+        try {
+            snackbarHostState.showSnackbar(
+                message = msg,
+                withDismissAction = isError,
+                duration = if (isError) SnackbarDuration.Long else SnackbarDuration.Short,
+            )
+        } finally {
+            viewModel.clearStatusMessage()
+        }
     }
 
     Scaffold(
@@ -99,7 +112,14 @@ fun SettingsScreen(
             .fillMaxSize()
             .nestedScroll(scrollBehavior.nestedScrollConnection)
             .testTag(WearDoTestTags.SETTINGS_SCREEN),
-        snackbarHost = { SnackbarHost(snackbarHostState) },
+        snackbarHost = {
+            SnackbarHost(snackbarHostState) { data ->
+                WearDoSnackbar(
+                    data = data,
+                    isError = data.visuals.withDismissAction,
+                )
+            }
+        },
         topBar = {
             MediumFlexibleTopAppBar(
                 title = { Text("Settings") },

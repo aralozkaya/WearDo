@@ -21,7 +21,10 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.aralozkaya.weardo.e2e.harness.FakeCalDavServer
 import org.aralozkaya.weardo.e2e.harness.VTodoFixtureFactory
+import org.aralozkaya.weardo.e2e.wear.harness.MergedWearManifestHelper
 import org.aralozkaya.weardo.e2e.wear.harness.WearE2eHostRule
+import org.aralozkaya.weardo.feature.di.DefaultWearDoWatchContainer
+import org.aralozkaya.weardo.feature.di.createWatchPostSyncHook
 import org.aralozkaya.weardo.feature.ui.WearDoWatchApp
 import org.aralozkaya.weardo.feature.ui.WearDoWatchTestTags
 import org.aralozkaya.weardo.shared.model.SyncConfig
@@ -30,6 +33,7 @@ import org.aralozkaya.weardo.shared.model.SyncState
 import org.aralozkaya.weardo.shared.model.TaskFilter
 import org.aralozkaya.weardo.shared.model.TaskSortOrder
 import org.aralozkaya.weardo.shared.model.TaskStatus
+import org.aralozkaya.weardo.shared.sync.DefaultSyncCoordinator
 import org.aralozkaya.weardo.shared.sync.SyncOutcome
 import org.aralozkaya.weardo.shared.sync.SyncTrigger
 import org.aralozkaya.weardo.shared.sync.WearDataLayerCodec
@@ -410,5 +414,64 @@ class F13WatchSyncAndSettingsTest {
         composeRule.onAllNodesWithText("Phone setup optional").fetchSemanticsNodes().let {
             assertThat(it).isNotEmpty()
         }
+    }
+
+    @Test
+    fun r3_watchDirectCaldavDisablesOutboundRelayAndNormalizesFailureStatus(): Unit = runBlocking {
+        host.dataLayer.addNode("phone-1", "Pixel Phone", watchAppInstalled = true)
+        val collectionPath = "/dav/calendars/alice/tasks-only/"
+        val collectionUrl = configureDirectCalDav(collectionPath)
+        server.seedTask(
+            collectionPath = collectionPath,
+            task = VTodoFixtureFactory.minimalTask(uid = "watch-no-relay", collectionId = collectionUrl, summary = "No Outbound Relay"),
+        )
+
+        val watchOnlyCoordinator = DefaultSyncCoordinator(
+            taskRepository = host.container.taskRepository,
+            settingsRepository = host.container.settingsRepository,
+            calDavClient = host.container.calDavClient,
+            dmfsTasksBridge = null,
+            wearDataLayerClient = host.dataLayer.asWearDataLayerClient(),
+            workScheduler = host.container.workScheduler,
+            ioDispatcher = host.ioDispatcher,
+            postSyncHook = createWatchPostSyncHook(
+                taskRepository = host.container.taskRepository,
+                settingsRepository = host.container.settingsRepository,
+                reminderScheduler = host.container.reminderScheduler,
+                widgetRefresher = host.container.widgetRefresher,
+                syncStatusTracker = host.container.syncStatusTracker,
+                nowProvider = { host.nowInstant },
+            ),
+            enableOutboundRelay = false,
+        )
+
+        val okOutcome = watchOnlyCoordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
+        assertThat(okOutcome).isInstanceOf(SyncOutcome.Success::class.java)
+        assertThat(host.dataLayer.sentPayloads).isEmpty()
+
+        // Also verify DefaultWearDoWatchContainer sets enableOutboundRelay = false
+        val prodWatchContainer = DefaultWearDoWatchContainer(
+            context = host.context,
+            ioDispatcher = host.ioDispatcher,
+            mainDispatcher = host.mainDispatcher,
+        )
+        val relayField = DefaultSyncCoordinator::class.java.getDeclaredField("enableOutboundRelay")
+        relayField.isAccessible = true
+        assertThat(relayField.getBoolean(prodWatchContainer.syncCoordinator)).isFalse()
+
+        // Simulate 401 failure -> post-sync hook + tracker normalize short/auth failure without truncation
+        host.container.settingsRepository.updateSyncConfig { it.copy(password = "bad-pass") }
+        val failOutcome = watchOnlyCoordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
+        assertThat(failOutcome).isInstanceOf(SyncOutcome.Failure::class.java)
+        val trackerStatus = host.container.syncStatusTracker.status.value
+        assertThat(trackerStatus.lastErrorMessage).isNotNull()
+        assertThat(trackerStatus.lastErrorMessage!!.length).isAtLeast(10)
+        assertThat(trackerStatus.lastErrorMessage).contains("401")
+    }
+
+    @Test
+    fun r4_wearMergedManifestDeclaresHardwareAcceleratedTrue() {
+        val manifest = MergedWearManifestHelper.parseMergedManifest()
+        assertThat(manifest.rawXml).contains("android:hardwareAccelerated=\"true\"")
     }
 }

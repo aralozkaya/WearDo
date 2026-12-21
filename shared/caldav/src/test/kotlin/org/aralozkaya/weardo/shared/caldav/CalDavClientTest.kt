@@ -20,6 +20,8 @@ import org.junit.Rule
 import org.junit.Test
 import java.io.File
 import java.time.Instant
+import java.util.Base64
+import java.util.concurrent.TimeUnit
 import javax.xml.parsers.DocumentBuilder
 import javax.xml.parsers.DocumentBuilderFactory
 import javax.xml.parsers.ParserConfigurationException
@@ -589,6 +591,237 @@ class CalDavClientTest {
         val fetched = androidLikeClient.fetchTasks(dirs.single().url, creds)
         assertThat(fetched.tasks).hasSize(1)
         assertThat(fetched.tasks.single().summary).isEqualTo("Harmony OK")
+    }
+
+    @Test
+    fun defaultHttpClient_configuresTimeouts_andPreservesInjectedBaseClientTimeouts() {
+        val defaultHttp = client.configuredHttpClientForTesting
+        assertThat(defaultHttp.connectTimeoutMillis).isEqualTo(20_000)
+        assertThat(defaultHttp.readTimeoutMillis).isEqualTo(30_000)
+        assertThat(defaultHttp.writeTimeoutMillis).isEqualTo(20_000)
+        assertThat(defaultHttp.callTimeoutMillis).isEqualTo(45_000)
+        assertThat(defaultHttp.followRedirects).isFalse()
+
+        val customBase = OkHttpClient.Builder()
+            .connectTimeout(7, TimeUnit.SECONDS)
+            .readTimeout(11, TimeUnit.SECONDS)
+            .writeTimeout(9, TimeUnit.SECONDS)
+            .callTimeout(19, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .build()
+        val customClient = CalDavClient(baseClient = customBase, ioDispatcher = testDispatcher)
+        val configured = customClient.configuredHttpClientForTesting
+        assertThat(configured.connectTimeoutMillis).isEqualTo(7_000)
+        assertThat(configured.readTimeoutMillis).isEqualTo(11_000)
+        assertThat(configured.writeTimeoutMillis).isEqualTo(9_000)
+        assertThat(configured.callTimeoutMillis).isEqualTo(19_000)
+        assertThat(configured.followRedirects).isFalse()
+    }
+
+    @Test
+    fun basicAuth_usesUtf8EncodingForNonAsciiCredentials() = runTest(testDispatcher) {
+        val server = serverRule.server
+        val collectionUrl = server.url("/dav/calendars/alice/tasks/").toString()
+        val utf8Creds = CalDavCredentials("ålïce", "pässwörd-✓")
+
+        server.enqueue(
+            MockResponse.Builder()
+                .code(207)
+                .body("""<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"/>""")
+                .build(),
+        )
+
+        client.fetchTasks(collectionUrl, utf8Creds)
+        val req = server.takeRequest()
+        val authHeader = req.headers["Authorization"]
+        assertThat(authHeader).startsWith("Basic ")
+        val decoded = String(
+            Base64.getDecoder().decode(authHeader!!.removePrefix("Basic ").trim()),
+            Charsets.UTF_8,
+        )
+        assertThat(decoded).isEqualTo("ålïce:pässwörd-✓")
+    }
+
+    @Test
+    fun non2xxResponses_extractSabreMessageDavErrorAndPlainTextDetailsWithoutCredentials() = runTest(testDispatcher) {
+        val server = serverRule.server
+        val collectionUrl = server.url("/dav/calendars/alice/tasks/").toString()
+        val secretCreds = CalDavCredentials("alice", "super-secret-password-999")
+        val task = TodoTask(
+            id = "err-1",
+            uid = "err-1",
+            collectionId = collectionUrl,
+            summary = "Error test",
+            updatedAt = Instant.parse("2026-12-03T10:00:00Z"),
+        )
+
+        // 1. PUT 400 with SabreDAV <s:message>
+        server.enqueue(
+            MockResponse.Builder()
+                .code(400)
+                .body(
+                    """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <d:error xmlns:d="DAV:" xmlns:s="http://sabredav.org/ns">
+                      <s:exception>Sabre\DAV\Exception\UnsupportedMediaType</s:exception>
+                      <s:message>Validation error in iCalendar: Invalid VTODO property</s:message>
+                    </d:error>
+                    """.trimIndent(),
+                )
+                .build(),
+        )
+        val putErr = runCatching { client.upsertTask(collectionUrl, task, secretCreds) }.exceptionOrNull()
+        assertThat(putErr).isInstanceOf(CalDavHttpException::class.java)
+        assertThat(putErr?.message).contains("PUT failed with HTTP 400")
+        assertThat(putErr?.message).contains("Validation error in iCalendar: Invalid VTODO property")
+        assertThat(putErr?.message).doesNotContain("super-secret-password-999")
+
+        // 2. REPORT 403 with <D:error><D:need-privileges/></D:error>
+        server.enqueue(
+            MockResponse.Builder()
+                .code(403)
+                .body(
+                    """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <D:error xmlns:D="DAV:">
+                      <D:need-privileges/>
+                    </D:error>
+                    """.trimIndent(),
+                )
+                .build(),
+        )
+        val authErr = runCatching { client.fetchTasks(collectionUrl, secretCreds) }.exceptionOrNull()
+        assertThat(authErr).isInstanceOf(CalDavAuthException::class.java)
+        assertThat(authErr?.message).contains("403")
+        assertThat(authErr?.message).contains("need-privileges")
+        assertThat(authErr?.message).doesNotContain("super-secret-password-999")
+
+        // 3. DELETE 503 with plain-text snippet
+        server.enqueue(
+            MockResponse.Builder()
+                .code(503)
+                .body("Calendar backend is in maintenance mode")
+                .build(),
+        )
+        val delErr = runCatching {
+            client.deleteTask(server.url("/dav/calendars/alice/tasks/err-1.ics").toString(), null, secretCreds)
+        }.exceptionOrNull()
+        assertThat(delErr).isInstanceOf(CalDavHttpException::class.java)
+        assertThat(delErr?.message).contains("DELETE failed with HTTP 503")
+        assertThat(delErr?.message).contains("Calendar backend is in maintenance mode")
+    }
+
+    @Test
+    fun fetchEtagFallback_fallsBackToPropfindWhenHeadThrowsCalDavException() = runTest(testDispatcher) {
+        val server = serverRule.server
+        val collectionUrl = server.url("/dav/calendars/alice/tasks/").toString()
+        val task = TodoTask(
+            id = "u-head-ex",
+            uid = "u-head-ex",
+            collectionId = collectionUrl,
+            summary = "Fallback test",
+            updatedAt = Instant.parse("2026-12-03T10:00:00Z"),
+        )
+
+        // 1. PUT returns 201 without ETag
+        server.enqueue(MockResponse.Builder().code(201).build())
+        // 2. HEAD returns invalid redirect Location -> throws CalDavParseException (a CalDavException)
+        server.enqueue(MockResponse.Builder().code(302).addHeader("Location", "http://[invalid").build())
+        // 3. PROPFIND Depth:0 fallback returns getetag
+        server.enqueue(
+            MockResponse.Builder()
+                .code(207)
+                .body(
+                    """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <D:multistatus xmlns:D="DAV:">
+                      <D:response>
+                        <D:href>/dav/calendars/alice/tasks/u-head-ex.ics</D:href>
+                        <D:propstat>
+                          <D:prop><D:getetag>"propfind-etag-1"</D:getetag></D:prop>
+                          <D:status>HTTP/1.1 200 OK</D:status>
+                        </D:propstat>
+                      </D:response>
+                    </D:multistatus>
+                    """.trimIndent(),
+                )
+                .build(),
+        )
+
+        val etag = client.upsertTask(collectionUrl, task, creds)
+        assertThat(etag).isEqualTo("\"propfind-etag-1\"")
+        assertThat(server.takeRequest().method).isEqualTo("PUT")
+        assertThat(server.takeRequest().method).isEqualTo("HEAD")
+        assertThat(server.takeRequest().method).isEqualTo("PROPFIND")
+    }
+
+    @Test
+    fun resolveCalendarHomeUrl_propagatesTransportAndAuthErrorsInsteadOfSwallowingOnNonRootUrl() =
+        runTest(testDispatcher) {
+            val server = serverRule.server
+            val nonRootUrl = server.url("/remote.php/dav/").toString()
+
+            // 1. Auth error on non-root URL propagates CalDavAuthException
+            server.enqueue(MockResponse.Builder().code(401).body("Bad password").build())
+            val authErr = runCatching {
+                client.discoverVTodoDirectories(nonRootUrl, creds)
+            }.exceptionOrNull()
+            assertThat(authErr).isInstanceOf(CalDavAuthException::class.java)
+            assertThat(authErr?.message).contains("Bad password")
+            assertThat(server.requestCount).isEqualTo(1)
+
+            // 2. Transport error (statusCode == 0) on non-root URL propagates immediately (no second PROPFIND)
+            val failingClient = CalDavClient(
+                baseClient = OkHttpClient.Builder()
+                    .addInterceptor { throw java.io.IOException("Simulated TLS handshake failure") }
+                    .build(),
+                ioDispatcher = testDispatcher,
+            )
+            val transportErr = runCatching {
+                failingClient.discoverVTodoDirectories("https://cal.example.com/remote.php/dav/", creds)
+            }.exceptionOrNull()
+            assertThat(transportErr).isInstanceOf(CalDavHttpException::class.java)
+            assertThat((transportErr as CalDavHttpException).statusCode).isEqualTo(0)
+            assertThat(transportErr.message).contains("Simulated TLS handshake failure")
+        }
+
+    @Test
+    fun parseCalendarQueryResult_wrapsPerItemIcsParseExceptionWithHrefAndUidContext() = runTest(testDispatcher) {
+        val server = serverRule.server
+        val collectionUrl = server.url("/dav/calendars/alice/tasks/").toString()
+        server.enqueue(
+            MockResponse.Builder()
+                .code(207)
+                .body(
+                    """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+                      <D:response>
+                        <D:href>/dav/calendars/alice/tasks/broken-item.ics</D:href>
+                        <D:propstat>
+                          <D:prop>
+                            <D:getetag>"etag-bad"</D:getetag>
+                            <C:calendar-data>BEGIN:VCALENDAR
+                    VERSION:2.0
+                    BEGIN:VTODO
+                    UID:broken-uid-42
+                    DUE:NOTADATE
+                    END:VTODO
+                    END:VCALENDAR</C:calendar-data>
+                          </D:prop>
+                          <D:status>HTTP/1.1 200 OK</D:status>
+                        </D:propstat>
+                      </D:response>
+                    </D:multistatus>
+                    """.trimIndent(),
+                )
+                .build(),
+        )
+
+        val err = runCatching { client.fetchTasks(collectionUrl, creds) }.exceptionOrNull()
+        assertThat(err).isInstanceOf(IcsParseException::class.java)
+        assertThat(err?.message).contains("/dav/calendars/alice/tasks/broken-item.ics")
+        assertThat(err?.message).contains("UID=broken-uid-42")
     }
 
     @Test

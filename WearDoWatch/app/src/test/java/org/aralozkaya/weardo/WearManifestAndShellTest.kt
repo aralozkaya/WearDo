@@ -3,6 +3,7 @@ package org.aralozkaya.weardo
 import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasScrollToNodeAction
@@ -61,8 +62,10 @@ class WearManifestAndShellTest {
         assertThat(capResId).isNotEqualTo(0)
         assertThat(context.resources.getStringArray(capResId).toList()).contains("wear_do_watch_installed")
 
-        // Watch hardware feature & standalone metadata
+        // Watch hardware feature, hardware acceleration & standalone metadata
         assertThat(pkgInfo.reqFeatures?.mapNotNull { it.name }.orEmpty()).contains(PackageManager.FEATURE_WATCH)
+        assertThat(pkgInfo.applicationInfo?.flags?.and(ApplicationInfo.FLAG_HARDWARE_ACCELERATED))
+            .isNotEqualTo(0)
         assertThat(pkgInfo.applicationInfo?.metaData?.getBoolean("com.google.android.wearable.standalone")).isTrue()
 
         // Permissions (never USE_EXACT_ALARM)

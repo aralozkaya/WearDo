@@ -6,7 +6,6 @@ on:
     branches:
       - main
       - master
-      - init
   workflow_dispatch:
 
 concurrency:
@@ -20,6 +19,7 @@ jobs:
   shared-tests:
     name: Shared Unit Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -56,6 +56,7 @@ jobs:
   mobile-check:
     name: Companion Build, Lint & Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -89,6 +90,7 @@ jobs:
   wear-check:
     name: Watch Build, Lint & Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7

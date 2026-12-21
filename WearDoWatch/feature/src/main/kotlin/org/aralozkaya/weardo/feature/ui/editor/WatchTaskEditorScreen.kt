@@ -326,7 +326,7 @@ fun WatchTaskEditorScreen(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier.fillMaxSize(),
                     ) {
-                        item(key = "categories_header") {
+                        item(key = "categories_header", contentType = "header") {
                             ListHeader(
                                 contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 4.dp),
                                 transformation = SurfaceTransformation(transformationSpec),
@@ -335,7 +335,7 @@ fun WatchTaskEditorScreen(
                                 Text("Categories")
                             }
                         }
-                        item(key = "category_input_row") {
+                        item(key = "category_input_row", contentType = "category_input") {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -387,7 +387,7 @@ fun WatchTaskEditorScreen(
                                 }
                             }
                         }
-                        items(uiState.categories, key = { it }) { cat ->
+                        items(uiState.categories, key = { it }, contentType = { "category_item" }) { cat ->
                             FilledTonalButton(
                                 onClick = { onRemoveCategory(cat) },
                                 transformation = SurfaceTransformation(transformationSpec),
@@ -445,7 +445,7 @@ fun WatchTaskEditorScreen(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier.fillMaxSize(),
                     ) {
-                        item(key = "reminders_header") {
+                        item(key = "reminders_header", contentType = "header") {
                             ListHeader(
                                 contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 4.dp),
                                 transformation = SurfaceTransformation(transformationSpec),
@@ -454,7 +454,7 @@ fun WatchTaskEditorScreen(
                                 Text("Reminders")
                             }
                         }
-                        items(presets, key = { "preset_${it.first}" }) { (offsetMinutes, label) ->
+                        items(presets, key = { "preset_${it.first}" }, contentType = { "reminder_preset" }) { (offsetMinutes, label) ->
                             FilledTonalButton(
                                 onClick = { onAddReminder(offsetMinutes) },
                                 transformation = SurfaceTransformation(transformationSpec),
@@ -473,7 +473,7 @@ fun WatchTaskEditorScreen(
                                 Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         }
-                        items(uiState.reminders, key = { it.id }) { reminder ->
+                        items(uiState.reminders, key = { it.id }, contentType = { "reminder_item" }) { reminder ->
                             val remLabel = when {
                                 reminder.offsetMinutes == 0 -> "At due time"
                                 reminder.offsetMinutes < 0 -> "${-reminder.offsetMinutes}m before"
@@ -532,7 +532,7 @@ fun WatchTaskEditorScreen(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier.fillMaxSize(),
                     ) {
-                        item(key = "title") {
+                        item(key = "title", contentType = "header") {
                             ListHeader(
                                 contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 4.dp),
                                 transformation = SurfaceTransformation(transformationSpec),
@@ -542,7 +542,7 @@ fun WatchTaskEditorScreen(
                             }
                         }
 
-                        item(key = "summary_field") {
+                        item(key = "summary_field", contentType = "text_input") {
                             WearTextInputBox(
                                 label = "Summary",
                                 value = uiState.summary,
@@ -553,7 +553,7 @@ fun WatchTaskEditorScreen(
                             )
                         }
 
-                        item(key = "description_field") {
+                        item(key = "description_field", contentType = "text_input") {
                             WearTextInputBox(
                                 label = "Description",
                                 value = uiState.description,
@@ -564,7 +564,7 @@ fun WatchTaskEditorScreen(
                             )
                         }
 
-                        item(key = "priority_controls") {
+                        item(key = "priority_controls", contentType = "slider") {
                             Column(modifier = Modifier.fillMaxWidth()) {
                                 WatchFieldLabel(text = "Priority: ${uiState.priority}")
                                 Slider(
@@ -591,7 +591,7 @@ fun WatchTaskEditorScreen(
                             }
                         }
 
-                        item(key = "percent_controls") {
+                        item(key = "percent_controls", contentType = "slider") {
                             Column(modifier = Modifier.fillMaxWidth()) {
                                 WatchFieldLabel(text = "Progress: ${uiState.percentComplete}%")
                                 val snappedPercent = ((uiState.percentComplete + 12) / 25 * 25).coerceIn(0, 100)
@@ -625,7 +625,7 @@ fun WatchTaskEditorScreen(
                             transformationSpec = transformationSpec,
                         )
 
-                        item(key = "status_cycle") {
+                        item(key = "status_cycle", contentType = "picker_button") {
                             FilledTonalButton(
                                 onClick = { activePicker = EditorSubPicker.STATUS },
                                 transformation = SurfaceTransformation(transformationSpec),
@@ -643,7 +643,7 @@ fun WatchTaskEditorScreen(
                             }
                         }
 
-                        item(key = "start_date_button") {
+                        item(key = "start_date_button", contentType = "picker_button") {
                             FilledTonalButton(
                                 onClick = { activePicker = EditorSubPicker.START_DATE },
                                 transformation = SurfaceTransformation(transformationSpec),
@@ -659,7 +659,7 @@ fun WatchTaskEditorScreen(
                         }
 
                         if (uiState.dtStart != null) {
-                            item(key = "clear_start") {
+                            item(key = "clear_start", contentType = "picker_button") {
                                 FilledTonalButton(
                                     onClick = { onDtStartChange(null) },
                                     transformation = SurfaceTransformation(transformationSpec),
@@ -673,7 +673,7 @@ fun WatchTaskEditorScreen(
                             }
                         }
 
-                        item(key = "due_date_button") {
+                        item(key = "due_date_button", contentType = "picker_button") {
                             FilledTonalButton(
                                 onClick = { activePicker = EditorSubPicker.DUE_DATE },
                                 transformation = SurfaceTransformation(transformationSpec),
@@ -689,7 +689,7 @@ fun WatchTaskEditorScreen(
                         }
 
                         if (uiState.due != null) {
-                            item(key = "clear_due") {
+                            item(key = "clear_due", contentType = "picker_button") {
                                 FilledTonalButton(
                                     onClick = { onDueChange(null) },
                                     transformation = SurfaceTransformation(transformationSpec),
@@ -704,7 +704,7 @@ fun WatchTaskEditorScreen(
                             }
                         }
 
-                        item(key = "recurrence_button") {
+                        item(key = "recurrence_button", contentType = "picker_button") {
                             FilledTonalButton(
                                 onClick = { activePicker = EditorSubPicker.RECURRENCE },
                                 transformation = SurfaceTransformation(transformationSpec),
@@ -728,7 +728,7 @@ fun WatchTaskEditorScreen(
                             transformationSpec = transformationSpec,
                         )
 
-                        item(key = "categories_button") {
+                        item(key = "categories_button", contentType = "picker_button") {
                             FilledTonalButton(
                                 onClick = { activePicker = EditorSubPicker.CATEGORIES },
                                 transformation = SurfaceTransformation(transformationSpec),
@@ -743,7 +743,7 @@ fun WatchTaskEditorScreen(
                             }
                         }
 
-                        item(key = "reminders_button") {
+                        item(key = "reminders_button", contentType = "picker_button") {
                             FilledTonalButton(
                                 onClick = { activePicker = EditorSubPicker.REMINDERS },
                                 transformation = SurfaceTransformation(transformationSpec),
@@ -759,7 +759,7 @@ fun WatchTaskEditorScreen(
                         }
 
                         if (uiState.availableParents.isNotEmpty()) {
-                            item(key = "parent_selector") {
+                            item(key = "parent_selector", contentType = "picker_button") {
                                 val currentParentName = uiState.availableParents
                                     .firstOrNull { it.uid == uiState.parentUid }
                                     ?.summary ?: "None"
@@ -778,7 +778,7 @@ fun WatchTaskEditorScreen(
                         }
 
                         if (uiState.isEditingExisting) {
-                            item(key = "delete_button") {
+                            item(key = "delete_button", contentType = "delete_button") {
                                 Button(
                                     onClick = onDeleteClick,
                                     enabled = !uiState.isSaving,
@@ -821,7 +821,12 @@ fun WatchTaskEditorScreen(
         text = {
             Text(
                 text = uiState.validationErrors.joinToString("\n"),
-                modifier = Modifier.testTag(WearDoWatchTestTags.WATCH_EDITOR_VALIDATION_ERROR),
+                softWrap = true,
+                maxLines = Int.MAX_VALUE,
+                overflow = TextOverflow.Clip,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag(WearDoWatchTestTags.WATCH_EDITOR_VALIDATION_ERROR),
             )
         },
         edgeButton = {

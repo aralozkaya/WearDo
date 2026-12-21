@@ -56,7 +56,7 @@ fun <T> WatchOptionListScreen(
                 .fillMaxSize()
                 .then(if (listTestTag != null) Modifier.testTag(listTestTag) else Modifier),
         ) {
-            item(key = "option_list_header") {
+            item(key = "option_list_header", contentType = "header") {
                 ListHeader(
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
                     transformation = SurfaceTransformation(transformationSpec),
@@ -69,7 +69,7 @@ fun <T> WatchOptionListScreen(
                     )
                 }
             }
-            items(options, key = { it.key }) { option ->
+            items(options, key = { it.key }, contentType = { "radio_option" }) { option ->
                 RadioButton(
                     selected = selectedValue == option.value,
                     onSelect = { onSelect(option.value) },

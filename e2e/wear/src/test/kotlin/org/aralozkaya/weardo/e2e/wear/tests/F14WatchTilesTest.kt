@@ -1,11 +1,13 @@
 package org.aralozkaya.weardo.e2e.wear.tests
 
 import android.os.Looper
+import android.provider.Settings
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.wear.protolayout.DeviceParametersBuilders
+import androidx.wear.protolayout.LayoutElementBuilders
 import androidx.wear.protolayout.ResourceBuilders
 import androidx.wear.protolayout.StateBuilders
 import androidx.wear.tiles.RequestBuilders
@@ -22,8 +24,12 @@ import org.aralozkaya.weardo.e2e.wear.harness.MergedWearManifestHelper
 import org.aralozkaya.weardo.e2e.wear.harness.WearE2eHostRule
 import org.aralozkaya.weardo.feature.tiles.CompactSummaryTileService
 import org.aralozkaya.weardo.feature.tiles.FullPageTaskListTileService
+import org.aralozkaya.weardo.feature.tiles.SimpleTaskListTileService
 import org.aralozkaya.weardo.feature.tiles.SplitNextTasksTileService
+import org.aralozkaya.weardo.feature.tiles.WatchTileActions
 import org.aralozkaya.weardo.feature.tiles.WatchTileDataLoader
+import org.aralozkaya.weardo.feature.tiles.expressiveWatchTileColorScheme
+import org.aralozkaya.weardo.feature.tiles.resolveWatchTileColorScheme
 import org.aralozkaya.weardo.shared.model.TaskStatus
 import org.aralozkaya.weardo.shared.model.TodoTask
 import org.junit.Rule
@@ -523,5 +529,165 @@ class F14WatchTilesTest {
             ),
         )
         assertThat(resources).isNotNull()
+    }
+
+    @Test
+    fun r1_emptyState_omitsAddTaskButtonOnSimpleTileAndUsesOpenOnAllOtherTiles() {
+        val simpleClient = TestTileClient(SimpleTaskListTileService(), directExecutor)
+        val compactClient = TestTileClient(CompactSummaryTileService(), directExecutor)
+        val splitClient = TestTileClient(SplitNextTasksTileService(), directExecutor)
+        val fullClient = TestTileClient(FullPageTaskListTileService(), directExecutor)
+
+        fun renderTexts(client: TestTileClient<*>, widthDp: Int = 227): Pair<TileBuilders.Tile, List<String>> {
+            val tile = awaitFuture(client.requestTile(tileRequest(widthDp)))
+            val resources = awaitFuture(
+                client.requestTileResourcesAsync(
+                    RequestBuilders.ResourcesRequest.Builder().setVersion(tile.resourcesVersion).build(),
+                ),
+            )
+            return tile to collectTexts(inflateTile(tile, resources))
+        }
+
+        val (simpleEmpty227, simple227Texts) = renderTexts(simpleClient, 227)
+        val (_, simple192Texts) = renderTexts(simpleClient, 192)
+        assertThat(simple227Texts).contains("Sort & Filter")
+        assertThat(simple227Texts).contains("+")
+        assertThat(simple227Texts).doesNotContain("Add task")
+        assertThat(simple192Texts).contains("Filter")
+        assertThat(simple192Texts).contains("+")
+        assertThat(simple192Texts).doesNotContain("Add task")
+
+        val simpleEmptyClickIds = mutableListOf<String>()
+        collectProtoLayoutClickableIds(
+            simpleEmpty227.tileTimeline!!.timelineEntries.first().layout!!.root,
+            simpleEmptyClickIds,
+        )
+        assertThat(simpleEmptyClickIds).containsExactly(
+            WatchTileActions.CLICK_OPEN_WIDGET_CONFIG,
+            WatchTileActions.CLICK_CREATE_TASK,
+        )
+
+        val (_, compactTexts) = renderTexts(compactClient)
+        assertThat(compactTexts).contains("All caught up")
+        assertThat(compactTexts).contains("Open")
+        assertThat(compactTexts).doesNotContain("Add")
+
+        val (_, splitTexts) = renderTexts(splitClient)
+        assertThat(splitTexts).contains("No open tasks")
+        assertThat(splitTexts).contains("Open")
+        assertThat(splitTexts).doesNotContain("Add")
+
+        val (_, fullTexts) = renderTexts(fullClient)
+        assertThat(fullTexts).contains("All tasks complete")
+        assertThat(fullTexts).contains("Open")
+        assertThat(fullTexts).doesNotContain("Add")
+
+        // When a task exists, SimpleTaskList shows "Open" bottom pill (not "Add task")
+        runBlocking {
+            host.container.taskRepository.upsertLocalTask(
+                VTodoFixtureFactory.minimalTask(uid = "r1-task-1", summary = "Active Tile Task"),
+            )
+        }
+        val (_, simplePopulatedTexts) = renderTexts(simpleClient, 227)
+        assertThat(simplePopulatedTexts).contains("Active Tile Task")
+        assertThat(simplePopulatedTexts).contains("Open")
+        assertThat(simplePopulatedTexts).doesNotContain("Add task")
+    }
+
+    @Test
+    fun r2_watchTiles_useWatchMaterialAndDynamicColorInsteadOfHardcodedPurple() {
+        val expressive = expressiveWatchTileColorScheme()
+        assertThat(expressive.primary.staticArgb).isEqualTo(0xFFB4C8FF.toInt())
+        assertThat(expressive.surfaceContainer.staticArgb).isEqualTo(0xFF1B1E26.toInt())
+        assertThat(expressive.primary.staticArgb).isNotEqualTo(0xFFE9DDFF.toInt())
+
+        val previousDynamicSetting = Settings.Global.getInt(
+            host.context.contentResolver,
+            "dynamic_color_theme_enabled",
+            0,
+        )
+        try {
+            Settings.Global.putInt(host.context.contentResolver, "dynamic_color_theme_enabled", 0)
+            val fallbackScheme = resolveWatchTileColorScheme(host.context, useDynamicColor = true)
+            assertThat(fallbackScheme.primary.staticArgb).isEqualTo(expressive.primary.staticArgb)
+
+            val tileClients = listOf(
+                TestTileClient(CompactSummaryTileService(), directExecutor),
+                TestTileClient(SplitNextTasksTileService(), directExecutor),
+                TestTileClient(FullPageTaskListTileService(), directExecutor),
+                TestTileClient(SimpleTaskListTileService(), directExecutor),
+            )
+            for (client in tileClients) {
+                val tile = awaitFuture(client.requestTile(tileRequest(227)))
+                val bgColors = mutableListOf<Int>()
+                collectBackgroundColors(tile.tileTimeline!!.timelineEntries.first().layout!!.root, bgColors)
+                assertThat(bgColors).doesNotContain(0xFFE9DDFF.toInt())
+                assertThat(bgColors).doesNotContain(0xFFE9DEFC.toInt())
+            }
+
+            Settings.Global.putInt(host.context.contentResolver, "dynamic_color_theme_enabled", 1)
+            val expectedDynamicPrimary = androidx.wear.protolayout.material3.dynamicColorScheme(
+                context = host.context,
+                defaultColorScheme = expressive,
+            ).primary.staticArgb
+
+            val simpleClient = TestTileClient(SimpleTaskListTileService(), directExecutor)
+            runBlocking {
+                host.container.settingsRepository.updateAppSettings { it.copy(useDynamicColor = true) }
+            }
+            val dynamicTile = awaitFuture(simpleClient.requestTile(tileRequest(227)))
+            val dynamicBg = mutableListOf<Int>()
+            collectBackgroundColors(dynamicTile.tileTimeline!!.timelineEntries.first().layout!!.root, dynamicBg)
+            assertThat(dynamicBg).contains(expectedDynamicPrimary)
+
+            runBlocking {
+                host.container.settingsRepository.updateAppSettings { it.copy(useDynamicColor = false) }
+            }
+            val staticTile = awaitFuture(simpleClient.requestTile(tileRequest(227)))
+            val staticBg = mutableListOf<Int>()
+            collectBackgroundColors(staticTile.tileTimeline!!.timelineEntries.first().layout!!.root, staticBg)
+            assertThat(staticBg).contains(expressive.primary.staticArgb)
+            assertThat(staticBg).doesNotContain(0xFFE9DDFF.toInt())
+        } finally {
+            Settings.Global.putInt(host.context.contentResolver, "dynamic_color_theme_enabled", previousDynamicSetting)
+        }
+    }
+
+    private fun collectProtoLayoutClickableIds(
+        element: LayoutElementBuilders.LayoutElement?,
+        out: MutableList<String>,
+    ) {
+        if (element == null) return
+        when (element) {
+            is LayoutElementBuilders.Box -> {
+                element.modifiers?.clickable?.id?.let { out += it }
+                element.contents.forEach { collectProtoLayoutClickableIds(it, out) }
+            }
+            is LayoutElementBuilders.Row -> element.contents.forEach { collectProtoLayoutClickableIds(it, out) }
+            is LayoutElementBuilders.Column -> element.contents.forEach { collectProtoLayoutClickableIds(it, out) }
+            else -> Unit
+        }
+    }
+
+    private fun collectBackgroundColors(
+        element: LayoutElementBuilders.LayoutElement?,
+        out: MutableList<Int>,
+    ) {
+        if (element == null) return
+        when (element) {
+            is LayoutElementBuilders.Box -> {
+                element.modifiers?.background?.color?.argb?.let { out += it }
+                element.contents.forEach { collectBackgroundColors(it, out) }
+            }
+            is LayoutElementBuilders.Row -> {
+                element.modifiers?.background?.color?.argb?.let { out += it }
+                element.contents.forEach { collectBackgroundColors(it, out) }
+            }
+            is LayoutElementBuilders.Column -> {
+                element.modifiers?.background?.color?.argb?.let { out += it }
+                element.contents.forEach { collectBackgroundColors(it, out) }
+            }
+            else -> Unit
+        }
     }
 }

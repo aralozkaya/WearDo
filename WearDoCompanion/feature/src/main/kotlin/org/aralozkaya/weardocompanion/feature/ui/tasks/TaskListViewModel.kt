@@ -10,8 +10,8 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -19,6 +19,7 @@ import org.aralozkaya.weardo.shared.data.repository.SettingsRepository
 import org.aralozkaya.weardo.shared.data.repository.TaskRepository
 import org.aralozkaya.weardo.shared.model.AppSettings
 import org.aralozkaya.weardo.shared.model.DateTimeUtils
+import org.aralozkaya.weardo.shared.model.ErrorMessageFormatter
 import org.aralozkaya.weardo.shared.model.PriorityStatusUtils
 import org.aralozkaya.weardo.shared.model.SyncConfig
 import org.aralozkaya.weardo.shared.model.SyncMode
@@ -35,6 +36,8 @@ import org.aralozkaya.weardo.shared.sync.SyncOutcome
 import org.aralozkaya.weardo.shared.sync.SyncTrigger
 import org.aralozkaya.weardo.shared.sync.WearDataLayerClient
 import org.aralozkaya.weardocompanion.feature.alerts.ReminderScheduler
+import org.aralozkaya.weardocompanion.feature.di.PhoneSyncStatusTracker
+import org.aralozkaya.weardocompanion.feature.di.PhoneSyncStatusTrackerRegistry
 import org.aralozkaya.weardocompanion.feature.ics.IcsExportResult
 import org.aralozkaya.weardocompanion.feature.ics.IcsFileService
 import org.aralozkaya.weardocompanion.feature.ics.IcsImportResult
@@ -42,7 +45,6 @@ import org.aralozkaya.weardocompanion.feature.watchinstall.WatchInstallCoordinat
 import org.aralozkaya.weardocompanion.feature.watchinstall.WatchInstallState
 import java.time.Instant
 import java.time.ZoneId
-import java.util.concurrent.atomic.AtomicLong
 
 enum class QuickTaskFilter {
     ALL,
@@ -54,6 +56,7 @@ enum class QuickTaskFilter {
 data class StatusMessageEvent(
     val id: Long,
     val message: String,
+    val isError: Boolean = false,
 )
 
 data class TaskListUiState(
@@ -91,6 +94,7 @@ class TaskListViewModel(
     private val nowProvider: () -> Instant = { Instant.now() },
     private val dmfsTasksBridge: DmfsTasksBridge? = null,
     private val wearDataLayerClient: WearDataLayerClient? = null,
+    private val syncStatusTracker: PhoneSyncStatusTracker = PhoneSyncStatusTrackerRegistry.forCoordinator(syncCoordinator),
 ) : ViewModel() {
 
     private val quickFilterFlow = MutableStateFlow(QuickTaskFilter.ALL)
@@ -98,10 +102,11 @@ class TaskListViewModel(
     private val selectedCategoryFlow = MutableStateFlow<String?>(null)
     private val sortOverrideFlow = MutableStateFlow<TaskSortOrder?>(null)
     private val isSyncingFlow = MutableStateFlow(false)
-    private val statusEventFlow = MutableStateFlow<StatusMessageEvent?>(null)
+    private val statusEventFlow = syncStatusTracker.latestEvent.map { event ->
+        event?.let { StatusMessageEvent(id = it.id, message = it.message, isError = it.isError) }
+    }
     private val dmfsStatusFlow = MutableStateFlow<Pair<DmfsAvailability?, Int>>(null to 0)
     private val isPushingToWatchFlow = MutableStateFlow(false)
-    private val nextStatusId = AtomicLong(1L)
     private val syncLock = Any()
     private var syncActive = false
     private var syncToken = 0L
@@ -232,8 +237,10 @@ class TaskListViewModel(
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = TaskListUiState(
             isSyncing = isSyncingFlow.value,
-            statusMessage = statusEventFlow.value?.message,
-            statusMessageEvent = statusEventFlow.value,
+            statusMessage = syncStatusTracker.latestEvent.value?.message,
+            statusMessageEvent = syncStatusTracker.latestEvent.value?.let {
+                StatusMessageEvent(id = it.id, message = it.message, isError = it.isError)
+            },
             watchInstallState = watchInstallCoordinator.state.value,
         ),
     )
@@ -268,26 +275,46 @@ class TaskListViewModel(
                         val config = settingsRepository.getSyncConfig()
                         if (config.mode != SyncMode.LOCAL_ONLY) {
                             try {
-                                syncCoordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+                                when (val outcome = syncCoordinator.syncNow(SyncTrigger.LOCAL_MUTATION)) {
+                                    is SyncOutcome.Success -> Unit
+                                    is SyncOutcome.PartialConflict -> {
+                                        emitErrorMessage(
+                                            rawMessage = outcome.message,
+                                            fallback = "Sync completed with task conflicts.",
+                                        )
+                                        scheduleRemindersAsync()
+                                    }
+                                    is SyncOutcome.Failure -> {
+                                        emitErrorMessage(
+                                            rawMessage = outcome.reason,
+                                            fallback = "Failed syncing task changes.",
+                                        )
+                                    }
+                                }
                             } catch (t: Throwable) {
                                 if (t is CancellationException) throw t
-                                emitStatusMessage(t.message ?: "Sync failed")
+                                emitThrowableError(t, "Failed syncing task changes.")
                             }
                         }
                     }
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                emitStatusMessage(t.message ?: "Failed updating task")
+                emitThrowableError(t, "Failed updating task.")
             }
         }
     }
 
     private fun emitStatusMessage(message: String) {
-        statusEventFlow.value = StatusMessageEvent(
-            id = nextStatusId.getAndIncrement(),
-            message = message,
-        )
+        syncStatusTracker.recordStatus(message)
+    }
+
+    private fun emitErrorMessage(rawMessage: String?, fallback: String) {
+        syncStatusTracker.recordError(rawMessage = rawMessage, fallback = fallback)
+    }
+
+    private fun emitThrowableError(throwable: Throwable, fallback: String) {
+        syncStatusTracker.recordThrowable(throwable = throwable, fallback = fallback)
     }
 
     private fun scheduleRemindersAsync() {
@@ -297,7 +324,7 @@ class TaskListViewModel(
                 reminderScheduler.syncSchedules(allTasks)
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                emitStatusMessage(t.message ?: "Failed updating reminders")
+                emitThrowableError(t, "Failed updating reminders.")
             }
         }
     }
@@ -367,11 +394,17 @@ class TaskListViewModel(
                                         scheduleRemindersAsync()
                                     }
                                     is SyncOutcome.PartialConflict -> {
-                                        emitStatusMessage(outcome.message)
+                                        emitErrorMessage(
+                                            rawMessage = outcome.message,
+                                            fallback = "Sync completed with task conflicts.",
+                                        )
                                         scheduleRemindersAsync()
                                     }
                                     is SyncOutcome.Failure -> {
-                                        emitStatusMessage(outcome.reason)
+                                        emitErrorMessage(
+                                            rawMessage = outcome.reason,
+                                            fallback = "Sync failed.",
+                                        )
                                     }
                                 }
                             }
@@ -382,10 +415,16 @@ class TaskListViewModel(
                                         scheduleRemindersAsync()
                                     }
                                     is SyncOutcome.PartialConflict -> {
-                                        emitStatusMessage(outcome.message)
+                                        emitErrorMessage(
+                                            rawMessage = outcome.message,
+                                            fallback = "Conflict resolution completed with conflicts.",
+                                        )
                                     }
                                     is SyncOutcome.Failure -> {
-                                        emitStatusMessage(outcome.reason)
+                                        emitErrorMessage(
+                                            rawMessage = outcome.reason,
+                                            fallback = "Failed resolving conflict.",
+                                        )
                                     }
                                 }
                             }
@@ -396,10 +435,16 @@ class TaskListViewModel(
                                         scheduleRemindersAsync()
                                     }
                                     is SyncOutcome.PartialConflict -> {
-                                        emitStatusMessage(outcome.message)
+                                        emitErrorMessage(
+                                            rawMessage = outcome.message,
+                                            fallback = "Conflict resolution completed with conflicts.",
+                                        )
                                     }
                                     is SyncOutcome.Failure -> {
-                                        emitStatusMessage(outcome.reason)
+                                        emitErrorMessage(
+                                            rawMessage = outcome.reason,
+                                            fallback = "Failed accepting server task.",
+                                        )
                                     }
                                 }
                             }
@@ -429,7 +474,7 @@ class TaskListViewModel(
                     }
                 } catch (t: Throwable) {
                     if (t is CancellationException) throw t
-                    emitStatusMessage(t.message ?: "Sync failed")
+                    emitThrowableError(t, "Sync failed.")
                 } finally {
                     if (!completedNormally) {
                         synchronized(syncLock) {
@@ -493,12 +538,17 @@ class TaskListViewModel(
                         emitStatusMessage("No VTODO tasks found in the selected .ics file.")
                     }
                     is IcsImportResult.Failed -> {
-                        emitStatusMessage("Import failed: ${result.message}")
+                        val detail = ErrorMessageFormatter.normalizeUserError(
+                            rawMessage = result.message,
+                            fallback = "Unable to import .ics file.",
+                        )
+                        emitErrorMessage("Import failed: $detail", "Import failed.")
                     }
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                emitStatusMessage("Import failed: ${t.message ?: "Unknown error"}")
+                val detail = ErrorMessageFormatter.fromThrowable(t, "Unable to import .ics file.")
+                emitErrorMessage("Import failed: $detail", "Import failed.")
             }
         }
     }
@@ -512,12 +562,17 @@ class TaskListViewModel(
                         emitStatusMessage("Exported ${result.count} task(s) to .ics file.")
                     }
                     is IcsExportResult.Failed -> {
-                        emitStatusMessage("Export failed: ${result.message}")
+                        val detail = ErrorMessageFormatter.normalizeUserError(
+                            rawMessage = result.message,
+                            fallback = "Unable to export .ics file.",
+                        )
+                        emitErrorMessage("Export failed: $detail", "Export failed.")
                     }
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                emitStatusMessage("Export failed: ${t.message ?: "Unknown error"}")
+                val detail = ErrorMessageFormatter.fromThrowable(t, "Unable to export .ics file.")
+                emitErrorMessage("Export failed: $detail", "Export failed.")
             }
         }
     }
@@ -537,13 +592,11 @@ class TaskListViewModel(
     }
 
     fun clearStatusMessage() {
-        statusEventFlow.value = null
+        syncStatusTracker.clearAll()
     }
 
     fun clearStatusMessage(eventId: Long) {
-        statusEventFlow.update { current ->
-            if (current?.id == eventId) null else current
-        }
+        syncStatusTracker.clearEvent(eventId)
     }
 
     fun refreshDmfsStatus() {
@@ -583,18 +636,31 @@ class TaskListViewModel(
                         if (pushed) {
                             emitStatusMessage("Bridged ${tasks.size} task(s) from DAVx⁵ to WearDoWatch.")
                         } else {
-                            emitStatusMessage("Synced locally, but paired watch is currently unreachable.")
+                            emitErrorMessage(
+                                rawMessage = "Synced locally, but paired watch is currently unreachable.",
+                                fallback = "Paired watch is unreachable.",
+                            )
                         }
                     }
-                    is SyncOutcome.PartialConflict -> emitStatusMessage(outcome.message)
-                    is SyncOutcome.Failure -> emitStatusMessage(outcome.reason)
+                    is SyncOutcome.PartialConflict -> {
+                        emitErrorMessage(
+                            rawMessage = outcome.message,
+                            fallback = "Sync completed with task conflicts.",
+                        )
+                    }
+                    is SyncOutcome.Failure -> {
+                        emitErrorMessage(
+                            rawMessage = outcome.reason,
+                            fallback = "Failed syncing tasks before pushing to watch.",
+                        )
+                    }
                 }
                 if (settingsRepository.getSyncConfig().mode.isCompanionBridgeOnly()) {
                     refreshDmfsStatus()
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                emitStatusMessage(t.message ?: "Failed pushing snapshot to watch.")
+                emitThrowableError(t, "Failed pushing snapshot to watch.")
             } finally {
                 isPushingToWatchFlow.value = false
             }

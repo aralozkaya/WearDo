@@ -48,6 +48,7 @@ import org.aralozkaya.weardo.shared.model.SyncState
 import org.aralozkaya.weardo.shared.model.TaskFilter
 import org.aralozkaya.weardo.shared.model.TaskStatus
 import org.aralozkaya.weardo.shared.model.TodoTask
+import org.aralozkaya.weardo.shared.sync.SyncOutcome
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -851,6 +852,85 @@ END:VCALENDAR</C:calendar-data>
         composeRule.onNode(hasScrollToNodeAction())
             .performScrollToNode(hasTestTag(WearDoWatchTestTags.WATCH_SETTING_INTERVAL_SLIDER))
         composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_SETTING_INTERVAL_SLIDER).assertIsEnabled()
+    }
+
+    @Test
+    fun errorDialogs_onListEditorFlowAndDetailScreen_renderFullNormalizedErrorWithoutTruncation() {
+        val failingCoordinator = RecordingSyncCoordinator(
+            outcome = SyncOutcome.Failure(reason = "ro", retryable = false),
+        )
+        val failingContainer = TestWearDoWatchContainer(
+            context = context,
+            tempDir = tempFolder.newFolder(),
+            ioDispatcher = Dispatchers.IO,
+            customSyncCoordinator = failingCoordinator,
+        ).also { extraCloseables += it }
+
+        runBlocking {
+            failingContainer.settingsRepository.updateSyncConfig {
+                SyncConfig(mode = SyncMode.DIRECT_CALDAV, serverUrl = "https://cal.example.com/dav")
+            }
+            failingContainer.taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "err-ui-1",
+                    uid = "uid-err-ui-1",
+                    collectionId = "local",
+                    summary = "Watch Sync Failure Target",
+                ),
+            )
+        }
+
+        composeRule.setContent {
+            WearDoWatchApp(container = failingContainer)
+        }
+
+        // 1. Open Editor, save task -> navigates back offline-first and List immediately displays full normalized error
+        scrollToRevealAddButton()
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_ADD_EDGE_BUTTON).performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_TASK_EDITOR_SCREEN)
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_EDITOR_SUMMARY_INPUT).performTextInput("Saved Before Sync Error")
+        scrollToRevealSaveButton()
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_EDITOR_SAVE_BUTTON).performClick()
+
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_TASK_LIST_SCREEN)
+                .fetchSemanticsNodes().isNotEmpty() &&
+                composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_ERROR_DIALOG)
+                    .fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText("Sync failed. (ro)").assertIsDisplayed()
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_ERROR_DIALOG_OK).performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_ERROR_DIALOG).fetchSemanticsNodes().isEmpty()
+        }
+
+        // 2. Open Detail and toggle complete -> Detail screen shows modal error AlertDialog with full message
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_TASK_LIST)
+            .performScrollToNode(hasTestTag(WearDoWatchTestTags.taskCard("err-ui-1")))
+        composeRule.onNodeWithTag(WearDoWatchTestTags.taskCard("err-ui-1")).performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_TASK_DETAIL_SCREEN)
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_TASK_DETAIL_LIST)
+            .performScrollToNode(hasTestTag(WearDoWatchTestTags.WATCH_DETAIL_DELETE_BUTTON))
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_TASK_DETAIL_LIST).performTouchInput {
+            swipeUp(startY = centerY + 40f, endY = centerY - 60f, durationMillis = 150)
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_DETAIL_TOGGLE_COMPLETE).performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_DETAIL_ERROR_TEXT)
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText("Sync failed. (ro)").assertIsDisplayed()
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_ERROR_DIALOG_OK).performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_ERROR_DIALOG).fetchSemanticsNodes().isEmpty()
+        }
     }
 
     private fun scrollToRevealAddButton() {

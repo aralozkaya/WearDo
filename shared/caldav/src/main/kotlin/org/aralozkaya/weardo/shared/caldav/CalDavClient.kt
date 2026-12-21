@@ -23,6 +23,7 @@ import org.w3c.dom.Node
 import org.xml.sax.InputSource
 import java.io.IOException
 import java.io.StringReader
+import java.util.concurrent.TimeUnit
 import javax.xml.parsers.DocumentBuilder
 import javax.xml.parsers.DocumentBuilderFactory
 import javax.xml.parsers.ParserConfigurationException
@@ -32,7 +33,7 @@ import javax.xml.parsers.ParserConfigurationException
  * and Android-safe JDK DocumentBuilderFactory.
  */
 class CalDavClient(
-    baseClient: OkHttpClient = OkHttpClient(),
+    baseClient: OkHttpClient = defaultOkHttpClient(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val icsCodec: IcsCodec = IcsCodec,
     private val documentBuilderFactoryProvider: () -> DocumentBuilderFactory = {
@@ -43,6 +44,9 @@ class CalDavClient(
         .followRedirects(false)
         .followSslRedirects(false)
         .build()
+
+    internal val configuredHttpClientForTesting: OkHttpClient
+        get() = httpClient
 
     suspend fun discoverVTodoDirectories(
         principalOrHomeUrl: String,
@@ -111,21 +115,33 @@ class CalDavClient(
             credentials = credentials,
         ) { response ->
             when {
-                response.code == 412 -> throw CalDavConflictException(
-                    statusCode = 412,
-                    message = "ETag mismatch while saving task ${task.uid}",
-                )
-                response.code == 401 || response.code == 403 -> throw CalDavAuthException(
-                    statusCode = response.code,
-                    message = "Authentication failed (${response.code}) while saving task",
-                )
-                response.code == 404 -> throw CalDavNotFoundException(
-                    "Target collection/task not found (404): $taskUrl",
-                )
-                !response.isSuccessful -> throw CalDavHttpException(
-                    statusCode = response.code,
-                    message = "PUT failed with HTTP ${response.code}",
-                )
+                response.code == 412 -> {
+                    val detail = extractServerErrorDetail(response)
+                    throw CalDavConflictException(
+                        statusCode = 412,
+                        message = appendErrorDetail("ETag mismatch while saving task ${task.uid}", detail),
+                    )
+                }
+                response.code == 401 || response.code == 403 -> {
+                    val detail = extractServerErrorDetail(response)
+                    throw CalDavAuthException(
+                        statusCode = response.code,
+                        message = appendErrorDetail("Authentication failed (${response.code}) while saving task", detail),
+                    )
+                }
+                response.code == 404 -> {
+                    val detail = extractServerErrorDetail(response)
+                    throw CalDavNotFoundException(
+                        appendErrorDetail("Target collection/task not found (404): $taskUrl", detail),
+                    )
+                }
+                !response.isSuccessful -> {
+                    val detail = extractServerErrorDetail(response)
+                    throw CalDavHttpException(
+                        statusCode = response.code,
+                        message = appendErrorDetail("PUT failed with HTTP ${response.code}", detail),
+                    )
+                }
                 else -> EtagUtils.normalizeStrongEtag(response.header("ETag"))
             }
         }
@@ -155,21 +171,33 @@ class CalDavClient(
             credentials = credentials,
         ) { response ->
             when {
-                response.code == 412 -> throw CalDavConflictException(
-                    statusCode = 412,
-                    message = "ETag mismatch while deleting $taskUrl",
-                )
-                response.code == 401 || response.code == 403 -> throw CalDavAuthException(
-                    statusCode = response.code,
-                    message = "Authentication failed (${response.code}) while deleting $taskUrl",
-                )
-                response.code == 404 -> throw CalDavNotFoundException(
-                    "Task not found (404): $taskUrl",
-                )
-                !response.isSuccessful -> throw CalDavHttpException(
-                    statusCode = response.code,
-                    message = "DELETE failed with HTTP ${response.code}",
-                )
+                response.code == 412 -> {
+                    val detail = extractServerErrorDetail(response)
+                    throw CalDavConflictException(
+                        statusCode = 412,
+                        message = appendErrorDetail("ETag mismatch while deleting $taskUrl", detail),
+                    )
+                }
+                response.code == 401 || response.code == 403 -> {
+                    val detail = extractServerErrorDetail(response)
+                    throw CalDavAuthException(
+                        statusCode = response.code,
+                        message = appendErrorDetail("Authentication failed (${response.code}) while deleting $taskUrl", detail),
+                    )
+                }
+                response.code == 404 -> {
+                    val detail = extractServerErrorDetail(response)
+                    throw CalDavNotFoundException(
+                        appendErrorDetail("Task not found (404): $taskUrl", detail),
+                    )
+                }
+                !response.isSuccessful -> {
+                    val detail = extractServerErrorDetail(response)
+                    throw CalDavHttpException(
+                        statusCode = response.code,
+                        message = appendErrorDetail("DELETE failed with HTTP ${response.code}", detail),
+                    )
+                }
             }
         }
     }
@@ -205,7 +233,7 @@ class CalDavClient(
                     null
                 }
             }
-        } catch (_: CalDavHttpException) {
+        } catch (_: CalDavException) {
             null
         }
         if (headEtag != null) return headEtag
@@ -239,6 +267,9 @@ class CalDavClient(
         } catch (auth: CalDavAuthException) {
             throw auth
         } catch (ex: CalDavException) {
+            if (ex is CalDavHttpException && ex.statusCode == 0) {
+                throw ex
+            }
             // If user entered root URL (e.g. https://cloud.example.com), try RFC 6764 /.well-known/caldav
             if (startUrl.encodedPath == "/" || startUrl.encodedPath.isEmpty()) {
                 val wellKnown = startUrl.newBuilder().encodedPath("/.well-known/caldav").build()
@@ -287,7 +318,7 @@ class CalDavClient(
 
         if (startUrl.encodedPath == "/" || startUrl.encodedPath.isEmpty()) {
             val wellKnown = startUrl.newBuilder().encodedPath("/.well-known/caldav").build()
-            val wkResult = runCatching {
+            val wkResult = try {
                 executeXmlDav(
                     url = wellKnown,
                     method = "PROPFIND",
@@ -295,7 +326,14 @@ class CalDavClient(
                     body = PROPFIND_DISCOVERY_BODY.toRequestBody(XML_MEDIA_TYPE),
                     credentials = credentials,
                 )
-            }.getOrNull()
+            } catch (auth: CalDavAuthException) {
+                throw auth
+            } catch (http: CalDavHttpException) {
+                if (http.statusCode == 0) throw http
+                null
+            } catch (_: CalDavException) {
+                null
+            }
             if (wkResult != null) {
                 val wkHome = extractFirstHrefInProp(wkResult.doc, CALDAV_NS, "calendar-home-set")
                 if (wkHome != null) {
@@ -341,17 +379,29 @@ class CalDavClient(
         credentials = credentials,
     ) { response ->
         when {
-            response.code == 401 || response.code == 403 -> throw CalDavAuthException(
-                statusCode = response.code,
-                message = "CalDAV authentication failed (${response.code}) at ${response.request.url}",
-            )
-            response.code == 404 -> throw CalDavNotFoundException(
-                "CalDAV resource not found (404): ${response.request.url}",
-            )
-            response.code != 207 && !response.isSuccessful -> throw CalDavHttpException(
-                statusCode = response.code,
-                message = "CalDAV $method failed with HTTP ${response.code}",
-            )
+            response.code == 401 || response.code == 403 -> {
+                val detail = extractServerErrorDetail(response)
+                throw CalDavAuthException(
+                    statusCode = response.code,
+                    message = appendErrorDetail(
+                        "CalDAV authentication failed (${response.code}) at ${response.request.url}",
+                        detail,
+                    ),
+                )
+            }
+            response.code == 404 -> {
+                val detail = extractServerErrorDetail(response)
+                throw CalDavNotFoundException(
+                    appendErrorDetail("CalDAV resource not found (404): ${response.request.url}", detail),
+                )
+            }
+            response.code != 207 && !response.isSuccessful -> {
+                val detail = extractServerErrorDetail(response)
+                throw CalDavHttpException(
+                    statusCode = response.code,
+                    message = appendErrorDetail("CalDAV $method failed with HTTP ${response.code}", detail),
+                )
+            }
         }
         val responseBody = response.body.string()
         if (responseBody.isBlank()) {
@@ -370,7 +420,7 @@ class CalDavClient(
         handler: (Response) -> T,
     ): T {
         var currentUrl = initialUrl
-        val basicAuth = Credentials.basic(credentials.username, credentials.password)
+        val basicAuth = Credentials.basic(credentials.username, credentials.password, Charsets.UTF_8)
 
         for (hop in 0..MAX_REDIRECTS) {
             val requestBuilder = Request.Builder()
@@ -582,7 +632,20 @@ class CalDavClient(
             }
 
             val rawIcs = calendarData ?: continue
-            val parsedTasks = icsCodec.parseTasks(rawIcs, defaultCollectionId = collectionId)
+            val parsedTasks = try {
+                icsCodec.parseTasks(rawIcs, defaultCollectionId = collectionId)
+            } catch (ex: IcsParseException) {
+                val uidHint = UID_HINT_REGEX.find(rawIcs)?.groupValues?.getOrNull(1)?.trim()
+                val contextLabel = if (!uidHint.isNullOrBlank()) {
+                    "$resolvedHref (UID=$uidHint)"
+                } else {
+                    resolvedHref
+                }
+                throw IcsParseException(
+                    message = "Failed parsing task at $contextLabel: ${ex.message ?: "Invalid iCalendar payload"}",
+                    cause = ex,
+                )
+            }
             for (parsed in parsedTasks) {
                 val enriched = parsed.copy(
                     collectionId = collectionId,
@@ -682,6 +745,68 @@ class CalDavClient(
     private fun firstDirectChild(parent: Element, ns: String, localName: String): Element? =
         directChildren(parent, ns, localName).firstOrNull()
 
+    private fun extractServerErrorDetail(response: Response): String? {
+        val rawBody = runCatching { response.body.string() }
+            .getOrNull()
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: return null
+
+        if (rawBody.startsWith("<")) {
+            val xmlDetail = runCatching {
+                val doc = newSecureDocumentBuilder().parse(InputSource(StringReader(rawBody)))
+                val root = doc.documentElement
+                val messageNodes = root.getElementsByTagNameNS("*", "message")
+                for (i in 0 until messageNodes.length) {
+                    val text = cleanErrorSnippet(messageNodes.item(i)?.textContent)
+                    if (text != null) return@runCatching text
+                }
+                val errorNodes = elementsByTagNameNs(root, DAV_NS, "error")
+                for (errorEl in errorNodes) {
+                    val childDetails = mutableListOf<String>()
+                    var child: Node? = errorEl.firstChild
+                    while (child != null) {
+                        if (child is Element) {
+                            val local = child.localName ?: child.nodeName
+                            val childText = cleanErrorSnippet(child.textContent)
+                            if (local != "exception" && childText != null) {
+                                childDetails += childText
+                            } else if (local != null && local != "exception") {
+                                childDetails += local
+                            }
+                        }
+                        child = child.nextSibling
+                    }
+                    if (childDetails.isNotEmpty()) {
+                        return@runCatching cleanErrorSnippet(childDetails.joinToString("; "))
+                    }
+                    val directText = cleanErrorSnippet(errorEl.textContent)
+                    if (directText != null) return@runCatching directText
+                }
+                null
+            }.getOrNull()
+            if (xmlDetail != null) return xmlDetail
+
+            val stripped = cleanErrorSnippet(rawBody.replace(XML_TAG_REGEX, " "))
+            if (stripped != null) return stripped
+            return null
+        }
+
+        return cleanErrorSnippet(rawBody)
+    }
+
+    private fun cleanErrorSnippet(raw: String?): String? {
+        val collapsed = raw?.replace(WHITESPACE_REGEX, " ")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return if (collapsed.length <= MAX_ERROR_DETAIL_CHARS) {
+            collapsed
+        } else {
+            collapsed.substring(0, MAX_ERROR_DETAIL_CHARS - 3).trimEnd() + "..."
+        }
+    }
+
+    private fun appendErrorDetail(base: String, detail: String?): String =
+        if (detail.isNullOrBlank()) base else "$base: $detail"
+
     private fun firstDirectChildText(parent: Element, ns: String, localName: String): String? =
         firstDirectChild(parent, ns, localName)?.textContent
 
@@ -690,7 +815,18 @@ class CalDavClient(
         private const val CALDAV_NS = "urn:ietf:params:xml:ns:caldav"
         private const val CS_NS = "http://calendarserver.org/ns/"
         private const val MAX_REDIRECTS = 5
+        private const val MAX_ERROR_DETAIL_CHARS = 240
         private val REDIRECT_CODES = setOf(301, 302, 307, 308)
+        private val UID_HINT_REGEX = Regex("""(?im)^UID:([^\r\n]+)$""")
+        private val XML_TAG_REGEX = Regex("<[^>]+>")
+        private val WHITESPACE_REGEX = Regex("\\s+")
+
+        private fun defaultOkHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(20, TimeUnit.SECONDS)
+            .callTimeout(45, TimeUnit.SECONDS)
+            .build()
 
         private val XML_MEDIA_TYPE = "application/xml; charset=utf-8".toMediaType()
         private val ICS_MEDIA_TYPE = "text/calendar; charset=utf-8".toMediaType()

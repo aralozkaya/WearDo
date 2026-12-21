@@ -212,7 +212,7 @@ fun WatchSettingsScreen(
                             isFirst = true,
                         )
 
-                        item(key = "compact_cards") {
+                        item(key = "compact_cards", contentType = "switch") {
                             SwitchButton(
                                 checked = uiState.appSettings.compactWatchCards,
                                 onCheckedChange = onToggleCompactCards,
@@ -227,7 +227,7 @@ fun WatchSettingsScreen(
                             }
                         }
 
-                        item(key = "haptics") {
+                        item(key = "haptics", contentType = "switch") {
                             SwitchButton(
                                 checked = uiState.appSettings.hapticsEnabled,
                                 onCheckedChange = onToggleHaptics,
@@ -242,7 +242,7 @@ fun WatchSettingsScreen(
                             }
                         }
 
-                        item(key = "dynamic_color") {
+                        item(key = "dynamic_color", contentType = "switch") {
                             SwitchButton(
                                 checked = uiState.appSettings.useDynamicColor,
                                 onCheckedChange = onToggleDynamicColor,
@@ -257,7 +257,7 @@ fun WatchSettingsScreen(
                             }
                         }
 
-                        item(key = "theme_mode") {
+                        item(key = "theme_mode", contentType = "option_button") {
                             FilledTonalButton(
                                 onClick = { activeSubScreen = SettingsSubScreen.THEME_MODE },
                                 transformation = SurfaceTransformation(transformationSpec),
@@ -281,7 +281,7 @@ fun WatchSettingsScreen(
                             transformationSpec = transformationSpec,
                         )
 
-                        item(key = "sort_order") {
+                        item(key = "sort_order", contentType = "option_button") {
                             FilledTonalButton(
                                 onClick = { activeSubScreen = SettingsSubScreen.SORT_ORDER },
                                 transformation = SurfaceTransformation(transformationSpec),
@@ -299,7 +299,7 @@ fun WatchSettingsScreen(
                             }
                         }
 
-                        item(key = "default_priority") {
+                        item(key = "default_priority", contentType = "slider") {
                             Column(modifier = Modifier.fillMaxWidth()) {
                                 WatchFieldLabel(text = "Default priority: ${uiState.appSettings.defaultPriority}")
                                 Slider(
@@ -326,7 +326,7 @@ fun WatchSettingsScreen(
                             }
                         }
 
-                        item(key = "default_reminder") {
+                        item(key = "default_reminder", contentType = "slider") {
                             Column(modifier = Modifier.fillMaxWidth()) {
                                 WatchFieldLabel(text = "Default reminder: ${uiState.appSettings.defaultReminderMinutes}m")
                                 val snappedReminder = ((uiState.appSettings.defaultReminderMinutes + 2) / 5 * 5).coerceIn(0, 60)
@@ -360,7 +360,7 @@ fun WatchSettingsScreen(
                             transformationSpec = transformationSpec,
                         )
 
-                        item(key = "tile_layout") {
+                        item(key = "tile_layout", contentType = "option_button") {
                             FilledTonalButton(
                                 onClick = { activeSubScreen = SettingsSubScreen.TILE_LAYOUT },
                                 transformation = SurfaceTransformation(transformationSpec),
@@ -378,7 +378,7 @@ fun WatchSettingsScreen(
                             }
                         }
 
-                        item(key = "complication_option") {
+                        item(key = "complication_option", contentType = "option_button") {
                             FilledTonalButton(
                                 onClick = { activeSubScreen = SettingsSubScreen.COMPLICATION_OPTION },
                                 transformation = SurfaceTransformation(transformationSpec),
@@ -402,7 +402,7 @@ fun WatchSettingsScreen(
                             transformationSpec = transformationSpec,
                         )
 
-                        item(key = "periodic_sync_toggle") {
+                        item(key = "periodic_sync_toggle", contentType = "switch") {
                             val periodicEnabled = uiState.syncConfig.periodicSyncEnabled
                             val snappedInterval = ((uiState.syncConfig.periodicIntervalMinutes + 7) / 15 * 15).coerceIn(15, 120)
                             SwitchButton(
@@ -426,7 +426,7 @@ fun WatchSettingsScreen(
                             )
                         }
 
-                        item(key = "periodic_sync_interval") {
+                        item(key = "periodic_sync_interval", contentType = "slider") {
                             val periodicEnabled = uiState.syncConfig.periodicSyncEnabled
                             val snappedInterval = ((uiState.syncConfig.periodicIntervalMinutes + 7) / 15 * 15).coerceIn(15, 120)
                             Column(modifier = Modifier.fillMaxWidth()) {
@@ -460,7 +460,7 @@ fun WatchSettingsScreen(
                         }
 
                         if (!notificationsGranted) {
-                            item(key = "notification_permission") {
+                            item(key = "notification_permission", contentType = "permission_card") {
                                 WatchNotificationPermissionCard(
                                     onClick = requestNotificationPermission,
                                     transformation = SurfaceTransformation(transformationSpec),
@@ -471,7 +471,7 @@ fun WatchSettingsScreen(
                             }
                         }
 
-                        item(key = "exact_alarm_btn") {
+                        item(key = "exact_alarm_btn", contentType = "option_button") {
                             FilledTonalButton(
                                 onClick = { onOpenExactAlarmSettings(context) },
                                 transformation = SurfaceTransformation(transformationSpec),
@@ -493,7 +493,7 @@ fun WatchSettingsScreen(
                             }
                         }
 
-                        item(key = "sync_info_card") {
+                        item(key = "sync_info_card", contentType = "sync_info") {
                             Column(
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 modifier = Modifier
@@ -537,7 +537,13 @@ fun WatchSettingsScreen(
         onDismissRequest = onDismissError,
         title = { Text("Error") },
         text = {
-            Text(text = uiState.errorMessage.orEmpty())
+            Text(
+                text = uiState.errorMessage.orEmpty(),
+                softWrap = true,
+                maxLines = Int.MAX_VALUE,
+                overflow = TextOverflow.Clip,
+                modifier = Modifier.fillMaxWidth(),
+            )
         },
         edgeButton = {
             EdgeButton(

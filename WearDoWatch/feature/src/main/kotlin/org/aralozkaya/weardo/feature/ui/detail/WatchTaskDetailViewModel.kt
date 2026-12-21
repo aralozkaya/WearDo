@@ -12,20 +12,24 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.aralozkaya.weardo.feature.alerts.WatchReminderSchedulerContract
+import org.aralozkaya.weardo.feature.di.InMemoryWatchSyncStatusTracker
+import org.aralozkaya.weardo.feature.di.WatchSyncStatusSnapshot
 import org.aralozkaya.weardo.feature.sync.WatchWidgetRefresher
 import org.aralozkaya.weardo.shared.data.repository.SettingsRepository
 import org.aralozkaya.weardo.shared.data.repository.TaskRepository
+import org.aralozkaya.weardo.shared.model.ErrorMessageFormatter
 import org.aralozkaya.weardo.shared.model.PriorityStatusUtils
 import org.aralozkaya.weardo.shared.model.SyncMode
-import org.aralozkaya.weardo.shared.model.TaskFilter
 import org.aralozkaya.weardo.shared.model.TodoTask
 import org.aralozkaya.weardo.shared.sync.SyncCoordinator
+import org.aralozkaya.weardo.shared.sync.SyncOutcome
 import org.aralozkaya.weardo.shared.sync.SyncTrigger
 
 data class WatchTaskDetailUiState(
@@ -34,6 +38,7 @@ data class WatchTaskDetailUiState(
     val parentSummary: String? = null,
     val isLoading: Boolean = true,
     val deleted: Boolean = false,
+    val errorMessage: String? = null,
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -44,10 +49,12 @@ class WatchTaskDetailViewModel(
     private val reminderScheduler: WatchReminderSchedulerContract,
     private val widgetRefresher: WatchWidgetRefresher,
     private val ioDispatcher: CoroutineDispatcher,
+    private val syncStatusTracker: InMemoryWatchSyncStatusTracker? = null,
 ) : ViewModel() {
 
     private val taskIdFlow = MutableStateFlow<String?>(null)
     private val deletedFlow = MutableStateFlow(false)
+    private val errorMessageFlow = MutableStateFlow<String?>(null)
     private val stateLock = Any()
     private var inFlightDelete = false
     private var deleteToken = 0L
@@ -71,30 +78,46 @@ class WatchTaskDetailViewModel(
             if (parentUid.isNullOrBlank()) {
                 flowOf(null)
             } else {
-                taskRepository.observeTasks(TaskFilter(includeCompleted = true)).map { all ->
-                    all.firstOrNull { it.uid == parentUid }?.summary
-                }
+                taskRepository.observeTaskSummaryByUid(parentUid)
             }
         }
 
+    private val syncErrorFlow = syncStatusTracker?.status
+        ?.map { it.lastErrorMessage }
+        ?.distinctUntilChanged()
+        ?: flowOf(null)
+
     val uiState: StateFlow<WatchTaskDetailUiState> = combine(
-        taskIdFlow,
-        taskFlow,
-        subtasksFlow,
-        parentSummaryFlow,
+        combine(taskIdFlow, taskFlow, subtasksFlow, parentSummaryFlow) { id, task, subtasks, parentSummary ->
+            DetailContent(id, task, subtasks, parentSummary)
+        }
+            .distinctUntilChanged()
+            .flowOn(ioDispatcher),
         deletedFlow,
-    ) { requestedId, task, subtasks, parentSummary, deleted ->
+        errorMessageFlow,
+        syncErrorFlow,
+    ) { content, deleted, localError, trackerError ->
         WatchTaskDetailUiState(
-            task = task,
-            subtasks = subtasks,
-            parentSummary = parentSummary,
-            isLoading = requestedId == null && !deleted,
+            task = content.task,
+            subtasks = content.subtasks,
+            parentSummary = content.parentSummary,
+            isLoading = content.requestedId == null && !deleted,
             deleted = deleted,
+            errorMessage = if (deleted) null else (localError ?: trackerError),
         )
-    }.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = WatchTaskDetailUiState(),
+    }
+        .distinctUntilChanged()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = WatchTaskDetailUiState(),
+        )
+
+    private data class DetailContent(
+        val requestedId: String?,
+        val task: TodoTask?,
+        val subtasks: List<TodoTask>,
+        val parentSummary: String?,
     )
 
     fun load(taskId: String) {
@@ -124,6 +147,7 @@ class WatchTaskDetailViewModel(
                     }
                     if (shouldAbort) return@withLock
                     val updated = taskRepository.toggleComplete(resolvedId) ?: return@withLock
+                    errorMessageFlow.value = null
                     if (PriorityStatusUtils.isDone(updated.status)) {
                         reminderScheduler.cancelTaskReminders(updated.id)
                     } else {
@@ -132,16 +156,44 @@ class WatchTaskDetailViewModel(
                     widgetRefresher.refreshAll()
                     val config = settingsRepository.getSyncConfig()
                     if (config.mode != SyncMode.LOCAL_ONLY) {
+                        val preSeq = syncStatusTracker?.status?.value?.updateSeq
                         try {
-                            syncCoordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+                            when (val outcome = syncCoordinator.syncNow(SyncTrigger.LOCAL_MUTATION)) {
+                                is SyncOutcome.Failure -> {
+                                    val err = ErrorMessageFormatter.normalizeUserError(outcome.reason, "Sync failed.")
+                                    errorMessageFlow.value = err
+                                    if (syncStatusTracker != null && syncStatusTracker.status.value.updateSeq == preSeq) {
+                                        syncStatusTracker.recordSyncError(err)
+                                    }
+                                }
+                                is SyncOutcome.PartialConflict -> {
+                                    val msg = ErrorMessageFormatter.normalizeUserError(
+                                        outcome.message,
+                                        "Sync conflict detected.",
+                                    )
+                                    errorMessageFlow.value = msg
+                                    if (syncStatusTracker != null && syncStatusTracker.status.value.updateSeq == preSeq) {
+                                        syncStatusTracker.recordSyncResult(msg)
+                                    }
+                                }
+                                is SyncOutcome.Success -> {
+                                    errorMessageFlow.value = null
+                                }
+                            }
                         } catch (t: Throwable) {
                             if (t is CancellationException) throw t
+                            val err = ErrorMessageFormatter.fromThrowable(t, "Sync failed.")
+                            errorMessageFlow.value = err
+                            syncStatusTracker?.recordSyncError(err)
                         }
-                        widgetRefresher.refreshAll()
+                        if (syncStatusTracker == null || syncStatusTracker.status.value.updateSeq == preSeq) {
+                            widgetRefresher.refreshAll()
+                        }
                     }
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
+                errorMessageFlow.value = ErrorMessageFormatter.fromThrowable(t, "Failed updating task.")
             }
         }
     }
@@ -170,12 +222,42 @@ class WatchTaskDetailViewModel(
                         widgetRefresher.refreshAll()
                         val config = settingsRepository.getSyncConfig()
                         if (config.mode != SyncMode.LOCAL_ONLY) {
+                            val preSeq = syncStatusTracker?.status?.value?.updateSeq
                             try {
-                                syncCoordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+                                when (val outcome = syncCoordinator.syncNow(SyncTrigger.LOCAL_MUTATION)) {
+                                    is SyncOutcome.Failure -> {
+                                        val err = ErrorMessageFormatter.normalizeUserError(
+                                            outcome.reason,
+                                            "Sync failed.",
+                                        )
+                                        errorMessageFlow.value = err
+                                        if (syncStatusTracker != null && syncStatusTracker.status.value.updateSeq == preSeq) {
+                                            syncStatusTracker.recordSyncError(err)
+                                        }
+                                    }
+                                    is SyncOutcome.PartialConflict -> {
+                                        val msg = ErrorMessageFormatter.normalizeUserError(
+                                            outcome.message,
+                                            "Sync conflict detected.",
+                                        )
+                                        errorMessageFlow.value = msg
+                                        if (syncStatusTracker != null && syncStatusTracker.status.value.updateSeq == preSeq) {
+                                            syncStatusTracker.recordSyncResult(msg)
+                                        }
+                                    }
+                                    is SyncOutcome.Success -> {
+                                        errorMessageFlow.value = null
+                                    }
+                                }
                             } catch (t: Throwable) {
                                 if (t is CancellationException) throw t
+                                val err = ErrorMessageFormatter.fromThrowable(t, "Sync failed.")
+                                errorMessageFlow.value = err
+                                syncStatusTracker?.recordSyncError(err)
                             }
-                            widgetRefresher.refreshAll()
+                            if (syncStatusTracker == null || syncStatusTracker.status.value.updateSeq == preSeq) {
+                                widgetRefresher.refreshAll()
+                            }
                         }
                         synchronized(stateLock) {
                             if (activeDeleteToken == deleteToken && taskIdFlow.value == id) {
@@ -185,6 +267,7 @@ class WatchTaskDetailViewModel(
                     }
                 } catch (t: Throwable) {
                     if (t is CancellationException) throw t
+                    errorMessageFlow.value = ErrorMessageFormatter.fromThrowable(t, "Failed deleting task.")
                 } finally {
                     synchronized(stateLock) {
                         if (activeDeleteToken == deleteToken) {
@@ -210,5 +293,10 @@ class WatchTaskDetailViewModel(
                 }
             }
         }
+    }
+
+    fun clearErrorMessage() {
+        errorMessageFlow.value = null
+        syncStatusTracker?.clearSyncError()
     }
 }

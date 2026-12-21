@@ -4,9 +4,16 @@ import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.google.common.truth.Truth.assertThat
+import com.google.crypto.tink.Aead
+import com.google.crypto.tink.KeyTemplates
+import com.google.crypto.tink.KeysetHandle
+import com.google.crypto.tink.RegistryConfiguration
+import com.google.crypto.tink.aead.AeadConfig
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -15,6 +22,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -31,6 +39,8 @@ import org.aralozkaya.weardo.shared.data.db.WearDoDatabase
 import org.aralozkaya.weardo.shared.data.repository.CredentialStore
 import org.aralozkaya.weardo.shared.data.repository.DataStoreSettingsRepository
 import org.aralozkaya.weardo.shared.data.repository.InMemoryCredentialStore
+import org.aralozkaya.weardo.shared.data.repository.TinkCredentialStore
+import org.aralozkaya.weardo.shared.model.AppSettings
 import org.aralozkaya.weardo.shared.model.CalDavCredentials
 import org.aralozkaya.weardo.shared.model.CalDavDirectory
 import org.aralozkaya.weardo.shared.model.ComplicationOption
@@ -486,6 +496,121 @@ class SettingsRepositoryTest {
             }
         } finally {
             dsScope.cancel()
+        }
+    }
+
+    @Test
+    fun observeAppSettingsAndDirectories_distinctUntilChanged_suppressesUnrelatedOrDuplicateEmissions() =
+        runBlocking {
+            val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val dataStore = PreferenceDataStoreFactory.create(
+                    scope = dsScope,
+                    produceFile = { File(tempFolder.newFolder(), "distinct_settings.preferences_pb") },
+                )
+                val repo = DataStoreSettingsRepository(
+                    preferencesDataStore = dataStore,
+                    credentialStore = InMemoryCredentialStore(),
+                    directoryDao = database.directoryDao(),
+                    ioDispatcher = Dispatchers.IO,
+                )
+
+                val appEmissions = mutableListOf<AppSettings>()
+                val dirEmissions = mutableListOf<List<CalDavDirectory>>()
+                val appJob = launch(Dispatchers.IO) {
+                    repo.observeAppSettings().collect { synchronized(appEmissions) { appEmissions += it } }
+                }
+                val dirJob = launch(Dispatchers.IO) {
+                    repo.observeDirectories().collect { synchronized(dirEmissions) { dirEmissions += it } }
+                }
+                try {
+                    withTimeout(5_000) {
+                        while (synchronized(appEmissions) { appEmissions.size } < 1 ||
+                            synchronized(dirEmissions) { dirEmissions.size } < 1
+                        ) {
+                            delay(10)
+                        }
+                    }
+
+                    // Write unrelated preference key + no-op updateAppSettings -> must not re-emit
+                    dataStore.edit { it[stringPreferencesKey("unrelated_key")] = "v1" }
+                    repo.updateAppSettings { it }
+                    delay(80)
+                    assertThat(synchronized(appEmissions) { appEmissions.size }).isEqualTo(1)
+
+                    // Real AppSettings change -> emits once
+                    repo.updateAppSettings { it.copy(compactWatchCards = true) }
+                    withTimeout(5_000) {
+                        while (synchronized(appEmissions) { appEmissions.size } < 2) {
+                            delay(10)
+                        }
+                    }
+                    assertThat(synchronized(appEmissions) { appEmissions.last().compactWatchCards }).isTrue()
+
+                    // Save identical directories twice -> emits only once for the change
+                    val dirs = listOf(
+                        CalDavDirectory(
+                            url = "https://cal.example.com/tasks/",
+                            displayName = "Tasks",
+                            supportedComponents = setOf("VTODO"),
+                            supportsVTodo = true,
+                        ),
+                    )
+                    repo.saveDirectories(dirs)
+                    withTimeout(5_000) {
+                        while (synchronized(dirEmissions) { dirEmissions.size } < 2) {
+                            delay(10)
+                        }
+                    }
+                    repo.saveDirectories(dirs)
+                    delay(80)
+                    assertThat(synchronized(dirEmissions) { dirEmissions.size }).isEqualTo(2)
+                } finally {
+                    appJob.cancel()
+                    dirJob.cancel()
+                }
+            } finally {
+                dsScope.cancel()
+            }
+        }
+
+    @Test
+    fun tinkCredentialStore_recoversFromCorruptedCipherFileWithoutThrowing() = runBlocking {
+        AeadConfig.register()
+        val aead = KeysetHandle.generateNew(KeyTemplates.get("AES256_GCM"))
+            .getPrimitive(RegistryConfiguration.get(), Aead::class.java)
+        val storeFile = File(tempFolder.newFolder(), "weardo_credentials.pb")
+
+        val job1 = SupervisorJob()
+        val scope1 = CoroutineScope(job1 + Dispatchers.IO)
+        val initialStore = TinkCredentialStore.createWithAead(
+            aead = aead,
+            storeFile = storeFile,
+            ioDispatcher = Dispatchers.IO,
+            scope = scope1,
+        )
+        initialStore.saveCredentials(CalDavCredentials("alice", "s3cr3t"))
+        assertThat(initialStore.getCredentials()).isEqualTo(CalDavCredentials("alice", "s3cr3t"))
+        job1.cancelAndJoin()
+
+        // Corrupt the encrypted file on disk
+        storeFile.writeBytes("not-valid-aead-ciphertext".toByteArray())
+
+        val job2 = SupervisorJob()
+        val scope2 = CoroutineScope(job2 + Dispatchers.IO)
+        try {
+            val recoveredStore = TinkCredentialStore.createWithAead(
+                aead = aead,
+                storeFile = storeFile,
+                ioDispatcher = Dispatchers.IO,
+                scope = scope2,
+            )
+            assertThat(recoveredStore.getCredentials()).isNull()
+
+            recoveredStore.saveCredentials(CalDavCredentials("alice", "new-s3cr3t"))
+            assertThat(recoveredStore.getCredentials()).isEqualTo(CalDavCredentials("alice", "new-s3cr3t"))
+        } finally {
+            job2.cancelAndJoin()
         }
     }
 }

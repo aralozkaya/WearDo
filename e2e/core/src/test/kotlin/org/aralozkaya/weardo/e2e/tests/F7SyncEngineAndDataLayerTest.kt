@@ -23,7 +23,9 @@ import org.aralozkaya.weardo.e2e.harness.InMemoryE2eStorageRule
 import org.aralozkaya.weardo.e2e.harness.VTodoFixtureFactory
 import org.aralozkaya.weardo.shared.caldav.CalDavClient
 import org.aralozkaya.weardo.shared.caldav.IcsCodec
+import org.aralozkaya.weardo.shared.data.repository.TaskRepository
 import org.aralozkaya.weardo.shared.model.CalDavCredentials
+import org.aralozkaya.weardo.shared.model.ErrorMessageFormatter
 import org.aralozkaya.weardo.shared.model.PriorityStatusUtils
 import org.aralozkaya.weardo.shared.model.SyncMode
 import org.aralozkaya.weardo.shared.model.SyncState
@@ -756,5 +758,72 @@ class F7SyncEngineAndDataLayerTest {
         )
         assertThat(filtered.map { it.uid }).containsExactly("sooner", "later").inOrder()
         assertThat(allTasks.all { it.syncState == SyncState.SYNCED }).isTrue()
+    }
+
+    @Test
+    fun r3_directCaldavNormalizesShortAndUnexpectedErrorsAndHonorsOutboundRelayFlag(): Unit = runBlocking {
+        dataLayer.addNode("watch-1", "Pixel Watch", watchAppInstalled = true)
+        val collectionPath = "/dav/calendars/alice/tasks-only/"
+        val collectionUrl = configureDirectCalDav(collectionPath = collectionPath)
+        server.seedTask(
+            collectionPath = collectionPath,
+            task = VTodoFixtureFactory.minimalTask(uid = "relay-check-1", collectionId = collectionUrl, summary = "Relay Check"),
+        )
+
+        // 1. Watch-mode coordinator (enableOutboundRelay = false) skips Data Layer relay
+        val watchModeCoordinator = DefaultSyncCoordinator(
+            taskRepository = storage.taskRepository,
+            settingsRepository = storage.settingsRepository,
+            calDavClient = calDavClient,
+            dmfsTasksBridge = null,
+            wearDataLayerClient = dataLayer.asWearDataLayerClient(),
+            workScheduler = workScheduler,
+            ioDispatcher = storage.dispatcher,
+            enableOutboundRelay = false,
+        )
+        assertThat(watchModeCoordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH))
+            .isInstanceOf(SyncOutcome.Success::class.java)
+        assertThat(dataLayer.sentPayloads).isEmpty()
+
+        // 2. Phone-mode coordinator (enableOutboundRelay = true) relays snapshot/config
+        assertThat(newCoordinator().syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH))
+            .isInstanceOf(SyncOutcome.Success::class.java)
+        assertThat(dataLayer.sentPayloads.map { it.path }).containsAtLeast(
+            WearDataLayerContract.PATH_SYNC_CONFIG,
+            WearDataLayerContract.PATH_TASKS_SNAPSHOT,
+        )
+
+        // 3. Server HTTP 400 with fragmentary "ro" body -> full diagnostic failure reason
+        storage.taskRepository.upsertLocalTask(
+            VTodoFixtureFactory.minimalTask(uid = "frag-err-1", collectionId = collectionUrl, summary = "Trigger 400"),
+        )
+        server.enqueueStatus(code = 400, body = "ro", methodFilter = "PUT")
+        val httpFailure = newCoordinator().syncNow(SyncTrigger.LOCAL_MUTATION)
+        assertThat(httpFailure).isInstanceOf(SyncOutcome.Failure::class.java)
+        val httpReason = (httpFailure as SyncOutcome.Failure).reason
+        assertThat(httpReason).contains("PUT failed with HTTP 400")
+        assertThat(httpReason).contains("ro")
+        assertThat(httpReason.length).isGreaterThan(10)
+
+        // 4. Unexpected non-CalDavException throwable with fragmentary "ro" -> caught & normalized
+        val throwingRepo = object : TaskRepository by storage.taskRepository {
+            override suspend fun getPendingOperations() = throw IllegalStateException("ro")
+        }
+        val unexpectedCoordinator = DefaultSyncCoordinator(
+            taskRepository = throwingRepo,
+            settingsRepository = storage.settingsRepository,
+            calDavClient = calDavClient,
+            dmfsTasksBridge = null,
+            wearDataLayerClient = dataLayer.asWearDataLayerClient(),
+            workScheduler = workScheduler,
+            ioDispatcher = storage.dispatcher,
+        )
+        val unexpectedFailure = unexpectedCoordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+        assertThat(unexpectedFailure).isInstanceOf(SyncOutcome.Failure::class.java)
+        val unexpectedReason = (unexpectedFailure as SyncOutcome.Failure).reason
+        assertThat(unexpectedReason).contains("IllegalStateException: ro")
+        assertThat(unexpectedReason).isEqualTo(
+            ErrorMessageFormatter.fromThrowable(IllegalStateException("ro"), "CalDAV sync failed."),
+        )
     }
 }

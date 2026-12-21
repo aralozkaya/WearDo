@@ -2,8 +2,6 @@ package org.aralozkaya.weardo.feature.ui.tasks
 
 import org.aralozkaya.weardo.feature.ui.WatchIcons
 
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,8 +17,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -44,6 +44,7 @@ import androidx.wear.compose.material3.Icon
 import androidx.wear.compose.material3.IconButton
 import androidx.wear.compose.material3.MaterialTheme
 import androidx.wear.compose.material3.OutlinedButton
+import androidx.wear.compose.material3.RevealState
 import androidx.wear.compose.material3.RevealValue
 import androidx.wear.compose.material3.ScreenScaffold
 import androidx.wear.compose.material3.ScrollIndicator
@@ -58,8 +59,6 @@ import org.aralozkaya.weardo.feature.ui.components.WearPullToRefreshBox
 import org.aralozkaya.weardo.feature.ui.components.rememberWatchListContentPadding
 import org.aralozkaya.weardo.shared.model.DateTimeUtils
 import org.aralozkaya.weardo.shared.model.DisplayFormatters
-import org.aralozkaya.weardo.shared.model.PriorityStatusUtils
-import org.aralozkaya.weardo.shared.model.TodoTask
 
 @Composable
 fun WatchTaskListScreen(
@@ -77,6 +76,20 @@ fun WatchTaskListScreen(
     val listState = rememberTransformingLazyColumnState()
     val transformationSpec = rememberTransformationSpec()
     val haptics = LocalHapticFeedback.current
+    val revealStates = remember { mutableMapOf<String, RevealState>() }
+
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress }
+            .collect { scrolling ->
+                if (scrolling) {
+                    revealStates.values.forEach { state ->
+                        if (state.currentValue != RevealValue.Covered) {
+                            state.animateTo(RevealValue.Covered)
+                        }
+                    }
+                }
+            }
+    }
 
     ScreenScaffold(
         scrollState = listState,
@@ -111,7 +124,7 @@ fun WatchTaskListScreen(
                     .fillMaxSize()
                     .testTag(WearDoWatchTestTags.WATCH_TASK_LIST),
             ) {
-                item(key = "filter_button") {
+                item(key = "filter_button", contentType = "filter_button") {
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier.fillMaxWidth(),
@@ -139,7 +152,7 @@ fun WatchTaskListScreen(
                 }
 
                 if (uiState.needsCompanionSetup) {
-                    item(key = "setup_guidance") {
+                    item(key = "setup_guidance", contentType = "setup_guidance") {
                         Card(
                             onClick = onOpenSettings,
                             transformation = SurfaceTransformation(transformationSpec),
@@ -166,44 +179,67 @@ fun WatchTaskListScreen(
                     }
                 }
 
-                if (uiState.visibleTasks.isEmpty()) {
-                    item(key = "empty_state") {
-                        Card(
-                            onClick = onAddClick,
-                            transformation = SurfaceTransformation(transformationSpec),
-                            colors = CardDefaults.cardColors(),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 56.dp)
-                                .transformedHeight(this, transformationSpec)
-                                .testTag(WearDoWatchTestTags.WATCH_EMPTY_STATE),
-                        ) {
-                            Text(
-                                text = "No tasks",
-                                style = MaterialTheme.typography.titleSmall,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = "Tap + below to add a task",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                if (uiState.visibleRows.isEmpty()) {
+                    if (uiState.isLoading) {
+                        item(key = "loading_state", contentType = "loading_state") {
+                            Card(
+                                onClick = {},
+                                enabled = false,
+                                transformation = SurfaceTransformation(transformationSpec),
+                                colors = CardDefaults.cardColors(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 56.dp)
+                                    .transformedHeight(this, transformationSpec),
+                            ) {
+                                Text(
+                                    text = "Loading tasks...",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    } else {
+                        item(key = "empty_state", contentType = "empty_state") {
+                            Card(
+                                onClick = onAddClick,
+                                transformation = SurfaceTransformation(transformationSpec),
+                                colors = CardDefaults.cardColors(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 56.dp)
+                                    .transformedHeight(this, transformationSpec)
+                                    .testTag(WearDoWatchTestTags.WATCH_EMPTY_STATE),
+                            ) {
+                                Text(
+                                    text = "No tasks",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = "Tap + below to add a task",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
                 } else {
                     items(
-                        items = uiState.visibleTasks,
+                        items = uiState.visibleRows,
                         key = { it.id },
-                    ) { task ->
-                        val isDone = PriorityStatusUtils.isDone(task.status)
+                        contentType = { "task_card" },
+                    ) { row ->
+                        val isDone = row.isDone
                         val revealState = rememberRevealState()
-                        LaunchedEffect(listState.isScrollInProgress) {
-                            if (listState.isScrollInProgress && revealState.currentValue != RevealValue.Covered) {
-                                revealState.animateTo(RevealValue.Covered)
-                            }
+                        revealStates[row.id] = revealState
+                        DisposableEffect(row.id) {
+                            onDispose { revealStates.remove(row.id) }
                         }
 
                         SwipeToReveal(
@@ -213,7 +249,7 @@ fun WatchTaskListScreen(
                                         if (uiState.hapticsEnabled) {
                                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                         }
-                                        onToggleComplete(task.id)
+                                        onToggleComplete(row.id)
                                     },
                                     icon = {
                                         Icon(
@@ -224,26 +260,26 @@ fun WatchTaskListScreen(
                                     text = {
                                         Text(if (isDone) "Reopen" else "Complete")
                                     },
-                                    modifier = Modifier.testTag(WearDoWatchTestTags.taskSwipeComplete(task.id)),
+                                    modifier = Modifier.testTag(WearDoWatchTestTags.taskSwipeComplete(row.id)),
                                 )
                             },
                             secondaryAction = {
                                 SecondaryActionButton(
-                                    onClick = { onDeleteTask(task.id) },
+                                    onClick = { onDeleteTask(row.id) },
                                     icon = {
                                         Icon(
                                             imageVector = WatchIcons.Delete,
                                             contentDescription = "Delete",
                                         )
                                     },
-                                    modifier = Modifier.testTag(WearDoWatchTestTags.taskSwipeDelete(task.id)),
+                                    modifier = Modifier.testTag(WearDoWatchTestTags.taskSwipeDelete(row.id)),
                                 )
                             },
                             onSwipePrimaryAction = {
                                 if (uiState.hapticsEnabled) {
                                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                 }
-                                onToggleComplete(task.id)
+                                onToggleComplete(row.id)
                             },
                             revealState = revealState,
                             hasPartiallyRevealedState = true,
@@ -252,25 +288,24 @@ fun WatchTaskListScreen(
                                 .transformedHeight(this, transformationSpec),
                         ) {
                             WatchTaskCard(
-                                task = task,
+                                row = row,
                                 compact = uiState.compactWatchCards,
-                                subtaskCount = uiState.subtaskCountsByParentUid[task.uid] ?: 0,
                                 transformation = SurfaceTransformation(transformationSpec),
                                 onToggleComplete = {
                                     if (uiState.hapticsEnabled) {
                                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                     }
-                                    onToggleComplete(task.id)
+                                    onToggleComplete(row.id)
                                 },
-                                onClick = { onTaskClick(task.id) },
+                                onClick = { onTaskClick(row.id) },
                             )
                         }
                     }
                 }
-                item(key = "settings_spacer") {
+                item(key = "settings_spacer", contentType = "spacer") {
                     Spacer(modifier = Modifier.height(10.dp))
                 }
-                item(key = "settings_action") {
+                item(key = "settings_action", contentType = "settings_action") {
                     OutlinedButton(
                         onClick = onOpenSettings,
                         transformation = SurfaceTransformation(transformationSpec),
@@ -294,7 +329,7 @@ fun WatchTaskListScreen(
                             .testTag(WearDoWatchTestTags.WATCH_SETTINGS_BUTTON),
                     )
                 }
-                item(key = "sync_status_info") {
+                item(key = "sync_status_info", contentType = "sync_status_info") {
                     val lastSyncLabel = uiState.lastSyncedAt?.let {
                         "Synced ${DateTimeUtils.formatDisplayDateTime(it)}"
                     } ?: "Mode: ${DisplayFormatters.formatSyncModeLabel(uiState.syncConfig.mode)}"
@@ -335,7 +370,13 @@ fun WatchTaskListScreen(
         onDismissRequest = onDismissError,
         title = { Text("Sync error") },
         text = {
-            Text(text = uiState.errorMessage.orEmpty())
+            Text(
+                text = uiState.errorMessage.orEmpty(),
+                softWrap = true,
+                maxLines = Int.MAX_VALUE,
+                overflow = TextOverflow.Clip,
+                modifier = Modifier.fillMaxWidth(),
+            )
         },
         edgeButton = {
             EdgeButton(
@@ -352,30 +393,23 @@ fun WatchTaskListScreen(
 
 @Composable
 private fun WatchTaskCard(
-    task: TodoTask,
+    row: WatchTaskRowUi,
     compact: Boolean,
-    subtaskCount: Int,
     transformation: SurfaceTransformation,
     onToggleComplete: () -> Unit,
     onClick: () -> Unit,
 ) {
-    val isDone = PriorityStatusUtils.isDone(task.status)
-    val containerColor by animateColorAsState(
-        targetValue = if (isDone) {
-            MaterialTheme.colorScheme.surfaceContainerLow
-        } else {
-            MaterialTheme.colorScheme.surfaceContainer
-        },
-        label = "watchTaskCardContainerColor",
-    )
-    val titleColor by animateColorAsState(
-        targetValue = if (isDone) {
-            MaterialTheme.colorScheme.onSurfaceVariant
-        } else {
-            MaterialTheme.colorScheme.onSurface
-        },
-        label = "watchTaskCardTitleColor",
-    )
+    val isDone = row.isDone
+    val containerColor = if (isDone) {
+        MaterialTheme.colorScheme.surfaceContainerLow
+    } else {
+        MaterialTheme.colorScheme.surfaceContainer
+    }
+    val titleColor = if (isDone) {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    } else {
+        MaterialTheme.colorScheme.onSurface
+    }
     Card(
         onClick = onClick,
         shape = RoundedCornerShape(28.dp),
@@ -385,8 +419,7 @@ private fun WatchTaskCard(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 52.dp)
-            .animateContentSize()
-            .testTag(WearDoWatchTestTags.taskCard(task.id)),
+            .testTag(WearDoWatchTestTags.taskCard(row.id)),
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -396,7 +429,7 @@ private fun WatchTaskCard(
                 onClick = onToggleComplete,
                 modifier = Modifier
                     .size(48.dp)
-                    .testTag(WearDoWatchTestTags.taskToggle(task.id)),
+                    .testTag(WearDoWatchTestTags.taskToggle(row.id)),
             ) {
                 Icon(
                     imageVector = if (isDone) {
@@ -410,30 +443,22 @@ private fun WatchTaskCard(
             Spacer(modifier = Modifier.width(2.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = task.summary,
+                    text = row.summary,
                     style = MaterialTheme.typography.titleSmall,
                     color = titleColor,
                     textDecoration = if (isDone) TextDecoration.LineThrough else TextDecoration.None,
                     maxLines = if (compact) 1 else 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (!compact) {
-                    val metaParts = buildList {
-                        if (task.priority > 0) add("P${task.priority}")
-                        task.due?.let { add(DateTimeUtils.formatDisplayDate(it)) }
-                        if (task.percentComplete in 1..99) add("${task.percentComplete}%")
-                        if (subtaskCount > 0) add("$subtaskCount sub")
-                    }
-                    if (metaParts.isNotEmpty()) {
-                        Text(
-                            text = metaParts.joinToString(" · "),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(top = 1.dp),
-                        )
-                    }
+                if (!compact && row.metaText != null) {
+                    Text(
+                        text = row.metaText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(top = 1.dp),
+                    )
                 }
             }
         }
