@@ -1,0 +1,241 @@
+package org.aralozkaya.weardocompanion.feature.ui
+
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.animation.SharedTransitionLayout
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FloatingActionButtonDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.launch
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import androidx.navigation.NavType
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
+import org.aralozkaya.weardo.shared.model.AppSettings
+import org.aralozkaya.weardo.shared.model.SyncConfig
+import org.aralozkaya.weardo.shared.model.isCompanionBridgeOnly
+import org.aralozkaya.weardocompanion.feature.di.LocalWearDoContainer
+import org.aralozkaya.weardocompanion.feature.di.WearDoAppContainer
+import org.aralozkaya.weardocompanion.feature.ui.editor.TaskEditorScreen
+import org.aralozkaya.weardocompanion.feature.ui.editor.TaskEditorViewModel
+import org.aralozkaya.weardocompanion.feature.ui.onboarding.OnboardingScreen
+import org.aralozkaya.weardocompanion.feature.ui.onboarding.OnboardingViewModel
+import org.aralozkaya.weardocompanion.feature.ui.settings.SettingsActivity
+import org.aralozkaya.weardocompanion.feature.ui.setup.SyncSetupActivity
+import org.aralozkaya.weardocompanion.feature.ui.tasks.TaskListScreen
+import org.aralozkaya.weardocompanion.feature.ui.tasks.TaskListViewModel
+import org.aralozkaya.weardocompanion.feature.ui.theme.WearDoTheme
+import java.time.Instant
+
+object WearDoRoutes {
+    const val TASKS = "tasks"
+    const val TASK_EDITOR = "task_editor"
+    const val FAB_CREATE_SHARED_KEY = "fab_create_task"
+
+    fun taskCardSharedKey(taskId: String): String = "task_card_$taskId"
+
+    fun editorRoute(taskId: String? = null, parentUid: String? = null): String {
+        val encodedTask = Uri.encode(taskId.orEmpty())
+        val encodedParent = Uri.encode(parentUid.orEmpty())
+        return "$TASK_EDITOR?taskId=$encodedTask&parentUid=$encodedParent"
+    }
+}
+
+@OptIn(ExperimentalSharedTransitionApi::class, ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+fun WearDoCompanionApp(
+    container: WearDoAppContainer,
+    initialTaskId: String? = null,
+    autoCheckWatchInstallOnStart: Boolean = true,
+    showOnboardingIfNeeded: Boolean = false,
+    nowProvider: () -> Instant = { Instant.now() },
+    modifier: Modifier = Modifier,
+) {
+    val loadedSettings by container.settingsRepository.observeAppSettings()
+        .collectAsStateWithLifecycle(initialValue = if (showOnboardingIfNeeded) null else AppSettings())
+    val syncConfig by container.settingsRepository.observeSyncConfig()
+        .collectAsStateWithLifecycle(initialValue = SyncConfig())
+    val appSettings = loadedSettings ?: AppSettings()
+    val shouldShowOnboarding = showOnboardingIfNeeded && loadedSettings != null && !appSettings.onboardingCompleted
+
+    val coroutineScope = rememberCoroutineScope()
+    if (autoCheckWatchInstallOnStart && !shouldShowOnboarding) {
+        LifecycleEventEffect(Lifecycle.Event.ON_START) {
+            coroutineScope.launch(container.ioDispatcher) {
+                container.watchInstallCoordinator.checkAndPromptIfNeeded(forcePrompt = false)
+            }
+        }
+    }
+
+    CompositionLocalProvider(LocalWearDoContainer provides container) {
+        WearDoTheme(
+            themeMode = appSettings.themeMode,
+            useDynamicColor = appSettings.useDynamicColor,
+        ) {
+            if (showOnboardingIfNeeded && loadedSettings == null) {
+                return@WearDoTheme
+            }
+            if (shouldShowOnboarding) {
+                val onboardingViewModel: OnboardingViewModel = viewModel(
+                    factory = viewModelFactory {
+                        initializer {
+                            OnboardingViewModel(
+                                settingsRepository = container.settingsRepository,
+                                calDavClient = container.calDavClient,
+                                dmfsTasksBridge = container.dmfsTasksBridge,
+                                wearDataLayerClient = container.wearDataLayerClient,
+                                syncCoordinator = container.syncCoordinator,
+                                reminderScheduler = container.reminderScheduler,
+                                watchInstallCoordinator = container.watchInstallCoordinator,
+                                ioDispatcher = container.ioDispatcher,
+                            )
+                        }
+                    },
+                )
+                OnboardingScreen(
+                    viewModel = onboardingViewModel,
+                    onCompleted = {},
+                    modifier = modifier,
+                )
+                return@WearDoTheme
+            }
+
+            val navController = rememberNavController()
+            val context = LocalContext.current
+
+            val taskListViewModel: TaskListViewModel = viewModel(
+                factory = viewModelFactory {
+                    initializer {
+                        TaskListViewModel(
+                            taskRepository = container.taskRepository,
+                            settingsRepository = container.settingsRepository,
+                            syncCoordinator = container.syncCoordinator,
+                            icsFileService = container.icsFileService,
+                            reminderScheduler = container.reminderScheduler,
+                            watchInstallCoordinator = container.watchInstallCoordinator,
+                            ioDispatcher = container.ioDispatcher,
+                            nowProvider = nowProvider,
+                            dmfsTasksBridge = container.dmfsTasksBridge,
+                            wearDataLayerClient = container.wearDataLayerClient,
+                        )
+                    }
+                },
+            )
+
+            LaunchedEffect(initialTaskId, syncConfig.mode) {
+                if (!initialTaskId.isNullOrBlank() && !syncConfig.mode.isCompanionBridgeOnly()) {
+                    navController.navigate(WearDoRoutes.editorRoute(taskId = initialTaskId)) {
+                        launchSingleTop = true
+                    }
+                }
+            }
+
+            SharedTransitionLayout {
+                NavHost(
+                    navController = navController,
+                    startDestination = WearDoRoutes.TASKS,
+                    modifier = modifier,
+                ) {
+                    composable(WearDoRoutes.TASKS) {
+                        TaskListScreen(
+                            viewModel = taskListViewModel,
+                            onCreateTask = {
+                                navController.navigate(WearDoRoutes.editorRoute())
+                            },
+                            onEditTask = { id ->
+                                navController.navigate(WearDoRoutes.editorRoute(taskId = id))
+                            },
+                            onOpenSetup = {
+                                context.startActivity(Intent(context, SyncSetupActivity::class.java))
+                            },
+                            onOpenSettings = {
+                                context.startActivity(Intent(context, SettingsActivity::class.java))
+                            },
+                            sharedTransitionScope = this@SharedTransitionLayout,
+                            animatedVisibilityScope = this@composable,
+                        )
+                    }
+
+                    composable(
+                        route = "${WearDoRoutes.TASK_EDITOR}?taskId={taskId}&parentUid={parentUid}",
+                        arguments = listOf(
+                            navArgument("taskId") {
+                                type = NavType.StringType
+                                defaultValue = ""
+                            },
+                            navArgument("parentUid") {
+                                type = NavType.StringType
+                                defaultValue = ""
+                            },
+                        ),
+                    ) { backStackEntry ->
+                        val taskId = backStackEntry.arguments?.getString("taskId")?.takeIf { it.isNotBlank() }
+                        val parentUid = backStackEntry.arguments?.getString("parentUid")?.takeIf { it.isNotBlank() }
+                        val editorViewModel: TaskEditorViewModel = viewModel(
+                            viewModelStoreOwner = backStackEntry,
+                            factory = viewModelFactory {
+                                initializer {
+                                    TaskEditorViewModel(
+                                        taskRepository = container.taskRepository,
+                                        settingsRepository = container.settingsRepository,
+                                        syncCoordinator = container.syncCoordinator,
+                                        reminderScheduler = container.reminderScheduler,
+                                        ioDispatcher = container.ioDispatcher,
+                                        nowProvider = nowProvider,
+                                    )
+                                }
+                            },
+                        )
+                        LaunchedEffect(taskId, parentUid) {
+                            editorViewModel.load(taskId = taskId, initialParentUid = parentUid)
+                        }
+                        val openedFromTaskList = remember(backStackEntry) {
+                            navController.previousBackStackEntry?.destination?.route == WearDoRoutes.TASKS
+                        }
+                        val sharedBoundsKey = when {
+                            parentUid != null || !openedFromTaskList -> null
+                            taskId == null -> WearDoRoutes.FAB_CREATE_SHARED_KEY
+                            else -> WearDoRoutes.taskCardSharedKey(taskId)
+                        }
+                        val sharedBoundsClipShape = if (taskId == null) {
+                            FloatingActionButtonDefaults.shape
+                        } else {
+                            MaterialTheme.shapes.large
+                        }
+                        TaskEditorScreen(
+                            viewModel = editorViewModel,
+                            onNavigateBack = { navController.popBackStack() },
+                            onCreateSubtask = { uid ->
+                                navController.navigate(WearDoRoutes.editorRoute(parentUid = uid))
+                            },
+                            onOpenSubtask = { id ->
+                                navController.navigate(WearDoRoutes.editorRoute(taskId = id))
+                            },
+                            isFullScreenModal = taskId == null && parentUid == null,
+                            sharedBoundsKey = sharedBoundsKey,
+                            sharedBoundsClipShape = sharedBoundsClipShape,
+                            sharedTransitionScope = this@SharedTransitionLayout,
+                            animatedVisibilityScope = this@composable,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
