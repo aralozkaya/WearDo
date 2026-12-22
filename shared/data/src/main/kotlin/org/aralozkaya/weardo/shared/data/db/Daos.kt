@@ -1,0 +1,120 @@
+package org.aralozkaya.weardo.shared.data.db
+
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import androidx.room.Transaction
+import kotlinx.coroutines.flow.Flow
+import org.aralozkaya.weardo.shared.model.SyncState
+import java.time.Instant
+
+@Dao
+interface TaskDao {
+    @Transaction
+    @Query("SELECT * FROM tasks WHERE syncState != 'PENDING_DELETE'")
+    fun observeActiveTasks(): Flow<List<TaskWithReminders>>
+
+    @Transaction
+    @Query("SELECT * FROM tasks WHERE id = :id")
+    fun observeTaskById(id: String): Flow<TaskWithReminders?>
+
+    @Transaction
+    @Query("SELECT * FROM tasks WHERE uid = :uid AND syncState != 'PENDING_DELETE' LIMIT 1")
+    fun observeTaskByUid(uid: String): Flow<TaskWithReminders?>
+
+    @Query("SELECT summary FROM tasks WHERE uid = :uid AND syncState != 'PENDING_DELETE' LIMIT 1")
+    fun observeTaskSummaryByUid(uid: String): Flow<String?>
+
+    @Query("SELECT summary FROM tasks WHERE uid = :uid AND syncState != 'PENDING_DELETE' LIMIT 1")
+    suspend fun getTaskSummaryByUid(uid: String): String?
+
+    @Transaction
+    @Query("SELECT * FROM tasks WHERE parentUid = :parentUid AND syncState != 'PENDING_DELETE'")
+    fun observeSubtasks(parentUid: String): Flow<List<TaskWithReminders>>
+
+    @Transaction
+    @Query("SELECT * FROM tasks WHERE id = :id")
+    suspend fun getTaskById(id: String): TaskWithReminders?
+
+    @Transaction
+    @Query("SELECT * FROM tasks WHERE collectionId = :collectionId AND uid = :uid LIMIT 1")
+    suspend fun getTaskByCollectionAndUid(collectionId: String, uid: String): TaskWithReminders?
+
+    @Transaction
+    @Query("SELECT * FROM tasks WHERE collectionId = :collectionId")
+    suspend fun getAllTasksForCollection(collectionId: String): List<TaskWithReminders>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertTask(task: TaskEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertReminders(reminders: List<ReminderEntity>)
+
+    @Query("DELETE FROM task_reminders WHERE taskId = :taskId")
+    suspend fun deleteRemindersForTask(taskId: String)
+
+    @Query("SELECT taskId FROM task_reminders WHERE id = :id LIMIT 1")
+    suspend fun getReminderTaskId(id: String): String?
+
+    @Query("DELETE FROM tasks WHERE id = :id")
+    suspend fun deleteTaskById(id: String)
+
+    @Query(
+        "UPDATE tasks SET syncState = :syncState, etag = :etag, remoteHref = :remoteHref, updatedAt = :updatedAt WHERE id = :id",
+    )
+    suspend fun updateSyncMetadata(
+        id: String,
+        syncState: SyncState,
+        etag: String?,
+        remoteHref: String?,
+        updatedAt: Instant,
+    )
+}
+
+@Dao
+interface DirectoryDao {
+    @Query("SELECT * FROM caldav_directories ORDER BY displayName ASC")
+    fun observeDirectories(): Flow<List<CalDavDirectoryEntity>>
+
+    @Query("SELECT * FROM caldav_directories ORDER BY displayName ASC")
+    suspend fun getDirectories(): List<CalDavDirectoryEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertDirectories(directories: List<CalDavDirectoryEntity>)
+
+    @Query("DELETE FROM caldav_directories")
+    suspend fun deleteAll()
+
+    @Transaction
+    suspend fun replaceAll(directories: List<CalDavDirectoryEntity>) {
+        deleteAll()
+        if (directories.isNotEmpty()) {
+            upsertDirectories(directories)
+        }
+    }
+}
+
+@Dao
+interface PendingMutationDao {
+    @Query("SELECT * FROM pending_mutations ORDER BY seqId ASC")
+    suspend fun getAllOrdered(): List<PendingMutationEntity>
+
+    @Query("SELECT * FROM pending_mutations WHERE taskId = :taskId ORDER BY seqId ASC")
+    suspend fun getForTask(taskId: String): List<PendingMutationEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(mutation: PendingMutationEntity): Long
+
+    @Query("DELETE FROM pending_mutations WHERE taskId = :taskId")
+    suspend fun deleteForTask(taskId: String)
+
+    @Query("DELETE FROM pending_mutations WHERE seqId = :seqId")
+    suspend fun deleteBySeqId(seqId: Long)
+
+    @Query("UPDATE pending_mutations SET retryCount = retryCount + 1, lastError = :lastError WHERE seqId = :seqId")
+    suspend fun incrementRetry(seqId: Long, lastError: String?)
+
+    @Query("UPDATE pending_mutations SET lastError = :lastError WHERE taskId = :taskId")
+    suspend fun setLastErrorForTask(taskId: String, lastError: String?)
+}
