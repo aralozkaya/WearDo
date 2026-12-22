@@ -1,0 +1,139 @@
+package org.aralozkaya.weardo.e2e.crossapp.tests
+
+import android.content.Intent
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasScrollToNodeAction
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeUp
+import com.google.common.truth.Truth.assertThat
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import org.aralozkaya.weardo.e2e.crossapp.harness.CrossAppTestHarness
+import org.aralozkaya.weardo.feature.ui.WearDoWatchApp
+import org.aralozkaya.weardo.feature.ui.WearDoWatchTestTags
+import org.aralozkaya.weardo.shared.model.SyncConfig
+import org.aralozkaya.weardo.shared.model.SyncMode
+import org.aralozkaya.weardo.shared.model.TaskFilter
+import org.aralozkaya.weardo.shared.sync.DmfsTasksContract
+import org.aralozkaya.weardo.shared.sync.SyncOutcome
+import org.aralozkaya.weardo.shared.sync.SyncTrigger
+import org.aralozkaya.weardocompanion.feature.ui.WearDoCompanionApp
+import org.aralozkaya.weardocompanion.feature.ui.WearDoTestTags
+import org.aralozkaya.weardocompanion.feature.watchinstall.WatchInstallState
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+/**
+ * `T4-03`: Watch-Install Onboarding & Companion DAVx⁵ (`org.dmfs.tasks`) Relay Workflow.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [37])
+class T4_03WatchInstallAndDavx5RelayTest {
+
+    @get:Rule
+    val harness = CrossAppTestHarness()
+
+    @get:Rule
+    val composeRule = createEmptyComposeRule()
+
+    @Test
+    fun t4_03_watchInstallOnboardingThenDavx5RelayBidirectionalSync() {
+        // 1. Paired watch initially lacks "wear_do_watch_installed"
+        harness.dataLayer.addNode("watch-1", "Pixel Watch", watchAppInstalled = false)
+        harness.enableDataLayerRelayBridge()
+
+        harness.renderPhoneUi(composeRule) {
+            WearDoCompanionApp(container = harness.phoneContainer, autoCheckWatchInstallOnStart = false)
+        }
+        composeRule.onNodeWithTag(WearDoTestTags.BTN_OPEN_SETTINGS).performClick()
+        composeRule.onNodeWithTag(WearDoTestTags.BTN_CHECK_WATCH_INSTALL).performScrollTo().performClick()
+
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag(WearDoTestTags.WATCH_INSTALL_CARD).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag(WearDoTestTags.WATCH_INSTALL_NOTICE).performScrollTo().assertIsDisplayed()
+        assertThat(harness.dataLayer.remoteInstallAttempts).hasSize(1)
+        val remoteIntent = harness.dataLayer.remoteInstallAttempts.single().intent
+        assertThat(remoteIntent.action).isEqualTo(Intent.ACTION_VIEW)
+        assertThat(remoteIntent.categories).contains(Intent.CATEGORY_BROWSABLE)
+        assertThat(remoteIntent.data.toString()).isEqualTo("market://details?id=org.aralozkaya.weardo")
+
+        // 2. Watch installs app mid-session -> capability flips to true
+        harness.dataLayer.setWatchInstalled("watch-1", true)
+        val installedState = runBlocking {
+            harness.phoneContainer.watchInstallCoordinator.checkAndPromptIfNeeded(forcePrompt = true)
+        }
+        assertThat(installedState).isInstanceOf(WatchInstallState.AlreadyInstalled::class.java)
+
+        // 3. Seed DAVx5 org.dmfs.tasks provider & relay tasks to Watch
+        val listId = harness.dmfsProvider.seedTaskList(name = "Nextcloud DAVx5")
+        harness.dmfsProvider.seedTask(listId = listId, uid = "dmfs-water", title = "Pay Water", priority = 2)
+        harness.dmfsProvider.seedTask(listId = listId, uid = "dmfs-vet", title = "Call Vet", priority = 3)
+
+        runBlocking {
+            val cfg = SyncConfig(
+                mode = SyncMode.DAVX5_PROVIDER,
+                relayFallbackEnabled = true,
+            )
+            harness.phoneContainer.settingsRepository.updateSyncConfig { cfg }
+            val phoneSync = harness.phoneContainer.syncCoordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
+            assertThat(phoneSync).isInstanceOf(SyncOutcome.Success::class.java)
+            harness.phoneContainer.wearDataLayerClient.pushSyncConfig(cfg)
+        }
+
+        // Verify Watch received COMPANION_RELAY config and both tasks
+        harness.renderWatchUi(composeRule) {
+            WearDoWatchApp(container = harness.watchContainer)
+        }
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_TASK_LIST)
+            .performScrollToNode(hasTestTag(WearDoWatchTestTags.taskCard("dmfs-water")))
+        composeRule.onNodeWithText("Pay Water").assertIsDisplayed()
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_TASK_LIST)
+            .performScrollToNode(hasTestTag(WearDoWatchTestTags.taskCard("dmfs-vet")))
+        composeRule.onNodeWithText("Call Vet").assertIsDisplayed()
+
+        // 4. Create "Buy Bread" on Watch UI and relay back to FakeDmfsTasksProvider
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_TASK_LIST)
+            .performScrollToNode(hasTestTag(WearDoWatchTestTags.WATCH_SYNC_STATUS_CHIP))
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_TASK_LIST).performTouchInput {
+            swipeUp(startY = centerY + 40f, endY = centerY - 60f, durationMillis = 150)
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_ADD_EDGE_BUTTON).performClick()
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_EDITOR_SUMMARY_INPUT).performTextInput("Buy Bread")
+        composeRule.onNode(hasScrollToNodeAction())
+            .performScrollToNode(hasTestTag(WearDoWatchTestTags.WATCH_EDITOR_REMINDERS_BUTTON))
+        composeRule.onNode(hasScrollToNodeAction()).performTouchInput {
+            swipeUp(startY = centerY + 40f, endY = centerY - 60f, durationMillis = 150)
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_EDITOR_SAVE_BUTTON).performClick()
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_TASK_LIST_SCREEN).fetchSemanticsNodes().isNotEmpty()
+        }
+
+        val relayOutcome = runBlocking {
+            harness.watchContainer.syncCoordinator.syncNow(SyncTrigger.COMPANION_RELAY)
+        }
+        assertThat(relayOutcome).isInstanceOf(SyncOutcome.Success::class.java)
+
+        val dmfsTitles = harness.dmfsProvider.allTasks().map { it[DmfsTasksContract.Tasks.TITLE] }
+        assertThat(dmfsTitles).containsAtLeast("Pay Water", "Call Vet", "Buy Bread")
+        val phoneTasks = runBlocking {
+            harness.phoneContainer.taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+        }
+        assertThat(phoneTasks.map { it.summary }).containsAtLeast("Pay Water", "Call Vet", "Buy Bread")
+    }
+}
