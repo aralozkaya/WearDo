@@ -49,3 +49,37 @@ jobs:
           path: |
             shared/*/build/test-results/**/*.xml
             shared/*/build/reports/tests/**
+
+  mobile-check:
+    name: Companion Build, Lint & Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Android & Gradle
+        uses: ./.github/actions/setup-android-gradle
+
+      - name: Build, lint, and test companion app
+        run: >
+          ./gradlew
+          :mobile:feature:testDebugUnitTest
+          :mobile:testDebugUnitTest
+          :mobile:lintDebug
+          :mobile:assembleDebug
+          :mobile:assembleRelease
+          --no-daemon --stacktrace
+
+      - name: Upload companion test & lint reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: companion-reports
+          if-no-files-found: ignore
+          retention-days: 7
+          path: |
+            WearDoCompanion/*/build/test-results/**/*.xml
+            WearDoCompanion/*/build/reports/tests/**
+            WearDoCompanion/app/build/reports/lint-results-*.html
+            WearDoCompanion/app/build/reports/lint-results-*.txt
