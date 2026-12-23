@@ -184,6 +184,10 @@ class T3WearPairwiseTest {
         assertThat(applied).isNotNull()
         assertThat(applied!!.mode).isEqualTo(SyncMode.DIRECT_CALDAV)
 
+        assertThat(applied.password).isEmpty()
+        // The standalone watch must supply its own credentials.
+        host.container.settingsRepository.updateSyncConfig { it.copy(password = "secret") }
+
         // Disconnect phone nodes completely
         host.dataLayer.reset()
         assertThat(host.dataLayer.connectedNodes()).isEmpty()

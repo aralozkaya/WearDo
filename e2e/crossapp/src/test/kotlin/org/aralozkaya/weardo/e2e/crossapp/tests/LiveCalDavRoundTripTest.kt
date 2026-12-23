@@ -209,10 +209,7 @@ class LiveCalDavRoundTripTest {
             val pushOutcome = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
             assertWithMessage("$actorName push sync for $uid").that(pushOutcome).isInstanceOf(SyncOutcome.Success::class.java)
             if (expectOutboundRelay) {
-                assertThat(dataLayer.sentPayloads.map { it.path }).containsAtLeast(
-                    WearDataLayerContract.PATH_SYNC_CONFIG,
-                    WearDataLayerContract.PATH_TASKS_SNAPSHOT,
-                )
+                assertThat(dataLayer.sentPayloads.map { it.path }).containsExactly(WearDataLayerContract.PATH_TASKS_SNAPSHOT)
             } else {
                 assertThat(dataLayer.sentPayloads).isEmpty()
             }

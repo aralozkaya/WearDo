@@ -15,6 +15,7 @@ import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
 import org.aralozkaya.weardo.e2e.harness.FakeCalDavServer
 import org.aralozkaya.weardo.e2e.harness.FakeDavx5AccountEnv
 import org.aralozkaya.weardo.e2e.harness.FakeDmfsTasksProvider
@@ -294,7 +295,7 @@ class F7SyncEngineAndDataLayerTest {
     }
 
     @Test
-    fun t1_f7_06_wearDataLayerConfigPushAndWatchCompanionRelaySync(): Unit = runBlocking {
+    fun t1_f7_06_wearDataLayerConfigPushAndWatchCompanionRelaySync(): Unit = runTest(storage.dispatcher) {
         dataLayer.addNode("watch-1", "Pixel Watch", watchAppInstalled = true)
         val watchStorage = InMemoryE2eStorageRule(dispatcher = storage.dispatcher)
         watchStorage.start()
@@ -316,7 +317,7 @@ class F7SyncEngineAndDataLayerTest {
                 summary = "Relayed From Phone",
                 etag = "\"r1\"",
             )
-            assertThat(dataLayerClient.publishTasksSnapshot(listOf(snapshotTask), emptyList())).isTrue()
+            assertThat(dataLayerClient.publishTasksSnapshot(listOf(snapshotTask), emptyList(), setOf(collectionUrl))).isTrue()
 
             val pushedPayloadPaths = dataLayer.sentPayloads.map { it.path }
             assertThat(pushedPayloadPaths).containsAtLeast(
@@ -785,13 +786,10 @@ class F7SyncEngineAndDataLayerTest {
             .isInstanceOf(SyncOutcome.Success::class.java)
         assertThat(dataLayer.sentPayloads).isEmpty()
 
-        // 2. Phone-mode coordinator (enableOutboundRelay = true) relays snapshot/config
+        // Direct CalDAV publishes tasks without publishing the account configuration.
         assertThat(newCoordinator().syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH))
             .isInstanceOf(SyncOutcome.Success::class.java)
-        assertThat(dataLayer.sentPayloads.map { it.path }).containsAtLeast(
-            WearDataLayerContract.PATH_SYNC_CONFIG,
-            WearDataLayerContract.PATH_TASKS_SNAPSHOT,
-        )
+        assertThat(dataLayer.sentPayloads.map { it.path }).containsExactly(WearDataLayerContract.PATH_TASKS_SNAPSHOT)
 
         // 3. Server HTTP 400 with fragmentary "ro" body -> full diagnostic failure reason
         storage.taskRepository.upsertLocalTask(

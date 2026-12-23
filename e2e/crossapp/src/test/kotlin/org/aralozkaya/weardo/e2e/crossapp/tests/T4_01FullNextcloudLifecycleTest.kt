@@ -132,7 +132,7 @@ class T4_01FullNextcloudLifecycleTest {
             }
         }
 
-        // 1. Phone discovers VTODO directory via SyncSetupScreen, creates urgent task via TaskEditorScreen, syncs & pushes config
+        // 1. Phone discovers VTODO directory via SyncSetupScreen, creates urgent task via TaskEditorScreen, syncs without transferring credentials
         harness.renderPhoneUi(composeRule) {
             CompositionLocalProvider(LocalActivityResultRegistryOwner provides fakeRegistryOwner) {
                 WearDoCompanionApp(container = harness.phoneContainer, autoCheckWatchInstallOnStart = false)
@@ -161,8 +161,20 @@ class T4_01FullNextcloudLifecycleTest {
         composeRule.onNodeWithTag(WearDoTestTags.BTN_SAVE_AND_SYNC).performScrollTo().performClick()
         composeRule.waitUntil(5_000) {
             runBlocking {
-                harness.phoneContainer.settingsRepository.getSyncConfig().mode == SyncMode.DIRECT_CALDAV &&
-                    harness.watchContainer.settingsRepository.getSyncConfig().mode == SyncMode.DIRECT_CALDAV
+                harness.phoneContainer.settingsRepository.getSyncConfig().mode == SyncMode.DIRECT_CALDAV
+            }
+        }
+        // Standalone watch authentication is configured independently of the phone's retained data.
+        runBlocking {
+            assertThat(harness.watchContainer.settingsRepository.getSyncConfig().password).isEmpty()
+            harness.watchContainer.settingsRepository.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = harness.server.wellKnownUrl(),
+                    username = "alice",
+                    password = "secret",
+                    selectedCollectionUrls = listOf(tasksOnlyUrl),
+                )
             }
         }
         composeRule.onNodeWithContentDescription("Back").performClick()

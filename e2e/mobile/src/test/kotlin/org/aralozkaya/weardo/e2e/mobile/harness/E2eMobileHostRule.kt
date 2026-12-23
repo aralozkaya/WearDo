@@ -154,7 +154,6 @@ class E2eMobileHostRule(
             taskRepository = storage.taskRepository,
             settingsRepository = storage.settingsRepository,
             syncCoordinator = syncCoordinator,
-            wearDataLayerClient = wearDataLayerClient,
             reminderScheduler = reminderScheduler,
         )
 

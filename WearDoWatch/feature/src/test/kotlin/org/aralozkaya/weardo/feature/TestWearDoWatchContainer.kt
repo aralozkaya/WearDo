@@ -62,19 +62,23 @@ class FakeWatchWearDataLayerClient : WearDataLayerClient {
 
     override suspend fun readLatestSyncConfig(): SyncConfig? = pushedConfigs.lastOrNull()
 
-    override suspend fun publishTasksSnapshot(tasks: List<TodoTask>, directories: List<CalDavDirectory>): Boolean {
-        publishedSnapshots += WearTasksSnapshotPayload(tasks, directories, System.currentTimeMillis())
+    override suspend fun publishTasksSnapshot(
+        tasks: List<TodoTask>,
+        directories: List<CalDavDirectory>,
+        completeCollectionIds: Set<String>,
+    ): Boolean {
+        publishedSnapshots += WearTasksSnapshotPayload(tasks, directories, System.currentTimeMillis(), completeCollectionIds)
         return true
     }
 
-    override suspend fun readLatestTasksSnapshot(): WearTasksSnapshotPayload? = publishedSnapshots.lastOrNull()
+    override suspend fun readLatestTasksSnapshot(nodeId: String): WearTasksSnapshotPayload? = publishedSnapshots.lastOrNull()
 
-    override suspend fun sendSyncRequest(request: WearSyncRequestPayload): Int {
+    override suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int {
         sentSyncRequests += request
         return connectedNodes.size
     }
 
-    override suspend fun sendTaskMutation(mutation: WearTaskMutationPayload): Int {
+    override suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int {
         sentMutations += mutation
         return connectedNodes.size
     }

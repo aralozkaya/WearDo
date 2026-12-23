@@ -38,11 +38,24 @@ class WatchDataLayerSyncHandler(
         syncCoordinator.withSyncLock { block() }
     },
 ) {
+    private var lastSnapshotEpochMs = Long.MIN_VALUE
+
     suspend fun onSyncConfigReceived(rawJson: String): SyncConfig? {
         val payload = runCatching { WearDataLayerCodec.decodeSyncConfig(rawJson) }.getOrNull()
             ?: return null
-        val normalized = normalizeConfigForWatch(payload.toSyncConfig())
-        settingsRepository.updateSyncConfig { normalized }
+        val incoming = normalizeConfigForWatch(payload.toSyncConfig())
+        settingsRepository.updateSyncConfig { current ->
+            // A redacted relay payload must not erase credentials configured on the watch.
+            if (incoming.mode == SyncMode.DIRECT_CALDAV && incoming.password.isEmpty() &&
+                current.mode == SyncMode.DIRECT_CALDAV && current.serverUrl == incoming.serverUrl &&
+                current.username == incoming.username
+            ) {
+                incoming.copy(password = current.password)
+            } else {
+                incoming
+            }
+        }
+        val normalized = settingsRepository.getSyncConfig()
         if (normalized.mode != SyncMode.LOCAL_ONLY && normalized.periodicSyncEnabled) {
             syncCoordinator.schedulePeriodicSync(normalized.periodicIntervalMinutes)
             syncStatusTracker?.recordPeriodicScheduled(true)
@@ -63,6 +76,7 @@ class WatchDataLayerSyncHandler(
             ?: return 0
 
         runWithSyncLock {
+            if (snapshot.generatedAtEpochMs <= lastSnapshotEpochMs) return@runWithSyncLock
             if (snapshot.directories.isNotEmpty()) {
                 settingsRepository.saveDirectories(snapshot.directories)
             }
@@ -80,8 +94,10 @@ class WatchDataLayerSyncHandler(
                     ) {
                         continue
                     }
-                    val remoteCandidates = remoteTasks.filter { it.uid == localTask.uid }
-                    if (remoteCandidates.isEmpty()) continue
+                    val remoteCandidates = remoteTasks.filter {
+                        it.uid == localTask.uid && it.recurrenceId.orEmpty() == localTask.recurrenceId.orEmpty()
+                    }
+                    if (remoteCandidates.size != 1) continue
                     val reflectedRemote = remoteCandidates.firstOrNull { candidate ->
                         TaskSnapshotMatcher.isTaskReflectedInSnapshot(localTask, candidate)
                     }
@@ -112,34 +128,15 @@ class WatchDataLayerSyncHandler(
                 }
             }
 
-            val existingLocalTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
             val grouped = snapshot.tasks.groupBy { it.collectionId.ifBlank { "local" } }
-            val targetCollections = linkedSetOf<String>().apply {
-                addAll(grouped.keys)
-                addAll(snapshot.directories.map { it.url })
-                addAll(existingLocalTasks.map { it.collectionId })
-            }.filterNot { it == "local" }
-
-            for (collectionId in targetCollections) {
+            for (collectionId in grouped.keys + snapshot.completeCollectionIds) {
                 taskRepository.applyRemoteSyncResult(
                     collectionId = collectionId,
                     remoteTasks = grouped[collectionId].orEmpty(),
-                    deleteMissingSyncedTasks = true,
+                    deleteMissingSyncedTasks = collectionId in snapshot.completeCollectionIds,
                 )
             }
-
-            val snapshotLocalTasks = grouped["local"].orEmpty()
-            val hasSyncedLocalTasks = existingLocalTasks.any {
-                it.collectionId == "local" && it.syncState == SyncState.SYNCED
-            }
-            val isLocalOnlySnapshot = snapshot.directories.isEmpty() && targetCollections.isEmpty()
-            if (snapshotLocalTasks.isNotEmpty() || isLocalOnlySnapshot || hasSyncedLocalTasks) {
-                taskRepository.applyRemoteSyncResult(
-                    collectionId = "local",
-                    remoteTasks = snapshotLocalTasks,
-                    deleteMissingSyncedTasks = true,
-                )
-            }
+            lastSnapshotEpochMs = snapshot.generatedAtEpochMs
         }
 
         val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()

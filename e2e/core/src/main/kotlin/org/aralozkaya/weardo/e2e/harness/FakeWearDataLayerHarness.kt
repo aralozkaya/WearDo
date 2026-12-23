@@ -169,30 +169,32 @@ class FakeWearDataLayerHarness {
         override suspend fun publishTasksSnapshot(
             tasks: List<TodoTask>,
             directories: List<CalDavDirectory>,
+            completeCollectionIds: Set<String>,
         ): Boolean {
             val payload = WearTasksSnapshotPayload(
                 tasks = tasks,
                 directories = directories,
                 generatedAtEpochMs = System.currentTimeMillis(),
+                completeCollectionIds = completeCollectionIds,
             )
             val json = WearDataLayerCodec.encodeTasksSnapshot(payload)
             putDataItem(WearDataLayerContract.PATH_TASKS_SNAPSHOT, json.toByteArray(StandardCharsets.UTF_8))
             return true
         }
 
-        override suspend fun readLatestTasksSnapshot(): WearTasksSnapshotPayload? {
+        override suspend fun readLatestTasksSnapshot(nodeId: String): WearTasksSnapshotPayload? {
             val bytes = getLatestDataItem(WearDataLayerContract.PATH_TASKS_SNAPSHOT) ?: return null
             return WearDataLayerCodec.decodeTasksSnapshot(bytes.toString(StandardCharsets.UTF_8))
         }
 
-        override suspend fun sendSyncRequest(request: WearSyncRequestPayload): Int {
+        override suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int {
             val bytes = WearDataLayerCodec.encodeSyncRequest(request).toByteArray(StandardCharsets.UTF_8)
-            return sendBroadcastMessage(WearDataLayerContract.PATH_SYNC_REQUEST, bytes)
+            return if (sendMessage(nodeId, WearDataLayerContract.PATH_SYNC_REQUEST, bytes)) 1 else 0
         }
 
-        override suspend fun sendTaskMutation(mutation: WearTaskMutationPayload): Int {
+        override suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int {
             val bytes = WearDataLayerCodec.encodeTaskMutation(mutation).toByteArray(StandardCharsets.UTF_8)
-            return sendBroadcastMessage(WearDataLayerContract.PATH_TASK_MUTATION, bytes)
+            return if (sendMessage(nodeId, WearDataLayerContract.PATH_TASK_MUTATION, bytes)) 1 else 0
         }
     }
 }

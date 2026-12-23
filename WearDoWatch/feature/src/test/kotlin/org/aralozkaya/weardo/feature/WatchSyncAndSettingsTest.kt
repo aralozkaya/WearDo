@@ -422,6 +422,11 @@ END:VCALENDAR</C:calendar-data>
             WearDataLayerCodec.encodeSyncConfig(directConfig),
         )
         assertThat(preserved!!.mode).isEqualTo(SyncMode.DIRECT_CALDAV)
+        container.settingsRepository.updateSyncConfig { it.copy(password = "watch-only") }
+        container.dataLayerSyncHandler.onSyncConfigReceived(
+            WearDataLayerCodec.encodeSyncConfig(directConfig.copy(password = "")),
+        )
+        assertThat(container.settingsRepository.getSyncConfig().password).isEqualTo("watch-only")
 
         // Tasks snapshot ingestion
         val snapshotPayload = WearTasksSnapshotPayload(
@@ -450,6 +455,18 @@ END:VCALENDAR</C:calendar-data>
         assertThat(count).isEqualTo(1)
         val tasks = container.taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
         assertThat(tasks.map { it.summary }).containsExactly("Snapshot Task")
+
+        val empty = snapshotPayload.copy(tasks = emptyList(), generatedAtEpochMs = snapshotPayload.generatedAtEpochMs + 1)
+        container.dataLayerSyncHandler.onTasksSnapshotReceived(WearDataLayerCodec.encodeTasksSnapshot(empty))
+        assertThat(container.taskRepository.getTask("snap-1")).isNotNull()
+        val complete = empty.copy(
+            completeCollectionIds = setOf(snapshotPayload.tasks.single().collectionId),
+            generatedAtEpochMs = empty.generatedAtEpochMs + 1,
+        )
+        container.dataLayerSyncHandler.onTasksSnapshotReceived(WearDataLayerCodec.encodeTasksSnapshot(complete))
+        assertThat(container.taskRepository.getTask("snap-1")).isNull()
+        container.dataLayerSyncHandler.onTasksSnapshotReceived(WearDataLayerCodec.encodeTasksSnapshot(snapshotPayload))
+        assertThat(container.taskRepository.getTask("snap-1")).isNull()
     }
 
     @Test
@@ -2217,9 +2234,10 @@ END:VCALENDAR</C:calendar-data>
                 override suspend fun publishTasksSnapshot(
                     tasks: List<TodoTask>,
                     directories: List<CalDavDirectory>,
+                    completeCollectionIds: Set<String>,
                 ): Boolean = true
-                override suspend fun sendSyncRequest(request: WearSyncRequestPayload): Int = 1
-                override suspend fun sendTaskMutation(mutation: WearTaskMutationPayload): Int {
+                override suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int = 1
+                override suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int {
                     sentMutations += mutation
                     if (mutation.operation == MutationOperation.CREATE.name && !createSent.isCompleted) {
                         createSent.complete(Unit)
@@ -2227,7 +2245,7 @@ END:VCALENDAR</C:calendar-data>
                     }
                     return 1
                 }
-                override suspend fun readLatestTasksSnapshot(): WearTasksSnapshotPayload {
+                override suspend fun readLatestTasksSnapshot(nodeId: String): WearTasksSnapshotPayload {
                     snapshotReadStarted.complete(Unit)
                     releaseSnapshotRead.await()
                     return snapshotPayload

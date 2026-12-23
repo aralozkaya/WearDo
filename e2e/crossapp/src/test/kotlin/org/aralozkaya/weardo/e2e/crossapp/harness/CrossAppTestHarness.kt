@@ -337,7 +337,6 @@ class CrossAppTestHarness(
             taskRepository = phoneStorage.taskRepository,
             settingsRepository = phoneStorage.settingsRepository,
             syncCoordinator = phoneCoordinator,
-            wearDataLayerClient = phoneDataLayerClient,
             reminderScheduler = phoneReminderScheduler,
         )
         val phoneReceiverScope = CoroutineScope(phoneReceiverJob + ioDispatcher)
@@ -378,6 +377,7 @@ class CrossAppTestHarness(
             wearDataLayerClient = watchDataLayerClient,
             workScheduler = workScheduler,
             ioDispatcher = ioDispatcher,
+            enableOutboundRelay = false,
             postSyncHook = createWatchPostSyncHook(
                 taskRepository = watchStorage.taskRepository,
                 settingsRepository = watchStorage.settingsRepository,
@@ -596,16 +596,17 @@ class CrossAppTestHarness(
         override suspend fun publishTasksSnapshot(
             tasks: List<TodoTask>,
             directories: List<CalDavDirectory>,
-        ): Boolean = canReachPeer() && delegate.publishTasksSnapshot(tasks, directories)
+            completeCollectionIds: Set<String>,
+        ): Boolean = canReachPeer() && delegate.publishTasksSnapshot(tasks, directories, completeCollectionIds)
 
-        override suspend fun readLatestTasksSnapshot(): WearTasksSnapshotPayload? =
-            delegate.readLatestTasksSnapshot()
+        override suspend fun readLatestTasksSnapshot(nodeId: String): WearTasksSnapshotPayload? =
+            delegate.readLatestTasksSnapshot(nodeId)
 
-        override suspend fun sendSyncRequest(request: WearSyncRequestPayload): Int =
-            if (canReachPeer()) delegate.sendSyncRequest(request) else 0
+        override suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int =
+            if (canReachPeer()) delegate.sendSyncRequest(nodeId, request) else 0
 
-        override suspend fun sendTaskMutation(mutation: WearTaskMutationPayload): Int =
-            if (canReachPeer()) delegate.sendTaskMutation(mutation) else 0
+        override suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int =
+            if (canReachPeer()) delegate.sendTaskMutation(nodeId, mutation) else 0
     }
 
     companion object {
