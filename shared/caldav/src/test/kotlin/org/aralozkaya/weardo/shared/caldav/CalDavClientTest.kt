@@ -36,6 +36,31 @@ class CalDavClientTest {
     private lateinit var client: CalDavClient
     private val creds = CalDavCredentials("alice", "secret")
 
+    @Test
+    fun foreignMutationTargetsAreRejectedBeforeSendingAnyRequest() = runTest(testDispatcher) {
+        val server = serverRule.server
+        val foreign = server.url("/other/task.ics").toString()
+        val origin = "https://calendar.example/tasks/".toHttpUrl()
+        val task = TodoTask(id = "private", uid = "private", collectionId = origin.toString(), summary = "Private", remoteHref = foreign)
+        server.enqueue(MockResponse.Builder().code(204).build())
+        server.enqueue(MockResponse.Builder().code(204).build())
+        assertThat(runCatching { client.upsertTask(origin.toString(), task, creds) }.exceptionOrNull())
+            .isInstanceOf(CalDavSecurityException::class.java)
+        assertThat(runCatching { client.deleteTask(foreign, null, creds, origin) }.exceptionOrNull())
+            .isInstanceOf(CalDavSecurityException::class.java)
+        assertThat(server.requestCount).isEqualTo(0)
+    }
+
+    @Test
+    fun statusOnlyReportItemCannotConfirmAbsence() = runTest(testDispatcher) {
+        val server = serverRule.server
+        val xml = """<D:multistatus xmlns:D="DAV:"><D:response><D:href>/tasks/missing.ics</D:href>
+            <D:status>HTTP/1.1 200 OK</D:status></D:response></D:multistatus>"""
+        server.enqueue(MockResponse.Builder().code(207).body(xml).build())
+        assertThat(runCatching { client.fetchTasks(server.url("/tasks/").toString(), creds) }.exceptionOrNull())
+            .isInstanceOf(CalDavHttpException::class.java)
+    }
+
     @Before
     fun setUp() {
         client = CalDavClient(ioDispatcher = testDispatcher, allowInsecureHttp = true)
@@ -894,9 +919,10 @@ class CalDavClientTest {
     }
 
     @Test
-    fun upsertTask_weakEtag_omitsIfMatchAndIfNoneMatch_andPreservesWeakResponseEtag() = runTest(testDispatcher) {
+    fun upsertAndDeleteTask_weakEtag_rejectWithConflictWithoutSendingUnconditionalMutation() = runTest(testDispatcher) {
         val server = serverRule.server
         val collectionUrl = server.url("/dav/tasks/").toString()
+        val taskUrl = server.url("/dav/tasks/u-weak.ics").toString()
         val task = TodoTask(
             id = "u-weak",
             uid = "u-weak",
@@ -905,18 +931,29 @@ class CalDavClientTest {
             etag = "W/\"v1\"",
             updatedAt = Instant.parse("2026-12-03T10:00:00Z"),
         )
+
+        val putErr = runCatching { client.upsertTask(collectionUrl, task, creds) }.exceptionOrNull()
+        assertThat(putErr).isInstanceOf(CalDavConflictException::class.java)
+        assertThat((putErr as CalDavConflictException).currentEtag).isEqualTo("W/\"v1\"")
+
+        val delErr = runCatching { client.deleteTask(taskUrl, "W/\"v1\"", creds) }.exceptionOrNull()
+        assertThat(delErr).isInstanceOf(CalDavConflictException::class.java)
+        assertThat((delErr as CalDavConflictException).currentEtag).isEqualTo("W/\"v1\"")
+
+        // Neither PUT nor DELETE may be sent unconditionally when ETag is weak.
+        assertThat(server.requestCount).isEqualTo(0)
+
+        // Fresh create (no ETag) still works and preserves weak response ETag for storage.
         server.enqueue(
             MockResponse.Builder()
-                .code(200)
+                .code(201)
                 .addHeader("ETag", "W/\"v2\"")
                 .build(),
         )
-
-        val returned = client.upsertTask(collectionUrl, task, creds)
+        val returned = client.upsertTask(collectionUrl, task.copy(etag = null), creds)
         assertThat(returned).isEqualTo("W/\"v2\"")
         val req = server.takeRequest()
-        assertThat(req.headers["If-Match"]).isNull()
-        assertThat(req.headers["If-None-Match"]).isNull()
+        assertThat(req.headers["If-None-Match"]).isEqualTo("*")
     }
 
     @Test

@@ -95,9 +95,11 @@ object RecurrenceRuleCodec {
         } else if (rule.until != null) {
             tokens += "UNTIL=${UNTIL_UTC_FORMATTER.format(rule.until)}"
         }
+        val hasOtherByPart = rule.hasSelector(rule.extraParts)
         for ((key, value) in rule.extraParts) {
             val cleanKey = key.trim().uppercase()
             val cleanVal = value.trim()
+            if (cleanKey == "BYSETPOS" && !hasOtherByPart) continue
             if (cleanKey.isNotEmpty() && cleanVal.isNotEmpty()) {
                 tokens += "$cleanKey=$cleanVal"
             }
@@ -105,25 +107,45 @@ object RecurrenceRuleCodec {
         return tokens.joinToString(";")
     }
 
+    private fun RecurrenceRule.hasSelector(extras: Map<String, String>): Boolean =
+        byDay.isNotEmpty() || byMonthDay.isNotEmpty() || byMonth.isNotEmpty() ||
+            extras.any { (key, value) ->
+                val name = key.trim().uppercase()
+                name.startsWith("BY") && name != "BYSETPOS" && value.isNotBlank()
+            }
+
     fun transitionFrequency(
         rule: RecurrenceRule,
         targetFrequency: RecurrenceFrequency,
-    ): RecurrenceRule = when (targetFrequency) {
-        RecurrenceFrequency.MONTHLY, RecurrenceFrequency.YEARLY -> rule.copy(
-            frequency = targetFrequency,
-            byDay = emptyList(),
-        )
-        RecurrenceFrequency.WEEKLY -> rule.copy(
-            frequency = targetFrequency,
-            byMonthDay = emptyList(),
-            byMonth = emptyList(),
-        )
-        else -> rule.copy(
-            frequency = targetFrequency,
-            byDay = emptyList(),
-            byMonthDay = emptyList(),
-            byMonth = emptyList(),
-        )
+    ): RecurrenceRule {
+        val base = when (targetFrequency) {
+            RecurrenceFrequency.MONTHLY, RecurrenceFrequency.YEARLY -> rule.copy(
+                frequency = targetFrequency,
+                byDay = emptyList(),
+            )
+            RecurrenceFrequency.WEEKLY -> rule.copy(
+                frequency = targetFrequency,
+                byMonthDay = emptyList(),
+                byMonth = emptyList(),
+            )
+            else -> rule.copy(
+                frequency = targetFrequency,
+                byDay = emptyList(),
+                byMonthDay = emptyList(),
+                byMonth = emptyList(),
+            )
+        }
+        val filteredExtras = base.extraParts.filterKeys { rawKey ->
+            val upper = rawKey.trim().uppercase()
+            when (upper) {
+                "BYWEEKNO", "BYYEARDAY" -> targetFrequency == RecurrenceFrequency.YEARLY
+                else -> true
+            }
+        }.toMutableMap()
+        if (!base.hasSelector(filteredExtras)) {
+            filteredExtras.keys.removeAll { it.trim().equals("BYSETPOS", ignoreCase = true) }
+        }
+        return base.copy(extraParts = filteredExtras)
     }
 
     private fun parseUntil(raw: String): Instant? {

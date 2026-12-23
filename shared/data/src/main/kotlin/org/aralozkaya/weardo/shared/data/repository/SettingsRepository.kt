@@ -11,6 +11,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -87,6 +88,7 @@ class DataStoreSettingsRepository(
         val periodicIntervalMinutes = intPreferencesKey("sync_periodic_interval_minutes")
         val periodicSyncEnabled = booleanPreferencesKey("sync_periodic_enabled")
         val relayFallbackEnabled = booleanPreferencesKey("sync_relay_fallback_enabled")
+        val directoriesInvalidationPending = booleanPreferencesKey("sync_directories_invalidation_pending")
 
         val themeMode = stringPreferencesKey("app_theme_mode")
         val useDynamicColor = booleanPreferencesKey("app_use_dynamic_color")
@@ -165,6 +167,7 @@ class DataStoreSettingsRepository(
                     applyCredentials(targetCredentials)
                 }
 
+                val wasInvalidationPending = previousPrefs[Keys.directoriesInvalidationPending] == true
                 try {
                     preferencesDataStore.updateDataWithMoveRetry { prefs ->
                         prefs.toMutablePreferences().apply {
@@ -175,10 +178,10 @@ class DataStoreSettingsRepository(
                             this[Keys.periodicIntervalMinutes] = normalized.periodicIntervalMinutes
                             this[Keys.periodicSyncEnabled] = normalized.periodicSyncEnabled
                             this[Keys.relayFallbackEnabled] = normalized.relayFallbackEnabled
+                            if (accountChanged) {
+                                this[Keys.directoriesInvalidationPending] = true
+                            }
                         }
-                    }
-                    if (accountChanged) {
-                        directoryDao.deleteAll()
                     }
                 } catch (t: Throwable) {
                     if (credentialsChanged) {
@@ -191,6 +194,17 @@ class DataStoreSettingsRepository(
                         }
                     }
                     throw t
+                }
+
+                // Post-commit directory invalidation MUST NOT roll back credentials after prefs committed.
+                // Leaving directoriesInvalidationPending=true hides stale directories and retries on next write.
+                if (accountChanged || wasInvalidationPending) {
+                    directoryDao.deleteAll()
+                    preferencesDataStore.updateDataWithMoveRetry { prefs ->
+                        prefs.toMutablePreferences().apply {
+                            this[Keys.directoriesInvalidationPending] = false
+                        }
+                    }
                 }
             }
         }
@@ -342,14 +356,25 @@ class DataStoreSettingsRepository(
     )
 
     override fun observeDirectories(): Flow<List<CalDavDirectory>> =
-        directoryDao.observeDirectories()
-            .map { rows -> rows.map { it.toDomain() } }
+        combine(
+            directoryDao.observeDirectories(),
+            preferencesDataStore.data.map { it[Keys.directoriesInvalidationPending] == true }.distinctUntilChanged(),
+        ) { rows, invalidationPending ->
+            if (invalidationPending) emptyList() else rows.map { it.toDomain() }
+        }
             .distinctUntilChanged()
             .flowOn(ioDispatcher)
 
     override suspend fun saveDirectories(directories: List<CalDavDirectory>) {
         withContext(ioDispatcher) {
-            directoryDao.replaceAll(directories.map { it.toEntity() })
+            writeMutex.withLock {
+                directoryDao.replaceAll(directories.map { it.toEntity() })
+                preferencesDataStore.updateDataWithMoveRetry { prefs ->
+                    prefs.toMutablePreferences().apply {
+                        this[Keys.directoriesInvalidationPending] = false
+                    }
+                }
+            }
         }
     }
 }

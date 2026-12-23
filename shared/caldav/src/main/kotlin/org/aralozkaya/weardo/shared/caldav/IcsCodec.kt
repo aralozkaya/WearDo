@@ -50,6 +50,7 @@ import java.time.ZoneOffset
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Date
+import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
 import kotlin.math.abs
@@ -84,10 +85,11 @@ object IcsCodec {
         "RECURRENCE-ID",
     )
 
-    private val DATE_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyyMMdd")
-    private val LOCAL_DATETIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss")
+    private val DATE_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyyMMdd", Locale.ROOT)
+    private val LOCAL_DATETIME_FORMATTER: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss", Locale.ROOT)
     private val UTC_DATETIME_FORMATTER: DateTimeFormatter =
-        DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'").withZone(ZoneOffset.UTC)
+        DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'", Locale.ROOT).withZone(ZoneOffset.UTC)
 
     private val STRICT_VALARM_PROPS = setOf(
         "TRIGGER",
@@ -157,8 +159,14 @@ object IcsCodec {
             calendar.addTodo(modelToVTodo(task, tzInfo))
         }
         val unfolded = Biweekly.write(calendar).foldLines(false).go()
-        return foldIcsContent(unfolded)
+        // Biweekly prefixes global timezone IDs with "/". Restore the original IANA
+        // spelling only on temporal property parameters, leaving free text intact.
+        return foldIcsContent(globalTimezonePrefix.replace(unfolded, "$1"))
     }
+
+    private val globalTimezonePrefix = Regex(
+        """(?m)^((?:DTSTART|DUE|RECURRENCE-ID|EXDATE|RDATE)(?:;[^:\r\n]*)?;TZID=)/""",
+    )
 
     private fun stripLeadingUtf8Bom(icsContent: String): String {
         var idx = 0
@@ -843,7 +851,7 @@ object IcsCodec {
         if (!date.hasTime()) {
             val rc = date.rawComponents
             val dateText = if (rc != null) {
-                "%04d%02d%02d".format(rc.year, rc.month, rc.date)
+                String.format(Locale.ROOT, "%04d%02d%02d", rc.year, rc.month, rc.date)
             } else {
                 DATE_FORMATTER.format(instant.atZone(ZoneOffset.UTC).toLocalDate())
             }
@@ -858,7 +866,7 @@ object IcsCodec {
         if (tzInfo.isFloating(prop)) {
             val rc = date.rawComponents
             val localText = if (rc != null) {
-                "%04d%02d%02dT%02d%02d%02d".format(rc.year, rc.month, rc.date, rc.hour, rc.minute, rc.second)
+                String.format(Locale.ROOT, "%04d%02d%02dT%02d%02d%02d", rc.year, rc.month, rc.date, rc.hour, rc.minute, rc.second)
             } else {
                 LOCAL_DATETIME_FORMATTER.format(LocalDateTime.ofInstant(instant, ZoneOffset.UTC))
             }
@@ -875,7 +883,7 @@ object IcsCodec {
         if (!date.hasTime()) {
             val rc = date.rawComponents
             val dateText = if (rc != null) {
-                "%04d%02d%02d".format(rc.year, rc.month, rc.date)
+                String.format(Locale.ROOT, "%04d%02d%02d", rc.year, rc.month, rc.date)
             } else {
                 DATE_FORMATTER.format(icDateToInstant(date).atZone(ZoneOffset.UTC).toLocalDate())
             }
@@ -887,7 +895,7 @@ object IcsCodec {
         val rc = date.rawComponents
         if (tzId != null && !tzId.equals("UTC", ignoreCase = true) && !tzId.equals("Etc/UTC", ignoreCase = true)) {
             val localText = if (rc != null) {
-                "%04d%02d%02dT%02d%02d%02d".format(rc.year, rc.month, rc.date, rc.hour, rc.minute, rc.second)
+                String.format(Locale.ROOT, "%04d%02d%02dT%02d%02d%02d", rc.year, rc.month, rc.date, rc.hour, rc.minute, rc.second)
             } else {
                 val zone = runCatching { ZoneId.of(tzId) }.getOrDefault(ZoneOffset.UTC)
                 LOCAL_DATETIME_FORMATTER.format(LocalDateTime.ofInstant(icDateToInstant(date), zone))
@@ -896,7 +904,7 @@ object IcsCodec {
         }
         if (tzInfo.isFloating(prop)) {
             val localText = if (rc != null) {
-                "%04d%02d%02dT%02d%02d%02d".format(rc.year, rc.month, rc.date, rc.hour, rc.minute, rc.second)
+                String.format(Locale.ROOT, "%04d%02d%02dT%02d%02d%02d", rc.year, rc.month, rc.date, rc.hour, rc.minute, rc.second)
             } else {
                 LOCAL_DATETIME_FORMATTER.format(LocalDateTime.ofInstant(icDateToInstant(date), ZoneOffset.UTC))
             }
@@ -922,7 +930,7 @@ object IcsCodec {
                 val comps = DateTimeComponents(ldt.year, ldt.monthValue, ldt.dayOfMonth, ldt.hour, ldt.minute, ldt.second, false)
                 val instant = ldt.atZone(tz.toZoneId()).toInstant()
                 val prop = RecurrenceId(ICalDate(Date.from(instant), comps, true))
-                tzInfo.setTimezone(prop, TimezoneAssignment.download(tz, true))
+                tzInfo.setTimezone(prop, TimezoneAssignment(tz, tzId))
                 prop
             }
             rawRecId.startsWith("FLOATING:") -> {
@@ -963,7 +971,7 @@ object IcsCodec {
                 val zdt = instant.atZone(tz.toZoneId())
                 val comps = DateTimeComponents(zdt.year, zdt.monthValue, zdt.dayOfMonth, zdt.hour, zdt.minute, zdt.second, false)
                 setDate(ICalDate(Date.from(instant), comps, true))
-                tzInfo.setTimezone(prop, TimezoneAssignment.download(tz, true))
+                tzInfo.setTimezone(prop, TimezoneAssignment(tz, tzId))
             }
             descriptor.startsWith("FLOATING:") -> {
                 val ldt = LocalDateTime.parse(descriptor.removePrefix("FLOATING:"), LOCAL_DATETIME_FORMATTER)
@@ -995,8 +1003,9 @@ object IcsCodec {
         val groupKey = temporalGroupKey(spec, instant)
         when {
             groupKey.startsWith("TZID:") -> {
-                val tz = TimeZone.getTimeZone(groupKey.removePrefix("TZID:"))
-                tzInfo.setTimezone(prop, TimezoneAssignment.download(tz, true))
+                val tzId = groupKey.removePrefix("TZID:")
+                val tz = TimeZone.getTimeZone(tzId)
+                tzInfo.setTimezone(prop, TimezoneAssignment(tz, tzId))
             }
             groupKey == "FLOATING" -> tzInfo.setFloating(prop, true)
         }

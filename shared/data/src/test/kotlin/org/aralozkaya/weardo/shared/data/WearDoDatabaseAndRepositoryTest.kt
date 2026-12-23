@@ -1027,4 +1027,66 @@ class WearDoDatabaseAndRepositoryTest {
         assertThat(finalTask.syncState).isEqualTo(SyncState.SYNCED)
         assertThat(repository.getPendingOperations().filter { it.taskId == created.id }).isEmpty()
     }
+
+    @Test
+    fun acceptServerConflictResolution_rejectsCollisionWithDirtyDestinationTask_preservingBoth() =
+        runTest(testDispatcher) {
+            val colRemote = "https://cal.example.com/tasks/"
+            val localConflict = repository.upsertLocalTask(
+                TodoTask(
+                    id = "task-a-local",
+                    uid = "uid-shared",
+                    collectionId = "local",
+                    summary = "Task A local conflict",
+                    updatedAt = now,
+                ),
+            )
+            repository.markMutationConflict(localConflict.id, "Conflict")
+            val expectedSeqIds = repository.getPendingOperations()
+                .filter { it.taskId == localConflict.id }
+                .map { it.seqId }
+                .toSet()
+
+            val dirtyDest = repository.upsertLocalTask(
+                TodoTask(
+                    id = "task-b-remote",
+                    uid = "uid-shared",
+                    collectionId = colRemote,
+                    summary = "Task B dirty edit",
+                    reminders = listOf(
+                        TaskReminder(
+                            id = "rem-b-1",
+                            offsetMinutes = -10,
+                            relation = ReminderRelation.START,
+                            action = ReminderAction.DISPLAY,
+                        ),
+                    ),
+                    updatedAt = now,
+                ),
+            )
+
+            val accepted = repository.acceptServerConflictResolution(
+                taskId = localConflict.id,
+                expectedUpdatedAt = repository.getTask(localConflict.id)!!.updatedAt,
+                expectedMutationSeqIds = expectedSeqIds,
+                collectionId = colRemote,
+                remoteTask = localConflict.copy(
+                    collectionId = colRemote,
+                    summary = "Server version",
+                    etag = "\"v2\"",
+                    syncState = SyncState.SYNCED,
+                ),
+            )
+            assertThat(accepted).isFalse()
+
+            // Task B, its reminders, and its outbox MUST be completely intact
+            val preservedB = repository.getTask(dirtyDest.id)!!
+            assertThat(preservedB.summary).isEqualTo("Task B dirty edit")
+            assertThat(preservedB.reminders).hasSize(1)
+            assertThat(repository.getPendingOperations().any { it.taskId == dirtyDest.id }).isTrue()
+            // Task A retains its conflict and outbox
+            val preservedA = repository.getTask(localConflict.id)!!
+            assertThat(preservedA.syncState).isEqualTo(SyncState.CONFLICT)
+            assertThat(repository.getPendingOperations().any { it.taskId == localConflict.id }).isTrue()
+        }
 }
