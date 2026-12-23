@@ -6,13 +6,11 @@ import kotlinx.coroutines.sync.withLock
 import org.aralozkaya.weardo.shared.data.db.MutationOperation
 import org.aralozkaya.weardo.shared.data.repository.SettingsRepository
 import org.aralozkaya.weardo.shared.data.repository.TaskRepository
-import org.aralozkaya.weardo.shared.model.SyncMode
 import org.aralozkaya.weardo.shared.model.TaskFilter
 import org.aralozkaya.weardo.shared.model.isCompanionBridgeOnly
 import org.aralozkaya.weardo.shared.sync.SyncCoordinator
 import org.aralozkaya.weardo.shared.sync.SyncOutcome
 import org.aralozkaya.weardo.shared.sync.SyncTrigger
-import org.aralozkaya.weardo.shared.sync.WearDataLayerClient
 import org.aralozkaya.weardo.shared.sync.WearDataLayerCodec
 import org.aralozkaya.weardocompanion.feature.alerts.ReminderScheduler
 
@@ -20,7 +18,6 @@ class CompanionDataLayerSyncHandler(
     private val taskRepository: TaskRepository,
     private val settingsRepository: SettingsRepository,
     private val syncCoordinator: SyncCoordinator,
-    private val wearDataLayerClient: WearDataLayerClient,
     private val reminderScheduler: ReminderScheduler,
 ) {
     private val relayMutex = Mutex()
@@ -100,11 +97,6 @@ class CompanionDataLayerSyncHandler(
         return relayMutex.withLock {
             val outcome = syncCoordinator.syncNow(SyncTrigger.COMPANION_RELAY)
             val config = settingsRepository.getSyncConfig()
-            if (config.mode == SyncMode.LOCAL_ONLY && config.relayFallbackEnabled) {
-                val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
-                val directories = settingsRepository.observeDirectories().first()
-                wearDataLayerClient.publishTasksSnapshot(allTasks, directories)
-            }
             if (outcome is SyncOutcome.Success || outcome is SyncOutcome.PartialConflict) {
                 if (config.mode.isCompanionBridgeOnly()) {
                     reminderScheduler.syncSchedules(emptyList())

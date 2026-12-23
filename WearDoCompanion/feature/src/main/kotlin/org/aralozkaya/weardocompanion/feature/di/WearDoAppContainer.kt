@@ -207,7 +207,6 @@ class DefaultWearDoAppContainer(
             taskRepository = taskRepository,
             settingsRepository = settingsRepository,
             syncCoordinator = syncCoordinator,
-            wearDataLayerClient = wearDataLayerClient,
             reminderScheduler = reminderScheduler,
         )
     }

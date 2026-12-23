@@ -486,7 +486,9 @@ class SyncSetupViewModel(
                         syncCoordinator.schedulePeriodicSync(interval)
                         val outcome = syncCoordinator.syncNow(SyncTrigger.CONFIG_PUSH)
                         try {
-                            wearDataLayerClient.pushSyncConfig(newConfig)
+                            if (newConfig.mode != SyncMode.DIRECT_CALDAV && newConfig.relayFallbackEnabled) {
+                                wearDataLayerClient.pushSyncConfig(newConfig.copy(password = ""))
+                            }
                         } catch (t: Throwable) {
                             if (t is CancellationException) throw t
                         }
@@ -588,13 +590,17 @@ class SyncSetupViewModel(
                             periodicIntervalMinutes = state.periodicIntervalMinutes.coerceAtLeast(15),
                             relayFallbackEnabled = state.relayFallbackEnabled,
                         )
-                        val pushedConfig = wearDataLayerClient.pushSyncConfig(config)
+                        val pushedConfig = wearDataLayerClient.pushSyncConfig(config.copy(password = ""))
                         val tasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
-                        val dirs = settingsRepository.observeDirectories().first()
-                        val pushedSnapshot = wearDataLayerClient.publishTasksSnapshot(tasks, dirs)
+                        val localOnly = config.mode == SyncMode.LOCAL_ONLY
+                        val scopedTasks = tasks.filter { (it.collectionId == "local") == localOnly }
+                        val dirs = if (localOnly) emptyList() else settingsRepository.observeDirectories().first()
+                        val complete = if (localOnly) setOf("local") else
+                            (dirs.map { it.url } + scopedTasks.map { it.collectionId }).toSet() - "local"
+                        val pushedSnapshot = wearDataLayerClient.publishTasksSnapshot(scopedTasks, dirs, complete)
                         if (pushedConfig) {
                             pendingStatus = if (pushedSnapshot) {
-                                "Pushed sync configuration and ${tasks.size} task(s) to paired watch."
+                                "Pushed sync configuration and ${scopedTasks.size} task(s) to paired watch."
                             } else {
                                 "Pushed sync configuration to paired watch."
                             }

@@ -226,7 +226,7 @@ class SyncSetupAndSettingsViewModelTest {
         }
         assertThat(recordingCoordinator.scheduledIntervals).containsExactly(15)
         assertThat(recordingCoordinator.syncTriggers).isNotEmpty()
-        assertThat(container.fakeWearDataLayerClient.pushedConfigs).isNotEmpty()
+        assertThat(container.fakeWearDataLayerClient.pushedConfigs).isEmpty()
         assertThat(container.settingsRepository.getSyncConfig().periodicIntervalMinutes).isEqualTo(15)
     }
 
