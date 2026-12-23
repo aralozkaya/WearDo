@@ -783,6 +783,23 @@ class RoomTaskRepository(
                 ) {
                     return@withTransaction false
                 }
+                if (remoteTask != null) {
+                    val colliding = taskDao.getTaskByCollectionUidAndRecurrenceId(
+                        collectionId,
+                        remoteTask.uid,
+                        remoteTask.recurrenceId.orEmpty(),
+                    )
+                    if (colliding != null && colliding.task.id != taskId) {
+                        val collidingHasPending = colliding.task.syncState != SyncState.SYNCED ||
+                            outboxDao.getForTask(colliding.task.id).isNotEmpty()
+                        if (collidingHasPending) {
+                            // Preserve dirty destination task, its reminders, and its outbox.
+                            return@withTransaction false
+                        }
+                        outboxDao.deleteForTask(colliding.task.id)
+                        taskDao.deleteTaskById(colliding.task.id)
+                    }
+                }
                 outboxDao.deleteForTask(taskId)
                 if (remoteTask == null) {
                     taskDao.deleteTaskById(taskId)

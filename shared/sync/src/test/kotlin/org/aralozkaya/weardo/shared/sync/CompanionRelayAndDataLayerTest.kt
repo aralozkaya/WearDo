@@ -94,6 +94,7 @@ class CompanionRelayAndDataLayerTest {
             WearDataLayerCodec.encodeSyncConfig(configPayload),
         )
         assertThat(decodedConfig).isEqualTo(configPayload)
+        assertThat(decodedConfig.password).isEmpty()
 
         val requestPayload = WearSyncRequestPayload(
             trigger = SyncTrigger.COMPANION_RELAY,
@@ -200,7 +201,8 @@ class CompanionRelayAndDataLayerTest {
                 snapshot = WearTasksSnapshotPayload(
                     tasks = emptyList(),
                     directories = listOf(relayDir),
-                    generatedAtEpochMs = 2000L,
+                    completeCollectionIds = setOf(relayDir.url),
+                    generatedAtEpochMs = System.currentTimeMillis() + 5_000L,
                 ),
             )
             settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.COMPANION_RELAY) }
@@ -284,7 +286,8 @@ class CompanionRelayAndDataLayerTest {
             )
 
             val afterFirstSync = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
-            assertThat(afterFirstSync.map { it.uid }).containsExactly("uid-new-local", "uid-new-remote")
+            // A retained snapshot cannot confirm the deletion of the previously synced task.
+            assertThat(afterFirstSync.map { it.uid }).containsExactly("uid-old-synced", "uid-new-local", "uid-new-remote")
             assertThat(afterFirstSync.first { it.uid == "uid-new-local" }.syncState).isEqualTo(SyncState.PENDING_CREATE)
             assertThat(afterFirstSync.first { it.uid == "uid-new-local" }.collectionId).isEqualTo("local")
             assertThat(afterFirstSync.first { it.uid == "uid-new-remote" }.syncState).isEqualTo(SyncState.PENDING_CREATE)
@@ -307,7 +310,8 @@ class CompanionRelayAndDataLayerTest {
                     ),
                 ),
                 directories = listOf(remoteDir),
-                generatedAtEpochMs = 3000L,
+                completeCollectionIds = setOf(remoteDir.url),
+                generatedAtEpochMs = System.currentTimeMillis() + 5_000L,
             )
 
             val secondOutcome = coordinator.syncNow(SyncTrigger.COMPANION_RELAY)
@@ -396,6 +400,7 @@ class CompanionRelayAndDataLayerTest {
                     ),
                 ),
                 directories = listOf(remoteDir),
+                completeCollectionIds = setOf(remoteDir.url),
                 generatedAtEpochMs = System.currentTimeMillis() + 5_000L,
             )
 
@@ -684,7 +689,8 @@ class CompanionRelayAndDataLayerTest {
             fakeDataLayer.snapshot = WearTasksSnapshotPayload(
                 tasks = emptyList(),
                 directories = emptyList(),
-                generatedAtEpochMs = 3000L,
+                completeCollectionIds = setOf("local"),
+                generatedAtEpochMs = System.currentTimeMillis() + 5_000L,
             )
             coordinator.syncNow(SyncTrigger.COMPANION_RELAY)
             assertThat(taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()).isEmpty()
@@ -832,6 +838,7 @@ class CompanionRelayAndDataLayerTest {
             gatedDataLayer.snapshot = WearTasksSnapshotPayload(
                 tasks = emptyList(),
                 directories = listOf(remoteDir),
+                completeCollectionIds = setOf(remoteDir.url),
                 generatedAtEpochMs = System.currentTimeMillis() + 5_000L,
             )
             val outcome2 = coordinator.syncNow(SyncTrigger.COMPANION_RELAY)
@@ -929,6 +936,7 @@ class CompanionRelayAndDataLayerTest {
             gatedDataLayer.snapshot = WearTasksSnapshotPayload(
                 tasks = emptyList(),
                 directories = listOf(remoteDir),
+                completeCollectionIds = setOf(remoteDir.url),
                 generatedAtEpochMs = System.currentTimeMillis() + 5_000L,
             )
             coordinator.syncNow(SyncTrigger.COMPANION_RELAY)
@@ -985,6 +993,108 @@ class CompanionRelayAndDataLayerTest {
             assertThat(taskRepository.getPendingOperations().any { it.taskId == taskA.id }).isTrue()
             // Narrow snapshot omitting colB must NOT delete taskB
             assertThat(taskRepository.getTask(taskB.id)).isNotNull()
+        }
+
+    @Test
+    fun companionRelaySync_nonLocalSnapshotDoesNotPruneLocalTasks_andStaleReplayedSnapshotDoesNotPrune() =
+        runTest(testDispatcher) {
+            val colA = "https://dav.local/colA/"
+            val localSynced = TodoTask(
+                id = "loc-synced",
+                uid = "uid-loc-synced",
+                collectionId = "local",
+                summary = "Local synced task",
+                updatedAt = Instant.parse("2026-12-01T10:00:00Z"),
+            )
+            val remoteSynced = TodoTask(
+                id = "rem-synced",
+                uid = "uid-rem-synced",
+                collectionId = colA,
+                summary = "Remote synced task",
+                etag = "\"e-rem\"",
+                updatedAt = Instant.parse("2026-12-01T10:00:00Z"),
+            )
+            taskRepository.applyRemoteSyncResult("local", listOf(localSynced))
+            taskRepository.applyRemoteSyncResult(colA, listOf(remoteSynced))
+
+            val fakeDataLayer = FakeWearDataLayerClient(
+                nodes = listOf(WearNodeInfo("phone-1", "Pixel 9", isNearby = true)),
+                snapshot = WearTasksSnapshotPayload(
+                    tasks = listOf(remoteSynced),
+                    directories = listOf(CalDavDirectory(colA, "Col A", setOf("VTODO"), supportsVTodo = true)),
+                    generatedAtEpochMs = 5000L,
+                ),
+            )
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.COMPANION_RELAY) }
+            val coordinator = DefaultSyncCoordinator(
+                taskRepository = taskRepository,
+                settingsRepository = settingsRepository,
+                calDavClient = CalDavClient(ioDispatcher = testDispatcher),
+                wearDataLayerClient = fakeDataLayer,
+                ioDispatcher = testDispatcher,
+            )
+
+            // Non-local snapshot must NOT prune synced "local" tasks
+            coordinator.syncNow(SyncTrigger.COMPANION_RELAY)
+            assertThat(taskRepository.getTask("loc-synced")).isNotNull()
+            assertThat(taskRepository.getTask("rem-synced")).isNotNull()
+
+            // Older replayed snapshot (generatedAtEpochMs < 5000L) must NOT prune rem-synced
+            fakeDataLayer.snapshot = WearTasksSnapshotPayload(
+                tasks = emptyList(),
+                directories = listOf(CalDavDirectory(colA, "Col A", setOf("VTODO"), supportsVTodo = true)),
+                generatedAtEpochMs = 2000L,
+            )
+            coordinator.syncNow(SyncTrigger.COMPANION_RELAY)
+            assertThat(taskRepository.getTask("rem-synced")).isNotNull()
+        }
+
+    @Test
+    fun resolveConflictAcceptServerRelay_scopesToTaskCollectionAndDoesNotPruneLocalOnNonLocalSnapshot() =
+        runTest(testDispatcher) {
+            val colA = "https://dav.local/colA/"
+            val colB = "https://dav.local/colB/"
+            taskRepository.applyRemoteSyncResult(
+                "local",
+                listOf(TodoTask(id = "loc-keep", uid = "uid-loc-keep", collectionId = "local", summary = "Keep local")),
+            )
+            taskRepository.applyRemoteSyncResult(
+                colB,
+                listOf(TodoTask(id = "b-conflict", uid = "dup-uid", collectionId = colB, summary = "Old B", etag = "\"e-b1\"")),
+            )
+            taskRepository.upsertLocalTask(
+                TodoTask(id = "b-conflict", uid = "dup-uid", collectionId = colB, summary = "Local edit B", etag = "\"e-b1\""),
+            )
+            taskRepository.markMutationConflict("b-conflict", "412")
+
+            val fakeDataLayer = FakeWearDataLayerClient(
+                nodes = listOf(WearNodeInfo("phone-1", "Pixel 9", isNearby = true)),
+                snapshot = WearTasksSnapshotPayload(
+                    tasks = listOf(
+                        TodoTask(id = "a-srv", uid = "dup-uid", collectionId = colA, summary = "Server A", etag = "\"e-a\""),
+                        TodoTask(id = "b-srv", uid = "dup-uid", collectionId = colB, summary = "Server B", etag = "\"e-b2\""),
+                    ),
+                    directories = listOf(
+                        CalDavDirectory(colA, "Col A", setOf("VTODO"), supportsVTodo = true),
+                        CalDavDirectory(colB, "Col B", setOf("VTODO"), supportsVTodo = true),
+                    ),
+                    generatedAtEpochMs = 4000L,
+                ),
+            )
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.COMPANION_RELAY) }
+            val coordinator = DefaultSyncCoordinator(
+                taskRepository = taskRepository,
+                settingsRepository = settingsRepository,
+                calDavClient = CalDavClient(ioDispatcher = testDispatcher),
+                wearDataLayerClient = fakeDataLayer,
+                ioDispatcher = testDispatcher,
+            )
+
+            val outcome = coordinator.resolveConflictAcceptServer("b-conflict")
+            assertThat(outcome).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(taskRepository.getTask("b-conflict")?.collectionId).isEqualTo(colB)
+            assertThat(taskRepository.getTask("b-conflict")?.summary).isEqualTo("Server B")
+            assertThat(taskRepository.getTask("loc-keep")).isNotNull()
         }
 
     private class FakeWearDataLayerClient(

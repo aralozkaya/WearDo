@@ -25,6 +25,7 @@ import org.aralozkaya.weardo.shared.data.repository.SettingsRepository
 import org.aralozkaya.weardo.shared.data.repository.TaskRepository
 import org.aralozkaya.weardo.shared.model.CalDavCredentials
 import org.aralozkaya.weardo.shared.model.ErrorMessageFormatter
+import org.aralozkaya.weardo.shared.model.EtagUtils
 import org.aralozkaya.weardo.shared.model.SyncConfig
 import org.aralozkaya.weardo.shared.model.SyncMode
 import org.aralozkaya.weardo.shared.model.SyncState
@@ -45,6 +46,7 @@ class DefaultSyncCoordinator(
 ) : SyncCoordinator {
 
     private val syncMutex = Mutex()
+    private var lastAppliedRelaySnapshotEpochMs: Long = Long.MIN_VALUE
 
     override suspend fun <T> withSyncLock(block: suspend () -> T): T = syncMutex.withLock {
         block()
@@ -72,6 +74,11 @@ class DefaultSyncCoordinator(
     private suspend fun syncNowInternal(trigger: SyncTrigger): SyncOutcome {
         return try {
             val config = settingsRepository.getSyncConfig()
+            if (!enableOutboundRelay || !config.relayFallbackEnabled ||
+                config.mode == SyncMode.LOCAL_ONLY || config.mode == SyncMode.DIRECT_CALDAV
+            ) {
+                clearRetainedConfig()
+            }
             when (config.mode) {
                 SyncMode.LOCAL_ONLY -> SyncOutcome.Success(
                     syncedCollections = 0,
@@ -431,10 +438,33 @@ class DefaultSyncCoordinator(
             )
         }
 
-        val remoteEntry = fetched.tasksByCollectionId.entries.firstNotNullOfOrNull { (colId, tasks) ->
-            tasks.firstOrNull {
-                it.uid == task.uid && it.recurrenceId.orEmpty() == task.recurrenceId.orEmpty()
-            }?.let { colId to it }
+        val remoteEntry = if (task.collectionId != "local") {
+            val collectionMatches = fetched.tasksByCollectionId[task.collectionId]
+                .orEmpty()
+                .filter {
+                    it.uid == task.uid && it.recurrenceId.orEmpty() == task.recurrenceId.orEmpty()
+                }
+                .map { task.collectionId to it }
+            if (collectionMatches.size > 1) {
+                return SyncOutcome.Failure(
+                    reason = "Multiple server tasks matched this conflict in collection ${task.collectionId}.",
+                    retryable = false,
+                )
+            }
+            collectionMatches.singleOrNull()
+        } else {
+            val crossCollectionMatches = fetched.tasksByCollectionId.entries.flatMap { (colId, tasks) ->
+                tasks.filter {
+                    it.uid == task.uid && it.recurrenceId.orEmpty() == task.recurrenceId.orEmpty()
+                }.map { colId to it }
+            }
+            if (crossCollectionMatches.size > 1) {
+                return SyncOutcome.Failure(
+                    reason = "Task matched multiple DAVx5 collections; cannot accept server version unambiguously.",
+                    retryable = false,
+                )
+            }
+            crossCollectionMatches.singleOrNull()
         }
         val accepted = if (task.syncState == SyncState.CONFLICT) {
             taskRepository.acceptServerConflictResolution(
@@ -505,10 +535,11 @@ class DefaultSyncCoordinator(
             .filter { it.taskId == task.id }
             .map { it.seqId }
             .toSet()
+        val syncRequestedAtMs = System.currentTimeMillis()
         dataLayer.sendSyncRequest(
             WearSyncRequestPayload(
                 trigger = SyncTrigger.MANUAL_PULL_TO_REFRESH,
-                requestedAtEpochMs = System.currentTimeMillis(),
+                requestedAtEpochMs = syncRequestedAtMs,
             ),
         )
         val snapshot = dataLayer.readLatestTasksSnapshot()
@@ -517,8 +548,44 @@ class DefaultSyncCoordinator(
                 retryable = true,
             )
 
-        val remoteMatch = snapshot.tasks.firstOrNull {
-            it.uid == task.uid && it.recurrenceId.orEmpty() == task.recurrenceId.orEmpty()
+        val remoteMatch = if (task.collectionId != "local") {
+            val collectionMatches = snapshot.tasks.filter {
+                it.collectionId == task.collectionId &&
+                    it.uid == task.uid &&
+                    it.recurrenceId.orEmpty() == task.recurrenceId.orEmpty()
+            }
+            if (collectionMatches.size > 1) {
+                return SyncOutcome.Failure(
+                    reason = "Multiple relay tasks matched this conflict in collection ${task.collectionId}.",
+                    retryable = false,
+                )
+            }
+            collectionMatches.singleOrNull()
+        } else {
+            val nonLocalMatches = snapshot.tasks.filter {
+                it.collectionId.isNotBlank() &&
+                    it.collectionId != "local" &&
+                    it.uid == task.uid &&
+                    it.recurrenceId.orEmpty() == task.recurrenceId.orEmpty()
+            }
+            val localMatches = snapshot.tasks.filter {
+                it.collectionId.ifBlank { "local" } == "local" &&
+                    it.uid == task.uid &&
+                    it.recurrenceId.orEmpty() == task.recurrenceId.orEmpty()
+            }
+            val candidates = if (nonLocalMatches.isNotEmpty()) nonLocalMatches else localMatches
+            if (candidates.size > 1) {
+                return SyncOutcome.Failure(
+                    reason = "Task matched multiple collections in relay snapshot; cannot accept server version unambiguously.",
+                    retryable = false,
+                )
+            }
+            candidates.singleOrNull()
+        }
+        if (snapshot.generatedAtEpochMs < lastAppliedRelaySnapshotEpochMs ||
+            (remoteMatch == null && !snapshot.canConfirmAbsence(task.collectionId, syncRequestedAtMs))
+        ) {
+            return SyncOutcome.Failure("Waiting for a complete companion snapshot.", retryable = true)
         }
         val accepted = if (task.syncState == SyncState.CONFLICT) {
             taskRepository.acceptServerConflictResolution(
@@ -538,35 +605,7 @@ class DefaultSyncCoordinator(
                 retryable = true,
             )
         }
-        if (snapshot.directories.isNotEmpty()) {
-            settingsRepository.saveDirectories(snapshot.directories)
-        }
-        val existingLocalTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
-        val grouped = snapshot.tasks.groupBy { it.collectionId.ifBlank { "local" } }
-        // Only prune collections explicitly represented in the snapshot or its directory manifest.
-        val targetCollections = linkedSetOf<String>().apply {
-            addAll(grouped.keys)
-            addAll(snapshot.directories.map { it.url })
-        }.filterNot { it == "local" }
-        for (collectionId in targetCollections) {
-            taskRepository.applyRemoteSyncResult(
-                collectionId = collectionId,
-                remoteTasks = grouped[collectionId].orEmpty(),
-                deleteMissingSyncedTasks = true,
-            )
-        }
-        val snapshotLocalTasks = grouped["local"].orEmpty()
-        val hasSyncedLocalTasks = existingLocalTasks.any {
-            it.collectionId == "local" && it.syncState == SyncState.SYNCED
-        }
-        val isLocalOnlySnapshot = snapshot.directories.isEmpty() && targetCollections.isEmpty()
-        if (snapshotLocalTasks.isNotEmpty() || isLocalOnlySnapshot || hasSyncedLocalTasks) {
-            taskRepository.applyRemoteSyncResult(
-                collectionId = "local",
-                remoteTasks = snapshotLocalTasks,
-                deleteMissingSyncedTasks = true,
-            )
-        }
+        val targetCollections = applyRelaySnapshot(snapshot, syncRequestedAtMs)
         return SyncOutcome.Success(
             syncedCollections = targetCollections.size,
             pulledTasks = snapshot.tasks.size,
@@ -696,16 +735,17 @@ class DefaultSyncCoordinator(
                                 // Persist tombstone BEFORE awaiting remote cleanup so CancellationException
                                 // or process death cannot lose the pending delete.
                                 taskRepository.ensurePendingDeleteTombstone(tombstoneTask)
-                                if (normalizedNewEtag == null) {
-                                    // Server omitted ETag on PUT: do NOT issue an unconditional DELETE.
-                                    // Keep the tombstone queued so a later sync deletes safely with ETag.
+                                val strongNewEtag = EtagUtils.normalizeStrongEtag(normalizedNewEtag)
+                                if (strongNewEtag == null) {
+                                    // Server omitted ETag or returned a weak ETag on PUT: do NOT issue an unconditional DELETE.
+                                    // Keep the tombstone queued so a later sync validates the remote version and deletes safely with ETag.
                                     continue
                                 }
                                 var cleanupConflict = false
                                 try {
                                     calDavClient.deleteTask(
                                         taskUrl = resolvedHref,
-                                        etag = normalizedNewEtag,
+                                        etag = strongNewEtag,
                                         credentials = credentials,
                                         authorizedOrigin = serverHttpUrl,
                                     )
@@ -781,10 +821,19 @@ class DefaultSyncCoordinator(
                                     remoteHref = candidateHref,
                                 ),
                             )
+                            // A later REPORT cannot prove which version the original PUT wrote.
+                            val strongExpectedEtag = EtagUtils.normalizeStrongEtag(mutation.expectedEtag)
+                            if (strongExpectedEtag == null) {
+                                conflictCount++
+                                val reason = "Cannot safely delete the remote task without its original strong ETag."
+                                lastConflictMessage = reason
+                                taskRepository.markMutationConflict(mutation.taskId, reason)
+                                continue
+                            }
                             try {
                                 calDavClient.deleteTask(
                                     taskUrl = targetUrl,
-                                    etag = mutation.expectedEtag,
+                                    etag = strongExpectedEtag,
                                     credentials = credentials,
                                     authorizedOrigin = serverHttpUrl,
                                 )
@@ -984,12 +1033,28 @@ class DefaultSyncCoordinator(
                                 // cannot drop the pending delete.
                                 taskRepository.ensurePendingDeleteTombstone(tombstoneTask)
                                 try {
-                                    bridge.deleteTask(mutation.taskUid, resolvedCollectionId)
-                                    taskRepository.markMutationSynced(
-                                        taskId = mutation.taskId,
-                                        newEtag = null,
-                                        expectedOperation = MutationOperation.DELETE,
-                                    )
+                                    when (bridge.deleteTaskResult(mutation.taskUid, resolvedCollectionId)) {
+                                        DmfsDeleteResult.DELETED,
+                                        DmfsDeleteResult.ALREADY_ABSENT -> {
+                                            taskRepository.markMutationSynced(
+                                                taskId = mutation.taskId,
+                                                newEtag = null,
+                                                expectedOperation = MutationOperation.DELETE,
+                                            )
+                                        }
+                                        DmfsDeleteResult.FAILED -> {
+                                            val reason = "DAVx5 provider failed to delete cancelled task ${mutation.taskUid}."
+                                            val pendingDeleteSeqId = taskRepository.getPendingOperations()
+                                                .lastOrNull {
+                                                    it.taskId == mutation.taskId &&
+                                                        it.operation == MutationOperation.DELETE
+                                                }?.seqId
+                                            if (pendingDeleteSeqId != null) {
+                                                taskRepository.markMutationRetry(pendingDeleteSeqId, reason)
+                                            }
+                                            return SyncOutcome.Failure(reason = reason, retryable = true)
+                                        }
+                                    }
                                 } catch (ce: CancellationException) {
                                     throw ce
                                 } catch (_: SecurityException) {
@@ -1015,14 +1080,23 @@ class DefaultSyncCoordinator(
                         }
                     }
                     MutationOperation.DELETE -> {
-                        bridge.deleteTask(mutation.taskUid, mutation.collectionId)
-                        taskRepository.markMutationSynced(
-                            taskId = mutation.taskId,
-                            newEtag = null,
-                            expectedMutationSeqId = mutation.seqId,
-                            expectedOperation = mutation.operation,
-                        )
-                        pushedCount++
+                        when (bridge.deleteTaskResult(mutation.taskUid, mutation.collectionId)) {
+                            DmfsDeleteResult.DELETED,
+                            DmfsDeleteResult.ALREADY_ABSENT -> {
+                                taskRepository.markMutationSynced(
+                                    taskId = mutation.taskId,
+                                    newEtag = null,
+                                    expectedMutationSeqId = mutation.seqId,
+                                    expectedOperation = mutation.operation,
+                                )
+                                pushedCount++
+                            }
+                            DmfsDeleteResult.FAILED -> {
+                                val reason = "DAVx5 provider failed to delete task ${mutation.taskUid}."
+                                taskRepository.markMutationRetry(mutation.seqId, reason)
+                                return SyncOutcome.Failure(reason = reason, retryable = true)
+                            }
+                        }
                     }
                 }
             } catch (_: SecurityException) {
@@ -1179,8 +1253,8 @@ class DefaultSyncCoordinator(
                 retryable = true,
             )
 
-        if (snapshot.directories.isNotEmpty()) {
-            settingsRepository.saveDirectories(snapshot.directories)
+        if (snapshot.generatedAtEpochMs < lastAppliedRelaySnapshotEpochMs) {
+            return SyncOutcome.Failure("Companion snapshot is out of date.", retryable = true)
         }
 
         for ((mutation, effectivePayload) in deliveredMutations) {
@@ -1191,7 +1265,9 @@ class DefaultSyncCoordinator(
                         remote.uid == mutation.taskUid &&
                             (mutation.collectionId == "local" || remote.collectionId == mutation.collectionId)
                     }
-                    if (isFreshForDelete && !stillInSnapshot) {
+                    if (isFreshForDelete && !stillInSnapshot &&
+                        snapshot.canConfirmAbsence(mutation.collectionId, syncRequestedAtMs)
+                    ) {
                         taskRepository.markMutationSynced(
                             taskId = mutation.taskId,
                             newEtag = null,
@@ -1278,38 +1354,33 @@ class DefaultSyncCoordinator(
             }
         }
 
-        val existingLocalTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
-        val grouped = snapshot.tasks.groupBy { it.collectionId.ifBlank { "local" } }
-        // Only prune missing synced tasks in collections explicitly represented by this snapshot.
-        val targetCollections = linkedSetOf<String>().apply {
-            addAll(grouped.keys)
-            addAll(snapshot.directories.map { it.url })
-        }.filterNot { it == "local" }
-        for (collectionId in targetCollections) {
-            taskRepository.applyRemoteSyncResult(
-                collectionId = collectionId,
-                remoteTasks = grouped[collectionId].orEmpty(),
-                deleteMissingSyncedTasks = true,
-            )
-        }
-        val snapshotLocalTasks = grouped["local"].orEmpty()
-        val hasSyncedLocalTasks = existingLocalTasks.any {
-            it.collectionId == "local" && it.syncState == SyncState.SYNCED
-        }
-        val isLocalOnlySnapshot = snapshot.directories.isEmpty() && targetCollections.isEmpty()
-        if (snapshotLocalTasks.isNotEmpty() || isLocalOnlySnapshot || hasSyncedLocalTasks) {
-            taskRepository.applyRemoteSyncResult(
-                collectionId = "local",
-                remoteTasks = snapshotLocalTasks,
-                deleteMissingSyncedTasks = true,
-            )
-        }
-
+        val targetCollections = applyRelaySnapshot(snapshot, syncRequestedAtMs)
         return SyncOutcome.Success(
             syncedCollections = targetCollections.size,
             pulledTasks = snapshot.tasks.size,
             pushedMutations = pushedMutations,
         )
+    }
+
+    private fun WearTasksSnapshotPayload.canConfirmAbsence(collectionId: String, requestedAt: Long): Boolean =
+        collectionId in completeCollectionIds && generatedAtEpochMs >= requestedAt &&
+            generatedAtEpochMs > lastAppliedRelaySnapshotEpochMs
+
+    private suspend fun applyRelaySnapshot(snapshot: WearTasksSnapshotPayload, requestedAt: Long): Set<String> {
+        if (snapshot.directories.isNotEmpty()) {
+            settingsRepository.saveDirectories(snapshot.directories)
+        }
+        val grouped = snapshot.tasks.groupBy { it.collectionId.ifBlank { "local" } }
+        val collections = grouped.keys + snapshot.completeCollectionIds
+        for (collectionId in collections) {
+            taskRepository.applyRemoteSyncResult(
+                collectionId = collectionId,
+                remoteTasks = grouped[collectionId].orEmpty(),
+                deleteMissingSyncedTasks = snapshot.canConfirmAbsence(collectionId, requestedAt),
+            )
+        }
+        lastAppliedRelaySnapshotEpochMs = snapshot.generatedAtEpochMs
+        return (collections + snapshot.directories.map { it.url }) - "local"
     }
 
     private fun isSameOrigin(expected: HttpUrl, actual: HttpUrl): Boolean =
@@ -1336,12 +1407,26 @@ class DefaultSyncCoordinator(
         retryable = retryable,
     )
 
-    private suspend fun bestEffortRelaySnapshotAndConfig(config: SyncConfig) {
-        if (!enableOutboundRelay) return
+    private suspend fun clearRetainedConfig() {
         val dataLayer = wearDataLayerClient ?: return
-        if (!config.relayFallbackEnabled) return
+        try {
+            if (!dataLayer.clearSyncConfig()) {
+                Log.w("DefaultSyncCoordinator", "Could not clear retained sync config.")
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (ex: Exception) {
+            Log.w("DefaultSyncCoordinator", "Could not clear retained sync config.", ex)
+        }
+    }
+
+    private suspend fun bestEffortRelaySnapshotAndConfig(config: SyncConfig) {
+        if (!enableOutboundRelay || !config.relayFallbackEnabled) return
+        val dataLayer = wearDataLayerClient ?: return
         runCatching {
-            dataLayer.pushSyncConfig(config)
+            if (config.mode != SyncMode.DIRECT_CALDAV) {
+                dataLayer.pushSyncConfig(config.copy(password = ""))
+            }
             val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
             val directories = settingsRepository.observeDirectories().first()
             val published = dataLayer.publishTasksSnapshot(allTasks, directories)

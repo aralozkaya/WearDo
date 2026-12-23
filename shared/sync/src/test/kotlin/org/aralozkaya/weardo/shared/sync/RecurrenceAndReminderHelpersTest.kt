@@ -127,6 +127,19 @@ class RecurrenceAndReminderHelpersTest {
     }
 
     @Test
+    fun recurrenceRuleCodec_transitionFrequency_stripsOrphanBySetPos() {
+        val parsed = RecurrenceRuleCodec.parse("FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1;WKST=MO")!!
+        val toDaily = RecurrenceRuleCodec.transitionFrequency(parsed, RecurrenceFrequency.DAILY)
+        assertThat(toDaily.frequency).isEqualTo(RecurrenceFrequency.DAILY)
+        assertThat(toDaily.byDay).isEmpty()
+        assertThat(toDaily.extraParts).doesNotContainKey("BYSETPOS")
+        assertThat(toDaily.extraParts).containsEntry("WKST", "MO")
+        assertThat(RecurrenceRuleCodec.format(toDaily)).isEqualTo("FREQ=DAILY;WKST=MO")
+        assertThat(RecurrenceRuleCodec.format(toDaily.copy(extraParts = mapOf("BYSETPOS" to "-1"))))
+            .isEqualTo("FREQ=DAILY")
+    }
+
+    @Test
     fun taskSnapshotMatcher_detectsReminderMetadataChanges() {
         val base = TodoTask(
             id = "m1",

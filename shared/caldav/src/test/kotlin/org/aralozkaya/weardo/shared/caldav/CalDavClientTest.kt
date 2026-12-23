@@ -894,9 +894,10 @@ class CalDavClientTest {
     }
 
     @Test
-    fun upsertTask_weakEtag_omitsIfMatchAndIfNoneMatch_andPreservesWeakResponseEtag() = runTest(testDispatcher) {
+    fun upsertAndDeleteTask_weakEtag_rejectWithConflictWithoutSendingUnconditionalMutation() = runTest(testDispatcher) {
         val server = serverRule.server
         val collectionUrl = server.url("/dav/tasks/").toString()
+        val taskUrl = server.url("/dav/tasks/u-weak.ics").toString()
         val task = TodoTask(
             id = "u-weak",
             uid = "u-weak",
@@ -905,18 +906,29 @@ class CalDavClientTest {
             etag = "W/\"v1\"",
             updatedAt = Instant.parse("2026-12-03T10:00:00Z"),
         )
+
+        val putErr = runCatching { client.upsertTask(collectionUrl, task, creds) }.exceptionOrNull()
+        assertThat(putErr).isInstanceOf(CalDavConflictException::class.java)
+        assertThat((putErr as CalDavConflictException).currentEtag).isEqualTo("W/\"v1\"")
+
+        val delErr = runCatching { client.deleteTask(taskUrl, "W/\"v1\"", creds) }.exceptionOrNull()
+        assertThat(delErr).isInstanceOf(CalDavConflictException::class.java)
+        assertThat((delErr as CalDavConflictException).currentEtag).isEqualTo("W/\"v1\"")
+
+        // Neither PUT nor DELETE may be sent unconditionally when ETag is weak.
+        assertThat(server.requestCount).isEqualTo(0)
+
+        // Fresh create (no ETag) still works and preserves weak response ETag for storage.
         server.enqueue(
             MockResponse.Builder()
-                .code(200)
+                .code(201)
                 .addHeader("ETag", "W/\"v2\"")
                 .build(),
         )
-
-        val returned = client.upsertTask(collectionUrl, task, creds)
+        val returned = client.upsertTask(collectionUrl, task.copy(etag = null), creds)
         assertThat(returned).isEqualTo("W/\"v2\"")
         val req = server.takeRequest()
-        assertThat(req.headers["If-Match"]).isNull()
-        assertThat(req.headers["If-None-Match"]).isNull()
+        assertThat(req.headers["If-None-Match"]).isEqualTo("*")
     }
 
     @Test

@@ -661,4 +661,76 @@ class SettingsRepositoryTest {
             assertThat(repository.observeDirectories().first()).isEmpty()
             assertThat(repository.getSyncConfig().password).isEqualTo("pw-bob")
         }
+
+    @Test
+    fun updateSyncConfig_directoryDeleteFailure_doesNotRollbackCredentialsAndRetriesInvalidation() =
+        runTest(testDispatcher) {
+            val prefsStore = PreferenceDataStoreFactory.create(
+                scope = TestScope(testDispatcher),
+                produceFile = { File(tempFolder.newFolder(), "post_commit_invalidation.preferences_pb") },
+            )
+            val realDao = database.directoryDao()
+            var failDeleteAll = false
+            val flakyDao = object : org.aralozkaya.weardo.shared.data.db.DirectoryDao by realDao {
+                override suspend fun deleteAll() {
+                    if (failDeleteAll) {
+                        failDeleteAll = false
+                        throw IOException("Simulated directory cache delete failure")
+                    }
+                    realDao.deleteAll()
+                }
+            }
+            val repo = DataStoreSettingsRepository(
+                preferencesDataStore = prefsStore,
+                credentialStore = InMemoryCredentialStore(),
+                directoryDao = flakyDao,
+                ioDispatcher = testDispatcher,
+            )
+            repo.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = "https://server-a.example/dav",
+                    username = "alice",
+                    password = "pw-a",
+                )
+            }
+            repo.saveDirectories(
+                listOf(
+                    CalDavDirectory(
+                        url = "https://server-a.example/dav/tasks/",
+                        displayName = "A",
+                        supportedComponents = setOf("VTODO"),
+                        supportsVTodo = true,
+                    ),
+                ),
+            )
+            assertThat(repo.observeDirectories().first()).hasSize(1)
+
+            // Switching accounts fails post-commit directoryDao.deleteAll()
+            failDeleteAll = true
+            val err = runCatching {
+                repo.updateSyncConfig {
+                    it.copy(
+                        mode = SyncMode.DIRECT_CALDAV,
+                        serverUrl = "https://server-b.example/dav",
+                        username = "bob",
+                        password = "pw-b",
+                    )
+                }
+            }.exceptionOrNull()
+            assertThat(err).isInstanceOf(IOException::class.java)
+
+            // Credentials and prefs MUST stay consistent (new account intact, NOT rolled back to pw-a!)
+            val afterFailure = repo.getSyncConfig()
+            assertThat(afterFailure.serverUrl).isEqualTo("https://server-b.example/dav")
+            assertThat(afterFailure.username).isEqualTo("bob")
+            assertThat(afterFailure.password).isEqualTo("pw-b")
+            // Stale Account A directories MUST be hidden while invalidation is pending
+            assertThat(repo.observeDirectories().first()).isEmpty()
+
+            // Retrying updateSyncConfig completes directory invalidation cleanly
+            repo.updateSyncConfig { it.copy(periodicIntervalMinutes = 45) }
+            assertThat(realDao.getDirectories()).isEmpty()
+            assertThat(repo.observeDirectories().first()).isEmpty()
+        }
 }

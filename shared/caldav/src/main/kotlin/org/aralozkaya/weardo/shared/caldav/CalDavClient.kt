@@ -111,12 +111,17 @@ class CalDavClient(
         val headers = mutableMapOf<String, String>()
         val normalizedEtag = EtagUtils.normalizeEtag(task.etag)
         val strongEtag = EtagUtils.normalizeStrongEtag(task.etag)
+        if (normalizedEtag != null && strongEtag == null) {
+            throw CalDavConflictException(
+                statusCode = 412,
+                currentEtag = normalizedEtag,
+                message = "Weak ETag $normalizedEtag cannot enforce If-Match precondition while saving task ${task.uid}.",
+            )
+        }
         if (strongEtag != null) {
             headers["If-Match"] = strongEtag
-        } else if (normalizedEtag == null) {
-            // Only send If-None-Match: * on a true create with no prior ETag.
-            // If a weak ETag is stored, omit both If-Match and If-None-Match rather than
-            // fabricating a strong ETag or falsely asserting creation-only semantics.
+        } else {
+            // True create with no prior ETag.
             headers["If-None-Match"] = "*"
         }
 
@@ -174,7 +179,15 @@ class CalDavClient(
         val trustedOrigin = authorizedOrigin ?: targetUrl
 
         val headers = mutableMapOf<String, String>()
+        val normalizedEtag = EtagUtils.normalizeEtag(etag)
         val strongEtag = EtagUtils.normalizeStrongEtag(etag)
+        if (normalizedEtag != null && strongEtag == null) {
+            throw CalDavConflictException(
+                statusCode = 412,
+                currentEtag = normalizedEtag,
+                message = "Weak ETag $normalizedEtag cannot enforce If-Match precondition while deleting $taskUrl.",
+            )
+        }
         if (strongEtag != null) {
             headers["If-Match"] = strongEtag
         }

@@ -50,7 +50,7 @@ data class WearSyncConfigPayload(
                 mode = config.mode,
                 serverUrl = config.serverUrl,
                 username = config.username,
-                password = config.password,
+                password = "",
                 selectedCollectionUrls = config.selectedCollectionUrls,
                 periodicIntervalMinutes = config.periodicIntervalMinutes,
                 periodicSyncEnabled = config.periodicSyncEnabled,
@@ -72,6 +72,8 @@ data class WearTasksSnapshotPayload(
     val tasks: List<TodoTask>,
     val directories: List<CalDavDirectory> = emptyList(),
     val generatedAtEpochMs: Long,
+    // Legacy snapshots do not establish which collections are complete.
+    val completeCollectionIds: Set<String> = emptySet(),
 )
 
 @Serializable
@@ -95,6 +97,7 @@ interface WearDataLayerClient {
     suspend fun isWatchAppInstalled(): Boolean
     suspend fun getConnectedNodes(): List<WearNodeInfo>
     suspend fun pushSyncConfig(config: SyncConfig): Boolean
+    suspend fun clearSyncConfig(): Boolean = true
     suspend fun readLatestSyncConfig(): SyncConfig?
     suspend fun publishTasksSnapshot(tasks: List<TodoTask>, directories: List<CalDavDirectory>): Boolean
     suspend fun readLatestTasksSnapshot(): WearTasksSnapshotPayload?
@@ -157,6 +160,16 @@ class PlayServicesWearDataLayerClient(
         }
     }
 
+    override suspend fun clearSyncConfig(): Boolean = withContext(ioDispatcher) {
+        runSafeDataLayer(defaultValue = false) {
+            val localId = Wearable.getNodeClient(appContext).localNode.await().id
+            Wearable.getDataClient(appContext)
+                .deleteDataItems(Uri.parse("wear://$localId${WearDataLayerContract.PATH_SYNC_CONFIG}"))
+                .await()
+            true
+        }
+    }
+
     override suspend fun readLatestSyncConfig(): SyncConfig? = withContext(ioDispatcher) {
         runSafeDataLayer(defaultValue = null) {
             val raw = readJsonDataItem(WearDataLayerContract.PATH_SYNC_CONFIG) ?: return@runSafeDataLayer null
@@ -174,6 +187,8 @@ class PlayServicesWearDataLayerClient(
                 tasks = tasks,
                 directories = directories,
                 generatedAtEpochMs = now,
+                completeCollectionIds = tasks.mapTo(mutableSetOf()) { it.collectionId.ifBlank { "local" } } +
+                    directories.map { it.url },
             )
             val jsonString = WearDataLayerCodec.encodeTasksSnapshot(payload)
             putJsonDataItem(WearDataLayerContract.PATH_TASKS_SNAPSHOT, jsonString, now)
@@ -183,7 +198,8 @@ class PlayServicesWearDataLayerClient(
 
     override suspend fun readLatestTasksSnapshot(): WearTasksSnapshotPayload? = withContext(ioDispatcher) {
         runSafeDataLayer(defaultValue = null) {
-            val raw = readJsonDataItem(WearDataLayerContract.PATH_TASKS_SNAPSHOT) ?: return@runSafeDataLayer null
+            val peer = getConnectedNodes().singleOrNull() ?: return@runSafeDataLayer null
+            val raw = readJsonDataItem(WearDataLayerContract.PATH_TASKS_SNAPSHOT, peer.id) ?: return@runSafeDataLayer null
             WearDataLayerCodec.decodeTasksSnapshot(raw)
         }
     }
@@ -218,9 +234,9 @@ class PlayServicesWearDataLayerClient(
         Wearable.getDataClient(appContext).putDataItem(request).await()
     }
 
-    private suspend fun readJsonDataItem(path: String): String? {
+    private suspend fun readJsonDataItem(path: String, nodeId: String = "*"): String? {
         val buffer = Wearable.getDataClient(appContext)
-            .getDataItems(Uri.parse("wear://*$path"))
+            .getDataItems(Uri.parse("wear://$nodeId$path"))
             .await()
         var latestTimestamp = Long.MIN_VALUE
         var latestJson: String? = null

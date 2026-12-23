@@ -125,6 +125,12 @@ data class DmfsUpsertResult(
     val collectionId: String,
 )
 
+enum class DmfsDeleteResult {
+    DELETED,
+    ALREADY_ABSENT,
+    FAILED,
+}
+
 interface DmfsTasksBridge {
     suspend fun checkAvailability(): DmfsAvailability
     suspend fun fetchAllTasks(): DmfsFetchResult
@@ -138,6 +144,8 @@ interface DmfsTasksBridge {
         return DmfsUpsertResult(rowId = rowId, collectionId = targetCollectionId)
     }
     suspend fun deleteTask(taskUid: String, collectionId: String): Boolean
+    suspend fun deleteTaskResult(taskUid: String, collectionId: String): DmfsDeleteResult =
+        if (deleteTask(taskUid, collectionId)) DmfsDeleteResult.DELETED else DmfsDeleteResult.FAILED
     suspend fun resolveTargetCollectionId(collectionId: String): String? = null
 }
 
@@ -177,7 +185,7 @@ class ContentResolverDmfsTasksBridge(
         val uidByRowId = mutableMapOf<Long, String>()
         val rawTasks = mutableListOf<RawDmfsTaskRow>()
 
-        resolver.query(DmfsTasksContract.TASKS_URI, null, null, null, null)?.use { cursor ->
+        checkNotNull(resolver.query(DmfsTasksContract.TASKS_URI, null, null, null, null)).use { cursor ->
             while (cursor.moveToNext()) {
                 val deleted = cursor.getIntOrNull(DmfsTasksContract.Tasks.DELETED) ?: 0
                 if (deleted != 0) continue
@@ -334,13 +342,25 @@ class ContentResolverDmfsTasksBridge(
         DmfsUpsertResult(rowId = rowId.toString(), collectionId = resolvedCollectionId)
     }
 
-    override suspend fun deleteTask(taskUid: String, collectionId: String): Boolean = withContext(ioDispatcher) {
-        val targetListId = collectionId.removePrefix(COLLECTION_PREFIX).toLongOrNull()
-        val rowId = findTaskRowIdByUid(taskUid, targetListId) ?: return@withContext false
-        deleteRelatedPropertiesAndAlarms(rowId)
-        val itemUri = ContentUris.withAppendedId(DmfsTasksContract.TASKS_URI, rowId)
-        resolver.delete(itemUri, null, null) > 0
-    }
+    override suspend fun deleteTask(taskUid: String, collectionId: String): Boolean =
+        deleteTaskResult(taskUid, collectionId) == DmfsDeleteResult.DELETED
+
+    override suspend fun deleteTaskResult(taskUid: String, collectionId: String): DmfsDeleteResult =
+        withContext(ioDispatcher) {
+            val targetListId = collectionId.removePrefix(COLLECTION_PREFIX).toLongOrNull()
+            val rowId = findTaskRowIdByUid(taskUid, targetListId)
+                ?: return@withContext DmfsDeleteResult.ALREADY_ABSENT
+            deleteRelatedPropertiesAndAlarms(rowId)
+            val itemUri = ContentUris.withAppendedId(DmfsTasksContract.TASKS_URI, rowId)
+            val deletedRows = resolver.delete(itemUri, null, null)
+            if (deletedRows > 0) {
+                DmfsDeleteResult.DELETED
+            } else if (findTaskRowIdByUid(taskUid, targetListId) == null) {
+                DmfsDeleteResult.ALREADY_ABSENT
+            } else {
+                DmfsDeleteResult.FAILED
+            }
+        }
 
     override suspend fun resolveTargetCollectionId(collectionId: String): String? = withContext(ioDispatcher) {
         resolveTargetListId(collectionId)?.let(::collectionIdForList)
@@ -481,7 +501,7 @@ class ContentResolverDmfsTasksBridge(
     }
 
     private fun findTaskRowIdByUid(uid: String, listId: Long? = null): Long? {
-        resolver.query(DmfsTasksContract.TASKS_URI, null, null, null, null)?.use { cursor ->
+        checkNotNull(resolver.query(DmfsTasksContract.TASKS_URI, null, null, null, null)).use { cursor ->
             while (cursor.moveToNext()) {
                 val deleted = cursor.getIntOrNull(DmfsTasksContract.Tasks.DELETED) ?: 0
                 if (deleted != 0) continue
@@ -566,27 +586,33 @@ class ContentResolverDmfsTasksBridge(
         resolver.query(DmfsTasksContract.PROPERTIES_URI, null, null, null, null)?.use { cursor ->
             while (cursor.moveToNext()) {
                 val mimetype = cursor.getStringOrNull(DmfsTasksContract.Properties.MIMETYPE)
-                if (cursor.getLongOrNull(DmfsTasksContract.Properties.TASK_ID) == taskRowId &&
-                    mimetype in OWNED_PROPERTY_MIMETYPES
+                if (cursor.getLongOrNull(DmfsTasksContract.Properties.TASK_ID) != taskRowId ||
+                    mimetype !in OWNED_PROPERTY_MIMETYPES
                 ) {
-                    cursor.getLongOrNull(DmfsTasksContract.Properties.ID)?.let { propIds += it }
+                    continue
                 }
+                if (mimetype == DmfsTasksContract.Properties.MIMETYPE_RELATION) {
+                    val relType = cursor.getStringOrNull(DmfsTasksContract.Properties.DATA2)
+                    val isRepresentedParent = relType.isNullOrBlank() ||
+                        relType.equals("PARENT", ignoreCase = true) ||
+                        relType == "0"
+                    if (!isRepresentedParent) {
+                        // Preserve CHILD, SIBLING, and other relation subtypes that this bridge does not represent.
+                        continue
+                    }
+                }
+                cursor.getLongOrNull(DmfsTasksContract.Properties.ID)?.let { propIds += it }
             }
         }
         for (id in propIds) {
             resolver.delete(ContentUris.withAppendedId(DmfsTasksContract.PROPERTIES_URI, id), null, null)
         }
-        val alarmIds = mutableListOf<Long>()
-        resolver.query(DmfsTasksContract.ALARMS_URI, null, null, null, null)?.use { cursor ->
-            while (cursor.moveToNext()) {
-                if (cursor.getLongOrNull(DmfsTasksContract.Alarms.TASK_ID) == taskRowId) {
-                    cursor.getLongOrNull(DmfsTasksContract.Alarms.ID)?.let { alarmIds += it }
-                }
-            }
-        }
-        for (id in alarmIds) {
-            resolver.delete(ContentUris.withAppendedId(DmfsTasksContract.ALARMS_URI, id), null, null)
-        }
+        // Delete alarm rows by selection because OpenTasks 1.4.2 does not support query() on /alarms.
+        resolver.delete(
+            DmfsTasksContract.ALARMS_URI,
+            "${DmfsTasksContract.Alarms.TASK_ID} = ?",
+            arrayOf(taskRowId.toString()),
+        )
     }
 
     private data class RawDmfsTaskRow(
