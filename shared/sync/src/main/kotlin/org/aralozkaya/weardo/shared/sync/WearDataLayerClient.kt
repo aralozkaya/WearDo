@@ -50,7 +50,7 @@ data class WearSyncConfigPayload(
                 mode = config.mode,
                 serverUrl = config.serverUrl,
                 username = config.username,
-                password = config.password,
+                password = "",
                 selectedCollectionUrls = config.selectedCollectionUrls,
                 periodicIntervalMinutes = config.periodicIntervalMinutes,
                 periodicSyncEnabled = config.periodicSyncEnabled,
@@ -72,6 +72,8 @@ data class WearTasksSnapshotPayload(
     val tasks: List<TodoTask>,
     val directories: List<CalDavDirectory> = emptyList(),
     val generatedAtEpochMs: Long,
+    // Legacy snapshots do not establish which collections are complete.
+    val completeCollectionIds: Set<String> = emptySet(),
 )
 
 @Serializable
@@ -95,11 +97,12 @@ interface WearDataLayerClient {
     suspend fun isWatchAppInstalled(): Boolean
     suspend fun getConnectedNodes(): List<WearNodeInfo>
     suspend fun pushSyncConfig(config: SyncConfig): Boolean
+    suspend fun clearSyncConfig(): Boolean = true
     suspend fun readLatestSyncConfig(): SyncConfig?
-    suspend fun publishTasksSnapshot(tasks: List<TodoTask>, directories: List<CalDavDirectory>): Boolean
-    suspend fun readLatestTasksSnapshot(): WearTasksSnapshotPayload?
-    suspend fun sendSyncRequest(request: WearSyncRequestPayload): Int
-    suspend fun sendTaskMutation(mutation: WearTaskMutationPayload): Int
+    suspend fun publishTasksSnapshot(tasks: List<TodoTask>, directories: List<CalDavDirectory>, completeCollectionIds: Set<String>): Boolean
+    suspend fun readLatestTasksSnapshot(nodeId: String): WearTasksSnapshotPayload?
+    suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int
+    suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int
 }
 
 object WearDataLayerCodec {
@@ -157,6 +160,16 @@ class PlayServicesWearDataLayerClient(
         }
     }
 
+    override suspend fun clearSyncConfig(): Boolean = withContext(ioDispatcher) {
+        runSafeDataLayer(defaultValue = false) {
+            val localId = Wearable.getNodeClient(appContext).localNode.await().id
+            Wearable.getDataClient(appContext)
+                .deleteDataItems(Uri.parse("wear://$localId${WearDataLayerContract.PATH_SYNC_CONFIG}"))
+                .await()
+            true
+        }
+    }
+
     override suspend fun readLatestSyncConfig(): SyncConfig? = withContext(ioDispatcher) {
         runSafeDataLayer(defaultValue = null) {
             val raw = readJsonDataItem(WearDataLayerContract.PATH_SYNC_CONFIG) ?: return@runSafeDataLayer null
@@ -167,6 +180,7 @@ class PlayServicesWearDataLayerClient(
     override suspend fun publishTasksSnapshot(
         tasks: List<TodoTask>,
         directories: List<CalDavDirectory>,
+        completeCollectionIds: Set<String>,
     ): Boolean = withContext(ioDispatcher) {
         runSafeDataLayer(defaultValue = false) {
             val now = System.currentTimeMillis()
@@ -174,6 +188,7 @@ class PlayServicesWearDataLayerClient(
                 tasks = tasks,
                 directories = directories,
                 generatedAtEpochMs = now,
+                completeCollectionIds = completeCollectionIds,
             )
             val jsonString = WearDataLayerCodec.encodeTasksSnapshot(payload)
             putJsonDataItem(WearDataLayerContract.PATH_TASKS_SNAPSHOT, jsonString, now)
@@ -181,24 +196,24 @@ class PlayServicesWearDataLayerClient(
         }
     }
 
-    override suspend fun readLatestTasksSnapshot(): WearTasksSnapshotPayload? = withContext(ioDispatcher) {
+    override suspend fun readLatestTasksSnapshot(nodeId: String): WearTasksSnapshotPayload? = withContext(ioDispatcher) {
         runSafeDataLayer(defaultValue = null) {
-            val raw = readJsonDataItem(WearDataLayerContract.PATH_TASKS_SNAPSHOT) ?: return@runSafeDataLayer null
+            val raw = readJsonDataItem(WearDataLayerContract.PATH_TASKS_SNAPSHOT, nodeId) ?: return@runSafeDataLayer null
             WearDataLayerCodec.decodeTasksSnapshot(raw)
         }
     }
 
-    override suspend fun sendSyncRequest(request: WearSyncRequestPayload): Int = withContext(ioDispatcher) {
+    override suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int = withContext(ioDispatcher) {
         runSafeDataLayer(defaultValue = 0) {
             val bytes = WearDataLayerCodec.encodeSyncRequest(request).toByteArray(StandardCharsets.UTF_8)
-            sendMessageToAllConnectedNodes(WearDataLayerContract.PATH_SYNC_REQUEST, bytes)
+            sendMessage(nodeId, WearDataLayerContract.PATH_SYNC_REQUEST, bytes)
         }
     }
 
-    override suspend fun sendTaskMutation(mutation: WearTaskMutationPayload): Int = withContext(ioDispatcher) {
+    override suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int = withContext(ioDispatcher) {
         runSafeDataLayer(defaultValue = 0) {
             val bytes = WearDataLayerCodec.encodeTaskMutation(mutation).toByteArray(StandardCharsets.UTF_8)
-            sendMessageToAllConnectedNodes(WearDataLayerContract.PATH_TASK_MUTATION, bytes)
+            sendMessage(nodeId, WearDataLayerContract.PATH_TASK_MUTATION, bytes)
         }
     }
 
@@ -218,9 +233,9 @@ class PlayServicesWearDataLayerClient(
         Wearable.getDataClient(appContext).putDataItem(request).await()
     }
 
-    private suspend fun readJsonDataItem(path: String): String? {
+    private suspend fun readJsonDataItem(path: String, nodeId: String = "*"): String? {
         val buffer = Wearable.getDataClient(appContext)
-            .getDataItems(Uri.parse("wear://*$path"))
+            .getDataItems(Uri.parse("wear://$nodeId$path"))
             .await()
         var latestTimestamp = Long.MIN_VALUE
         var latestJson: String? = null
@@ -245,21 +260,9 @@ class PlayServicesWearDataLayerClient(
         return fdResult.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
     }
 
-    private suspend fun sendMessageToAllConnectedNodes(path: String, bytes: ByteArray): Int {
-        val nodes = Wearable.getNodeClient(appContext).connectedNodes.await()
-        val messageClient = Wearable.getMessageClient(appContext)
-        var delivered = 0
-        for (node in nodes) {
-            try {
-                messageClient.sendMessage(node.id, path, bytes).await()
-                delivered++
-            } catch (ex: CancellationException) {
-                throw ex
-            } catch (_: Exception) {
-                // Skip unreachable node and continue delivering to remaining nodes.
-            }
-        }
-        return delivered
+    private suspend fun sendMessage(nodeId: String, path: String, bytes: ByteArray): Int {
+        Wearable.getMessageClient(appContext).sendMessage(nodeId, path, bytes).await()
+        return 1
     }
 
     private inline fun <T> runSafeDataLayer(defaultValue: T, block: () -> T): T {

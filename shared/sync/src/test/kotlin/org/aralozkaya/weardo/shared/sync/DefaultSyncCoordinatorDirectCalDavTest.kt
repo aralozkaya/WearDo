@@ -673,6 +673,14 @@ class DefaultSyncCoordinatorDirectCalDavTest {
 
             repeat(2) { server.takeRequest() }
 
+            assertThat(taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()).isEmpty()
+            val unversioned = reportV2Body.replace("""<D:getetag>"etag-2"</D:getetag>""", "")
+            server.enqueue(MockResponse.Builder().code(207).body(unversioned).build())
+            val unsafe = coordinator.resolveConflictKeepLocal("del-c")
+            assertThat(unsafe).isInstanceOf(SyncOutcome.Failure::class.java)
+            assertThat(server.takeRequest().method).isEqualTo("REPORT")
+            assertThat(taskRepository.getPendingOperations().single().operation).isEqualTo(MutationOperation.DELETE)
+
             // Resolve conflict keeping local deletion: REPORT -> DELETE (204) -> REPORT (empty)
             server.enqueue(MockResponse.Builder().code(207).body(reportV2Body).build())
             server.enqueue(MockResponse.Builder().code(204).build())
@@ -1428,6 +1436,34 @@ class DefaultSyncCoordinatorDirectCalDavTest {
         }
 
     @Test
+    fun directCalDav_deferredDeleteWithoutOriginalValidator_keepsConflictWithoutSendingDelete() =
+        runTest(testDispatcher) {
+            val server = serverRule.server
+            val collection = server.url("/dav/tasks/").toString()
+            settingsRepository.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = server.url("/dav/").toString(),
+                    username = "alice",
+                    password = "secret",
+                    selectedCollectionUrls = listOf(collection),
+                )
+            }
+            taskRepository.ensurePendingDeleteTombstone(
+                TodoTask(id = "deferred", uid = "deferred", collectionId = collection, summary = "Deleted during PUT"),
+            )
+            server.enqueue(MockResponse.Builder().code(207).body("""<D:multistatus xmlns:D="DAV:"/>""").build())
+            server.enqueue(MockResponse.Builder().code(500).build())
+
+            val outcome = coordinator.syncNow(SyncTrigger.PERIODIC)
+            assertThat(outcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            assertThat(server.requestCount).isEqualTo(1)
+            assertThat(server.takeRequest().method).isEqualTo("REPORT")
+            assertThat(taskRepository.getTask("deferred")?.syncState).isEqualTo(SyncState.CONFLICT)
+            assertThat(taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()).isEmpty()
+        }
+
+    @Test
     fun directCalDav_pendingCreateDeletedDuringPut_cleanupDelete500OnSync1_retriesAndDeletesOnSync2() =
         runBlocking {
             val server = serverRule.server
@@ -1620,23 +1656,28 @@ class DefaultSyncCoordinatorDirectCalDavTest {
                 )
             }
 
+            var clearedConfigs = 0
             var pushedConfigs = 0
             var publishedSnapshots = 0
             val spyDataLayer = object : WearDataLayerClient {
                 override suspend fun isWatchAppInstalled(): Boolean = true
                 override suspend fun getConnectedNodes(): List<WearNodeInfo> = emptyList()
+                override suspend fun clearSyncConfig(): Boolean {
+                    clearedConfigs++
+                    return true
+                }
                 override suspend fun pushSyncConfig(config: SyncConfig): Boolean {
                     pushedConfigs++
                     return true
                 }
                 override suspend fun readLatestSyncConfig(): SyncConfig? = null
-                override suspend fun publishTasksSnapshot(tasks: List<TodoTask>, directories: List<CalDavDirectory>): Boolean {
+                override suspend fun publishTasksSnapshot(tasks: List<TodoTask>, directories: List<CalDavDirectory>, completeCollectionIds: Set<String>): Boolean {
                     publishedSnapshots++
                     return true
                 }
-                override suspend fun readLatestTasksSnapshot(): WearTasksSnapshotPayload? = null
-                override suspend fun sendSyncRequest(request: WearSyncRequestPayload): Int = 0
-                override suspend fun sendTaskMutation(mutation: WearTaskMutationPayload): Int = 0
+                override suspend fun readLatestTasksSnapshot(nodeId: String): WearTasksSnapshotPayload? = null
+                override suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int = 0
+                override suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int = 0
             }
 
             val emptyMultistatus = """<D:multistatus xmlns:D="DAV:"/>"""
@@ -1665,7 +1706,8 @@ class DefaultSyncCoordinatorDirectCalDavTest {
             )
             val phoneOutcome = phoneCoordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
             assertThat(phoneOutcome).isInstanceOf(SyncOutcome.Success::class.java)
-            assertThat(pushedConfigs).isEqualTo(1)
+            assertThat(pushedConfigs).isEqualTo(0)
+            assertThat(clearedConfigs).isEqualTo(2)
             assertThat(publishedSnapshots).isEqualTo(1)
         }
 

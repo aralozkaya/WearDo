@@ -118,12 +118,19 @@ data class DmfsTaskList(
 data class DmfsFetchResult(
     val taskLists: List<DmfsTaskList>,
     val tasksByCollectionId: Map<String, List<TodoTask>>,
+    val alarmsReadable: Boolean = true,
 )
 
 data class DmfsUpsertResult(
     val rowId: String,
     val collectionId: String,
 )
+
+enum class DmfsDeleteResult {
+    DELETED,
+    ALREADY_ABSENT,
+    FAILED,
+}
 
 interface DmfsTasksBridge {
     suspend fun checkAvailability(): DmfsAvailability
@@ -138,6 +145,8 @@ interface DmfsTasksBridge {
         return DmfsUpsertResult(rowId = rowId, collectionId = targetCollectionId)
     }
     suspend fun deleteTask(taskUid: String, collectionId: String): Boolean
+    suspend fun deleteTaskResult(taskUid: String, collectionId: String): DmfsDeleteResult =
+        if (deleteTask(taskUid, collectionId)) DmfsDeleteResult.DELETED else DmfsDeleteResult.FAILED
     suspend fun resolveTargetCollectionId(collectionId: String): String? = null
 }
 
@@ -177,7 +186,7 @@ class ContentResolverDmfsTasksBridge(
         val uidByRowId = mutableMapOf<Long, String>()
         val rawTasks = mutableListOf<RawDmfsTaskRow>()
 
-        resolver.query(DmfsTasksContract.TASKS_URI, null, null, null, null)?.use { cursor ->
+        checkNotNull(resolver.query(DmfsTasksContract.TASKS_URI, null, null, null, null)).use { cursor ->
             while (cursor.moveToNext()) {
                 val deleted = cursor.getIntOrNull(DmfsTasksContract.Tasks.DELETED) ?: 0
                 if (deleted != 0) continue
@@ -224,7 +233,16 @@ class ContentResolverDmfsTasksBridge(
             parentUidByTaskRowId = parentUidByTaskRowId,
             remindersByTaskRowId = remindersByTaskRowId,
         )
-        readAlarmsTable(remindersByTaskRowId, rawTasksByRowId)
+        val alarmsReadable = try {
+            readAlarmsTable(remindersByTaskRowId, rawTasksByRowId)
+            true
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (_: RuntimeException) {
+            // Discard partial results. Relative alarms came from the properties table.
+            remindersByTaskRowId.values.forEach { alarms -> alarms.removeAll { it.triggerAt != null } }
+            false
+        }
 
         val enabledLists = taskLists.filter { it.syncEnabled }
         val enabledListIds = enabledLists.map { it.id }.toSet()
@@ -267,6 +285,7 @@ class ContentResolverDmfsTasksBridge(
         DmfsFetchResult(
             taskLists = taskLists,
             tasksByCollectionId = tasksByCollectionId,
+            alarmsReadable = alarmsReadable,
         )
     }
 
@@ -274,6 +293,11 @@ class ContentResolverDmfsTasksBridge(
         upsertTaskWithCollection(task)?.rowId
 
     override suspend fun upsertTaskWithCollection(task: TodoTask): DmfsUpsertResult? = withContext(ioDispatcher) {
+        val absoluteTimes = task.reminders.mapNotNull { it.triggerAt?.toEpochMilli() }
+        if (absoluteTimes.isNotEmpty()) {
+            // Do not commit an unreadable absolute reminder or replace existing provider rows.
+            queryAlarms().use { it.count }
+        }
         val targetListId = resolveTargetListId(task.collectionId) ?: return@withContext null
         val resolvedCollectionId = collectionIdForList(targetListId)
         val existingRowId = findTaskRowIdByUid(task.uid, targetListId)
@@ -331,16 +355,41 @@ class ContentResolverDmfsTasksBridge(
         }
 
         replaceTaskPropertiesAndAlarms(rowId, task)
+        if (absoluteTimes.isNotEmpty()) {
+            val stored = mutableSetOf<Long>()
+            queryAlarms().use { cursor ->
+                while (cursor.moveToNext()) {
+                    if (cursor.getLongOrNull(DmfsTasksContract.Alarms.TASK_ID) == rowId) {
+                        cursor.getLongOrNull(DmfsTasksContract.Alarms.ALARM_TIME)?.let(stored::add)
+                    }
+                }
+            }
+            check(stored.containsAll(absoluteTimes)) { "DAVx5 did not store the absolute reminders." }
+        }
         DmfsUpsertResult(rowId = rowId.toString(), collectionId = resolvedCollectionId)
     }
 
-    override suspend fun deleteTask(taskUid: String, collectionId: String): Boolean = withContext(ioDispatcher) {
-        val targetListId = collectionId.removePrefix(COLLECTION_PREFIX).toLongOrNull()
-        val rowId = findTaskRowIdByUid(taskUid, targetListId) ?: return@withContext false
-        deleteRelatedPropertiesAndAlarms(rowId)
-        val itemUri = ContentUris.withAppendedId(DmfsTasksContract.TASKS_URI, rowId)
-        resolver.delete(itemUri, null, null) > 0
-    }
+    override suspend fun deleteTask(taskUid: String, collectionId: String): Boolean =
+        deleteTaskResult(taskUid, collectionId) == DmfsDeleteResult.DELETED
+
+    override suspend fun deleteTaskResult(taskUid: String, collectionId: String): DmfsDeleteResult =
+        withContext(ioDispatcher) {
+            val targetListId = collectionId.removePrefix(COLLECTION_PREFIX).toLongOrNull()
+                ?.takeIf { it > 0 && collectionIdForList(it) == collectionId }
+                ?: return@withContext DmfsDeleteResult.ALREADY_ABSENT
+            val rowId = findTaskRowIdByUid(taskUid, targetListId)
+                ?: return@withContext DmfsDeleteResult.ALREADY_ABSENT
+            // Let the provider own child cleanup. A rejected parent delete must leave metadata intact.
+            val itemUri = ContentUris.withAppendedId(DmfsTasksContract.TASKS_URI, rowId)
+            val deletedRows = resolver.delete(itemUri, null, null)
+            if (deletedRows > 0) {
+                DmfsDeleteResult.DELETED
+            } else if (findTaskRowIdByUid(taskUid, targetListId) == null) {
+                DmfsDeleteResult.ALREADY_ABSENT
+            } else {
+                DmfsDeleteResult.FAILED
+            }
+        }
 
     override suspend fun resolveTargetCollectionId(collectionId: String): String? = withContext(ioDispatcher) {
         resolveTargetListId(collectionId)?.let(::collectionIdForList)
@@ -419,51 +468,54 @@ class ContentResolverDmfsTasksBridge(
         }
     }
 
+    private fun queryAlarms() =
+        checkNotNull(resolver.query(DmfsTasksContract.ALARMS_URI, null, null, null, null)) {
+            "The task provider did not return an alarms cursor."
+        }
+
     private fun readAlarmsTable(
         remindersByTaskRowId: MutableMap<Long, MutableList<TaskReminder>>,
         rawTasksByRowId: Map<Long, RawDmfsTaskRow>,
     ) {
-        runCatching {
-            resolver.query(DmfsTasksContract.ALARMS_URI, null, null, null, null)?.use { cursor ->
-                while (cursor.moveToNext()) {
-                    val taskId = cursor.getLongOrNull(DmfsTasksContract.Alarms.TASK_ID) ?: continue
-                    val rawTask = rawTasksByRowId[taskId] ?: continue
-                    val alarmTime = cursor.getLongOrNull(DmfsTasksContract.Alarms.ALARM_TIME)
-                    val description = cursor.getStringOrNull(DmfsTasksContract.Alarms.DESCRIPTION)
-                    val actionInt = cursor.getIntOrNull(DmfsTasksContract.Alarms.ACTION) ?: 0
-                    val existing = remindersByTaskRowId.getOrPut(taskId) { mutableListOf() }
-                    val triggerAt = alarmTime?.takeIf { it > 0L }?.let(Instant::ofEpochMilli)
-                    if (triggerAt != null) {
-                        // Use NEEDS_ACTION in stubTask so ReminderTriggerCalculator computes relative
-                        // triggers for deduplication even when the underlying task is COMPLETED or CANCELLED.
-                        val stubTask = TodoTask(
-                            id = rawTask.uid,
-                            uid = rawTask.uid,
-                            collectionId = collectionIdForList(rawTask.listId),
-                            summary = rawTask.summary,
-                            status = TaskStatus.NEEDS_ACTION,
-                            dtStart = rawTask.dtStart,
-                            due = rawTask.due,
+        queryAlarms().use { cursor ->
+            while (cursor.moveToNext()) {
+                val taskId = cursor.getLongOrNull(DmfsTasksContract.Alarms.TASK_ID) ?: continue
+                val rawTask = rawTasksByRowId[taskId] ?: continue
+                val alarmTime = cursor.getLongOrNull(DmfsTasksContract.Alarms.ALARM_TIME)
+                val description = cursor.getStringOrNull(DmfsTasksContract.Alarms.DESCRIPTION)
+                val actionInt = cursor.getIntOrNull(DmfsTasksContract.Alarms.ACTION) ?: 0
+                val existing = remindersByTaskRowId.getOrPut(taskId) { mutableListOf() }
+                val triggerAt = alarmTime?.takeIf { it > 0L }?.let(Instant::ofEpochMilli)
+                if (triggerAt != null) {
+                    // Use NEEDS_ACTION in stubTask so ReminderTriggerCalculator computes relative
+                    // triggers for deduplication even when the underlying task is COMPLETED or CANCELLED.
+                    val stubTask = TodoTask(
+                        id = rawTask.uid,
+                        uid = rawTask.uid,
+                        collectionId = collectionIdForList(rawTask.listId),
+                        summary = rawTask.summary,
+                        status = TaskStatus.NEEDS_ACTION,
+                        dtStart = rawTask.dtStart,
+                        due = rawTask.due,
+                    )
+                    val alreadyCoveredByExisting = existing.any { rem ->
+                        rem.triggerAt == triggerAt ||
+                            (
+                                rem.triggerAt == null &&
+                                    ReminderTriggerCalculator.computeTriggerInstant(stubTask, rem) == triggerAt
+                                )
+                    }
+                    if (!alreadyCoveredByExisting) {
+                        existing.add(
+                            TaskReminder(
+                                id = "dmfs-$taskId-alarm-${existing.size}",
+                                offsetMinutes = 0,
+                                relation = ReminderRelation.START,
+                                action = alarmActionFromDmfs(actionInt),
+                                triggerAt = triggerAt,
+                                description = description,
+                            ),
                         )
-                        val alreadyCoveredByExisting = existing.any { rem ->
-                            rem.triggerAt == triggerAt ||
-                                (
-                                    rem.triggerAt == null &&
-                                        ReminderTriggerCalculator.computeTriggerInstant(stubTask, rem) == triggerAt
-                                    )
-                        }
-                        if (!alreadyCoveredByExisting) {
-                            existing.add(
-                                TaskReminder(
-                                    id = "dmfs-$taskId-alarm-${existing.size}",
-                                    offsetMinutes = 0,
-                                    relation = ReminderRelation.START,
-                                    action = alarmActionFromDmfs(actionInt),
-                                    triggerAt = triggerAt,
-                                    description = description,
-                                ),
-                            )
-                        }
                     }
                 }
             }
@@ -481,13 +533,13 @@ class ContentResolverDmfsTasksBridge(
     }
 
     private fun findTaskRowIdByUid(uid: String, listId: Long? = null): Long? {
-        resolver.query(DmfsTasksContract.TASKS_URI, null, null, null, null)?.use { cursor ->
+        checkNotNull(resolver.query(DmfsTasksContract.TASKS_URI, null, null, null, null)).use { cursor ->
             while (cursor.moveToNext()) {
                 val deleted = cursor.getIntOrNull(DmfsTasksContract.Tasks.DELETED) ?: 0
                 if (deleted != 0) continue
                 if (listId != null) {
                     val rowListId = cursor.getLongOrNull(DmfsTasksContract.Tasks.LIST_ID)
-                    if (rowListId != null && rowListId != listId) continue
+                    if (rowListId != listId) continue
                 }
                 val candidateUid = cursor.getStringOrNull(DmfsTasksContract.Tasks.UID)?.takeIf { it.isNotBlank() }
                     ?: cursor.getStringOrNull(DmfsTasksContract.Tasks.SYNC_ID)?.takeIf { it.isNotBlank() }
@@ -566,27 +618,33 @@ class ContentResolverDmfsTasksBridge(
         resolver.query(DmfsTasksContract.PROPERTIES_URI, null, null, null, null)?.use { cursor ->
             while (cursor.moveToNext()) {
                 val mimetype = cursor.getStringOrNull(DmfsTasksContract.Properties.MIMETYPE)
-                if (cursor.getLongOrNull(DmfsTasksContract.Properties.TASK_ID) == taskRowId &&
-                    mimetype in OWNED_PROPERTY_MIMETYPES
+                if (cursor.getLongOrNull(DmfsTasksContract.Properties.TASK_ID) != taskRowId ||
+                    mimetype !in OWNED_PROPERTY_MIMETYPES
                 ) {
-                    cursor.getLongOrNull(DmfsTasksContract.Properties.ID)?.let { propIds += it }
+                    continue
                 }
+                if (mimetype == DmfsTasksContract.Properties.MIMETYPE_RELATION) {
+                    val relType = cursor.getStringOrNull(DmfsTasksContract.Properties.DATA2)
+                    val isRepresentedParent = relType.isNullOrBlank() ||
+                        relType.equals("PARENT", ignoreCase = true) ||
+                        relType == "0"
+                    if (!isRepresentedParent) {
+                        // Preserve CHILD, SIBLING, and other relation subtypes that this bridge does not represent.
+                        continue
+                    }
+                }
+                cursor.getLongOrNull(DmfsTasksContract.Properties.ID)?.let { propIds += it }
             }
         }
         for (id in propIds) {
             resolver.delete(ContentUris.withAppendedId(DmfsTasksContract.PROPERTIES_URI, id), null, null)
         }
-        val alarmIds = mutableListOf<Long>()
-        resolver.query(DmfsTasksContract.ALARMS_URI, null, null, null, null)?.use { cursor ->
-            while (cursor.moveToNext()) {
-                if (cursor.getLongOrNull(DmfsTasksContract.Alarms.TASK_ID) == taskRowId) {
-                    cursor.getLongOrNull(DmfsTasksContract.Alarms.ID)?.let { alarmIds += it }
-                }
-            }
-        }
-        for (id in alarmIds) {
-            resolver.delete(ContentUris.withAppendedId(DmfsTasksContract.ALARMS_URI, id), null, null)
-        }
+        // Delete alarm rows by selection because OpenTasks 1.4.2 does not support query() on /alarms.
+        resolver.delete(
+            DmfsTasksContract.ALARMS_URI,
+            "${DmfsTasksContract.Alarms.TASK_ID} = ?",
+            arrayOf(taskRowId.toString()),
+        )
     }
 
     private data class RawDmfsTaskRow(

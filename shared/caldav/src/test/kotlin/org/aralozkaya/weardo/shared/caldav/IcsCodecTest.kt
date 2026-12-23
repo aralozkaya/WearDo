@@ -888,4 +888,35 @@ class IcsCodecTest {
         assertThat(exported).contains("LAST-MODIFIED:20261202T143000Z")
         assertThat(exported).contains("TRIGGER;RELATED=START:-PT30S")
     }
+
+    @Test
+    fun roundTrip_underArabicLocale_usesAsciiDigitsAndDoesNotDownloadTimezones() {
+        val previousLocale = java.util.Locale.getDefault()
+        try {
+            java.util.Locale.setDefault(java.util.Locale.forLanguageTag("ar"))
+            val ics = """
+                BEGIN:VCALENDAR
+                VERSION:2.0
+                BEGIN:VTODO
+                UID:locale-1
+                SUMMARY:Locale safe
+                DTSTART;VALUE=DATE:20261205
+                DUE;TZID=Europe/Istanbul:20261206T120000
+                RECURRENCE-ID;VALUE=DATE:20261205
+                END:VTODO
+                END:VCALENDAR
+            """.trimIndent()
+
+            val parsed = IcsCodec.parseTasks(ics).single()
+            assertThat(parsed.recurrenceId).isEqualTo("DATE:20261205")
+            assertThat(parsed.temporalMetadata["DTSTART"]).startsWith("DATE:20261205|")
+
+            val exported = IcsCodec.exportTasks(listOf(parsed))
+            assertThat(exported).contains("DTSTART;VALUE=DATE:20261205")
+            assertThat(exported).contains("RECURRENCE-ID;VALUE=DATE:20261205")
+            assertThat(exported).contains("TZID=Europe/Istanbul:20261206T120000")
+        } finally {
+            java.util.Locale.setDefault(previousLocale)
+        }
+    }
 }
