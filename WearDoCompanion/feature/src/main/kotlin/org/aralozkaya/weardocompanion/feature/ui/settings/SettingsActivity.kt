@@ -8,6 +8,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -15,6 +16,7 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import org.aralozkaya.weardo.shared.model.AppSettings
 import org.aralozkaya.weardocompanion.feature.di.LocalWearDoContainer
+import org.aralozkaya.weardocompanion.feature.di.WearDoAppContainer
 import org.aralozkaya.weardocompanion.feature.di.WearDoContainerProvider
 import org.aralozkaya.weardocompanion.feature.ui.theme.WearDoTheme
 
@@ -31,44 +33,47 @@ class SettingsActivity : ComponentActivity() {
         )
         window.isNavigationBarContrastEnforced = false
         val container = (application as WearDoContainerProvider).wearDoContainer
-        setContent {
-            val appSettings by container.settingsRepository.observeAppSettings()
-                .collectAsStateWithLifecycle(initialValue = AppSettings())
-            androidx.compose.runtime.CompositionLocalProvider(LocalWearDoContainer provides container) {
-                WearDoTheme(
-                    themeMode = appSettings.themeMode,
-                    useDynamicColor = appSettings.useDynamicColor,
-                ) {
-                    val settingsViewModel: SettingsViewModel = viewModel(
-                        factory = viewModelFactory {
-                            initializer {
-                                SettingsViewModel(
-                                    settingsRepository = container.settingsRepository,
-                                    taskRepository = container.taskRepository,
-                                    icsFileService = container.icsFileService,
-                                    reminderScheduler = container.reminderScheduler,
-                                    watchInstallCoordinator = container.watchInstallCoordinator,
-                                    ioDispatcher = container.ioDispatcher,
-                                )
-                            }
-                        },
-                    )
-                    val importIcsLauncher = rememberLauncherForActivityResult(
-                        contract = ActivityResultContracts.OpenDocument(),
-                    ) { uri -> if (uri != null) settingsViewModel.importIcs(uri) }
-                    val exportIcsLauncher = rememberLauncherForActivityResult(
-                        contract = ActivityResultContracts.CreateDocument("text/calendar"),
-                    ) { uri -> if (uri != null) settingsViewModel.exportIcs(uri) }
-                    SettingsScreen(
-                        viewModel = settingsViewModel,
-                        onRequestImportIcs = {
-                            importIcsLauncher.launch(arrayOf("text/calendar", "application/ics", "*/*"))
-                        },
-                        onRequestExportIcs = { exportIcsLauncher.launch("weardo_tasks.ics") },
-                        onNavigateBack = { finish() },
-                    )
-                }
-            }
+        setContent { SettingsActivityContent(container, onNavigateBack = { finish() }) }
+    }
+}
+
+@Composable
+fun SettingsActivityContent(container: WearDoAppContainer, onNavigateBack: () -> Unit) {
+    val appSettings by container.settingsRepository.observeAppSettings()
+        .collectAsStateWithLifecycle(initialValue = AppSettings())
+    androidx.compose.runtime.CompositionLocalProvider(LocalWearDoContainer provides container) {
+        WearDoTheme(
+            themeMode = appSettings.themeMode,
+            useDynamicColor = appSettings.useDynamicColor,
+        ) {
+            val settingsViewModel: SettingsViewModel = viewModel(
+                factory = viewModelFactory {
+                    initializer {
+                        SettingsViewModel(
+                            settingsRepository = container.settingsRepository,
+                            taskRepository = container.taskRepository,
+                            icsFileService = container.icsFileService,
+                            reminderScheduler = container.reminderScheduler,
+                            watchInstallCoordinator = container.watchInstallCoordinator,
+                            ioDispatcher = container.ioDispatcher,
+                        )
+                    }
+                },
+            )
+            val importIcsLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.OpenDocument(),
+            ) { uri -> if (uri != null) settingsViewModel.importIcs(uri) }
+            val exportIcsLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.CreateDocument("text/calendar"),
+            ) { uri -> if (uri != null) settingsViewModel.exportIcs(uri) }
+            SettingsScreen(
+                viewModel = settingsViewModel,
+                onRequestImportIcs = {
+                    importIcsLauncher.launch(arrayOf("text/calendar", "application/ics", "*/*"))
+                },
+                onRequestExportIcs = { exportIcsLauncher.launch("weardo_tasks.ics") },
+                onNavigateBack = onNavigateBack,
+            )
         }
     }
 }
