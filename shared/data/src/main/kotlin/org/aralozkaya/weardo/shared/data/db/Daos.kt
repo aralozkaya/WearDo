@@ -9,10 +9,13 @@ import kotlinx.coroutines.flow.Flow
 import org.aralozkaya.weardo.shared.model.SyncState
 import java.time.Instant
 
+private const val ACTIVE_TASK = "syncState != 'PENDING_DELETE' AND NOT EXISTS " +
+    "(SELECT 1 FROM pending_mutations p WHERE p.taskId = tasks.id AND p.operation = 'DELETE')"
+
 @Dao
 interface TaskDao {
     @Transaction
-    @Query("SELECT * FROM tasks WHERE syncState != 'PENDING_DELETE'")
+    @Query("SELECT * FROM tasks WHERE $ACTIVE_TASK")
     fun observeActiveTasks(): Flow<List<TaskWithReminders>>
 
     @Transaction
@@ -20,17 +23,17 @@ interface TaskDao {
     fun observeTaskById(id: String): Flow<TaskWithReminders?>
 
     @Transaction
-    @Query("SELECT * FROM tasks WHERE uid = :uid AND syncState != 'PENDING_DELETE' LIMIT 1")
+    @Query("SELECT * FROM tasks WHERE uid = :uid AND $ACTIVE_TASK LIMIT 1")
     fun observeTaskByUid(uid: String): Flow<TaskWithReminders?>
 
-    @Query("SELECT summary FROM tasks WHERE uid = :uid AND syncState != 'PENDING_DELETE' LIMIT 1")
+    @Query("SELECT summary FROM tasks WHERE uid = :uid AND $ACTIVE_TASK LIMIT 1")
     fun observeTaskSummaryByUid(uid: String): Flow<String?>
 
-    @Query("SELECT summary FROM tasks WHERE uid = :uid AND syncState != 'PENDING_DELETE' LIMIT 1")
+    @Query("SELECT summary FROM tasks WHERE uid = :uid AND $ACTIVE_TASK LIMIT 1")
     suspend fun getTaskSummaryByUid(uid: String): String?
 
     @Transaction
-    @Query("SELECT * FROM tasks WHERE parentUid = :parentUid AND syncState != 'PENDING_DELETE'")
+    @Query("SELECT * FROM tasks WHERE parentUid = :parentUid AND $ACTIVE_TASK")
     fun observeSubtasks(parentUid: String): Flow<List<TaskWithReminders>>
 
     @Transaction

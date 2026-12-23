@@ -6,15 +6,12 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.withTimeout
 import org.aralozkaya.weardo.shared.caldav.CalDavClient
 import org.aralozkaya.weardo.shared.data.db.MutationOperation
 import org.aralozkaya.weardo.shared.data.db.WearDoDatabase
@@ -753,7 +750,7 @@ class CompanionRelayAndDataLayerTest {
 
     @Test
     fun companionRelaySync_pendingCreateDeletedLocallyDuringInFlightMutation_doesNotResurrectAndSendsDelete() =
-        runBlocking {
+        runTest(testDispatcher) {
             val remoteCollection = "https://dav.local/tasks/"
             val remoteDir = CalDavDirectory(remoteCollection, "Tasks", setOf("VTODO"), supportsVTodo = true)
 
@@ -789,10 +786,10 @@ class CompanionRelayAndDataLayerTest {
                     listOf(WearNodeInfo("phone-1", "Pixel 9", isNearby = true))
                 override suspend fun pushSyncConfig(config: SyncConfig): Boolean = true
                 override suspend fun readLatestSyncConfig(): SyncConfig? = null
-                override suspend fun publishTasksSnapshot(tasks: List<TodoTask>, directories: List<CalDavDirectory>): Boolean = true
-                override suspend fun readLatestTasksSnapshot(): WearTasksSnapshotPayload = snapshot
-                override suspend fun sendSyncRequest(request: WearSyncRequestPayload): Int = 1
-                override suspend fun sendTaskMutation(mutation: WearTaskMutationPayload): Int {
+                override suspend fun publishTasksSnapshot(tasks: List<TodoTask>, directories: List<CalDavDirectory>, completeCollectionIds: Set<String>): Boolean = true
+                override suspend fun readLatestTasksSnapshot(nodeId: String): WearTasksSnapshotPayload = snapshot
+                override suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int = 1
+                override suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int {
                     sentMutations += mutation
                     if (mutation.operation == MutationOperation.CREATE.name && !createMutationArrived.isCompleted) {
                         createMutationArrived.complete(Unit)
@@ -811,17 +808,17 @@ class CompanionRelayAndDataLayerTest {
                 ioDispatcher = testDispatcher,
             )
 
-            val sync1 = async(Dispatchers.Default) {
+            val sync1 = async {
                 coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
             }
-            withTimeout(5_000) { createMutationArrived.await() }
+            createMutationArrived.await()
 
             // Delete the local PENDING_CREATE task while sendTaskMutation(CREATE) is in-flight
             taskRepository.deleteLocalTask("w-relay-ghost")
             assertThat(taskRepository.getTask("w-relay-ghost")).isNull()
             allowCreateMutationFinish.complete(Unit)
 
-            val outcome1 = withTimeout(5_000) { sync1.await() }
+            val outcome1 = sync1.await()
             assertThat(outcome1).isInstanceOf(SyncOutcome.Success::class.java)
 
             // Snapshot included u-relay-ghost, but watch DB MUST NOT resurrect it and MUST send/queue DELETE
@@ -850,7 +847,7 @@ class CompanionRelayAndDataLayerTest {
 
     @Test
     fun companionRelaySync_pendingCreateDeletedLocallyWithStaleEmptySnapshot_doesNotResurrectOnNextRemoteSnapshot() =
-        runBlocking {
+        runTest(testDispatcher) {
             val remoteCollection = "https://dav.local/tasks/"
             val remoteDir = CalDavDirectory(remoteCollection, "Tasks", setOf("VTODO"), supportsVTodo = true)
 
@@ -878,10 +875,10 @@ class CompanionRelayAndDataLayerTest {
                     listOf(WearNodeInfo("phone-1", "Pixel 9", isNearby = true))
                 override suspend fun pushSyncConfig(config: SyncConfig): Boolean = true
                 override suspend fun readLatestSyncConfig(): SyncConfig? = null
-                override suspend fun publishTasksSnapshot(tasks: List<TodoTask>, directories: List<CalDavDirectory>): Boolean = true
-                override suspend fun readLatestTasksSnapshot(): WearTasksSnapshotPayload = snapshot
-                override suspend fun sendSyncRequest(request: WearSyncRequestPayload): Int = 1
-                override suspend fun sendTaskMutation(mutation: WearTaskMutationPayload): Int {
+                override suspend fun publishTasksSnapshot(tasks: List<TodoTask>, directories: List<CalDavDirectory>, completeCollectionIds: Set<String>): Boolean = true
+                override suspend fun readLatestTasksSnapshot(nodeId: String): WearTasksSnapshotPayload = snapshot
+                override suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int = 1
+                override suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int {
                     if (mutation.operation == MutationOperation.CREATE.name && !createMutationArrived.isCompleted) {
                         createMutationArrived.complete(Unit)
                         allowCreateMutationFinish.await()
@@ -899,13 +896,13 @@ class CompanionRelayAndDataLayerTest {
                 ioDispatcher = testDispatcher,
             )
 
-            val sync1 = async(Dispatchers.Default) {
+            val sync1 = async {
                 coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
             }
-            withTimeout(5_000) { createMutationArrived.await() }
+            createMutationArrived.await()
             taskRepository.deleteLocalTask("w-relay-stale")
             allowCreateMutationFinish.complete(Unit)
-            withTimeout(5_000) { sync1.await() }
+            sync1.await()
 
             // Tombstone starts in "local" because snapshot #1 was empty
             assertThat(taskRepository.getTask("w-relay-stale")?.collectionId).isEqualTo("local")
@@ -1097,8 +1094,48 @@ class CompanionRelayAndDataLayerTest {
             assertThat(taskRepository.getTask("loc-keep")).isNotNull()
         }
 
+    @Test
+    fun relayRejectsMultiplePeersBeforeDeliveryAndWaitsForDelayedDeleteConfirmation() = runTest(testDispatcher) {
+        val task = TodoTask(id = "delayed", uid = "delayed", collectionId = "dmfs:1", summary = "Delete")
+        taskRepository.applyRemoteSyncResult(task.collectionId, listOf(task))
+        taskRepository.deleteLocalTask(task.id)
+        settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.COMPANION_RELAY) }
+        val phone = WearNodeInfo("phone", "Phone", true)
+        val layer = FakeWearDataLayerClient(
+            nodes = listOf(phone, WearNodeInfo("other", "Other", true)),
+            snapshot = WearTasksSnapshotPayload(listOf(task), generatedAtEpochMs = 1L),
+        )
+        val coordinator = DefaultSyncCoordinator(
+            taskRepository, settingsRepository, CalDavClient(ioDispatcher = testDispatcher),
+            wearDataLayerClient = layer, ioDispatcher = testDispatcher,
+        )
+        assertThat(coordinator.syncNow(SyncTrigger.COMPANION_RELAY)).isInstanceOf(SyncOutcome.Failure::class.java)
+        assertThat(layer.sentMutations).isEmpty()
+        assertThat(layer.sentRequests).isEmpty()
+        layer.nodes = listOf(phone)
+        layer.respondAfterFirstRead = true
+        assertThat(coordinator.syncNow(SyncTrigger.COMPANION_RELAY)).isInstanceOf(SyncOutcome.Success::class.java)
+        assertThat(layer.reads).isEqualTo(2)
+        assertThat(layer.sentMutations.single().operation).isEqualTo("DELETE")
+        assertThat(taskRepository.getPendingOperations()).isEmpty()
+        assertThat(taskRepository.getTask(task.id)).isNull()
+    }
+
+    @Test
+    fun localOnlyPublisherDeclaresEmptyLocalCollectionComplete() = runTest(testDispatcher) {
+        val layer = FakeWearDataLayerClient(listOf(WearNodeInfo("watch", "Watch", true)), null)
+        settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.LOCAL_ONLY, relayFallbackEnabled = true) }
+        val coordinator = DefaultSyncCoordinator(
+            taskRepository, settingsRepository, CalDavClient(ioDispatcher = testDispatcher),
+            wearDataLayerClient = layer, ioDispatcher = testDispatcher,
+        )
+        coordinator.syncNow(SyncTrigger.COMPANION_RELAY)
+        assertThat(layer.snapshot?.completeCollectionIds).containsExactly("local")
+        assertThat(layer.snapshot?.tasks).isEmpty()
+    }
+
     private class FakeWearDataLayerClient(
-        private val nodes: List<WearNodeInfo>,
+        var nodes: List<WearNodeInfo>,
         var snapshot: WearTasksSnapshotPayload?,
     ) : WearDataLayerClient {
         val sentRequests = mutableListOf<WearSyncRequestPayload>()
@@ -1108,13 +1145,29 @@ class CompanionRelayAndDataLayerTest {
         override suspend fun getConnectedNodes(): List<WearNodeInfo> = nodes
         override suspend fun pushSyncConfig(config: SyncConfig): Boolean = true
         override suspend fun readLatestSyncConfig(): SyncConfig? = null
-        override suspend fun publishTasksSnapshot(tasks: List<TodoTask>, directories: List<CalDavDirectory>): Boolean = true
-        override suspend fun readLatestTasksSnapshot(): WearTasksSnapshotPayload? = snapshot
-        override suspend fun sendSyncRequest(request: WearSyncRequestPayload): Int {
+        var reads = 0
+        var respondAfterFirstRead = false
+        override suspend fun publishTasksSnapshot(
+            tasks: List<TodoTask>, directories: List<CalDavDirectory>, completeCollectionIds: Set<String>,
+        ): Boolean {
+            snapshot = WearTasksSnapshotPayload(tasks, directories, System.currentTimeMillis(), completeCollectionIds)
+            return true
+        }
+        override suspend fun readLatestTasksSnapshot(nodeId: String): WearTasksSnapshotPayload? {
+            reads++
+            if (respondAfterFirstRead && reads > 1) {
+                return WearTasksSnapshotPayload(
+                    tasks = emptyList(), generatedAtEpochMs = sentRequests.single().requestedAtEpochMs,
+                    completeCollectionIds = setOf(sentMutations.single().collectionId),
+                )
+            }
+            return snapshot
+        }
+        override suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int {
             sentRequests += request
             return nodes.size
         }
-        override suspend fun sendTaskMutation(mutation: WearTaskMutationPayload): Int {
+        override suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int {
             sentMutations += mutation
             return nodes.size
         }

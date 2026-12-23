@@ -1,6 +1,7 @@
 package org.aralozkaya.weardo.shared.sync
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
@@ -80,11 +81,10 @@ class DefaultSyncCoordinator(
                 clearRetainedConfig()
             }
             when (config.mode) {
-                SyncMode.LOCAL_ONLY -> SyncOutcome.Success(
-                    syncedCollections = 0,
-                    pulledTasks = 0,
-                    pushedMutations = 0,
-                )
+                SyncMode.LOCAL_ONLY -> {
+                    if (trigger == SyncTrigger.COMPANION_RELAY) bestEffortRelaySnapshotAndConfig(config)
+                    SyncOutcome.Success(syncedCollections = 0, pulledTasks = 0, pushedMutations = 0)
+                }
                 SyncMode.DIRECT_CALDAV -> syncDirectCalDav(config)
                 SyncMode.DAVX5_PROVIDER,
                 SyncMode.DAVX5_RELAY -> syncDavx5Provider(config)
@@ -158,7 +158,11 @@ class DefaultSyncCoordinator(
                                     collectionUrl = collectionUrl,
                                     task = task.copy(remoteHref = candidateHref),
                                 )
-                                val latestEtag = serverMatch.etag ?: pendingDelete?.expectedEtag ?: task.etag
+                                val latestEtag = EtagUtils.normalizeStrongEtag(serverMatch.etag)
+                                    ?: return@withLock SyncOutcome.Failure(
+                                        reason = "Cannot delete without a strong ETag for the current server task.",
+                                        retryable = false,
+                                    )
                                 try {
                                     calDavClient.deleteTask(
                                         taskUrl = targetUrl,
@@ -430,7 +434,7 @@ class DefaultSyncCoordinator(
             .map { it.seqId }
             .toSet()
         val fetched = try {
-            bridge.fetchAllTasks()
+            fetchProviderTasks(bridge)
         } catch (_: SecurityException) {
             return SyncOutcome.Failure(
                 reason = "Permission denied reading from org.dmfs.tasks provider.",
@@ -523,26 +527,15 @@ class DefaultSyncCoordinator(
             reason = "Wear Data Layer client is unavailable.",
             retryable = false,
         )
-        val nodes = dataLayer.getConnectedNodes()
-        if (nodes.isEmpty()) {
-            return SyncOutcome.Failure(
-                reason = "No connected companion/watch node available for relay sync.",
-                retryable = true,
-            )
-        }
+        val peer = dataLayer.getConnectedNodes().singleOrNull()
+            ?: return SyncOutcome.Failure("Relay sync requires exactly one connected companion.", retryable = true)
         val expectedUpdatedAt = task.updatedAt
         val expectedMutationSeqIds = taskRepository.getPendingOperations()
             .filter { it.taskId == task.id }
             .map { it.seqId }
             .toSet()
         val syncRequestedAtMs = System.currentTimeMillis()
-        dataLayer.sendSyncRequest(
-            WearSyncRequestPayload(
-                trigger = SyncTrigger.MANUAL_PULL_TO_REFRESH,
-                requestedAtEpochMs = syncRequestedAtMs,
-            ),
-        )
-        val snapshot = dataLayer.readLatestTasksSnapshot()
+        val snapshot = dataLayer.requestSnapshot(peer.id, SyncTrigger.MANUAL_PULL_TO_REFRESH, syncRequestedAtMs)
             ?: return SyncOutcome.Failure(
                 reason = "No tasks snapshot received from companion relay.",
                 retryable = true,
@@ -1118,7 +1111,7 @@ class DefaultSyncCoordinator(
         }
 
         val fetched = try {
-            bridge.fetchAllTasks()
+            fetchProviderTasks(bridge)
         } catch (_: SecurityException) {
             return SyncOutcome.Failure(
                 reason = "Permission denied reading from org.dmfs.tasks provider.",
@@ -1180,19 +1173,28 @@ class DefaultSyncCoordinator(
         )
     }
 
+    private suspend fun fetchProviderTasks(bridge: DmfsTasksBridge): DmfsFetchResult {
+        val fetched = bridge.fetchAllTasks()
+        if (fetched.alarmsReadable) return fetched
+        val cached = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+            .associateBy { Triple(it.collectionId, it.uid, it.recurrenceId.orEmpty()) }
+        return fetched.copy(tasksByCollectionId = fetched.tasksByCollectionId.mapValues { (collection, tasks) ->
+            tasks.map { task ->
+                val existing = cached[Triple(collection, task.uid, task.recurrenceId.orEmpty())]
+                val absolute = existing?.reminders.orEmpty().filter { it.triggerAt != null }
+                task.copy(reminders = task.reminders + absolute)
+            }
+        })
+    }
+
     private suspend fun syncViaCompanionRelay(trigger: SyncTrigger): SyncOutcome {
         val dataLayer = wearDataLayerClient ?: return SyncOutcome.Failure(
             reason = "Wear Data Layer client is unavailable.",
             retryable = false,
         )
 
-        val nodes = dataLayer.getConnectedNodes()
-        if (nodes.isEmpty()) {
-            return SyncOutcome.Failure(
-                reason = "No connected companion/watch node available for relay sync.",
-                retryable = true,
-            )
-        }
+        val peer = dataLayer.getConnectedNodes().singleOrNull()
+            ?: return SyncOutcome.Failure("Relay sync requires exactly one connected companion.", retryable = true)
 
         var pushedMutations = 0
         val deliveredMutations = mutableListOf<Pair<PendingMutation, TodoTask?>>()
@@ -1217,6 +1219,7 @@ class DefaultSyncCoordinator(
                 continue
             }
             val delivered = dataLayer.sendTaskMutation(
+                peer.id,
                 WearTaskMutationPayload(
                     operation = mutation.operation.name,
                     taskId = mutation.taskId,
@@ -1240,14 +1243,7 @@ class DefaultSyncCoordinator(
         }
 
         val syncRequestedAtMs = System.currentTimeMillis()
-        dataLayer.sendSyncRequest(
-            WearSyncRequestPayload(
-                trigger = trigger,
-                requestedAtEpochMs = syncRequestedAtMs,
-            ),
-        )
-
-        val snapshot = dataLayer.readLatestTasksSnapshot()
+        val snapshot = dataLayer.requestSnapshot(peer.id, trigger, syncRequestedAtMs)
             ?: return SyncOutcome.Failure(
                 reason = "No tasks snapshot received from companion relay.",
                 retryable = true,
@@ -1318,6 +1314,7 @@ class DefaultSyncCoordinator(
                         if (taskRepository.getTask(mutation.taskId)?.syncState == SyncState.PENDING_DELETE) {
                             try {
                                 dataLayer.sendTaskMutation(
+                                    peer.id,
                                     WearTaskMutationPayload(
                                         operation = MutationOperation.DELETE.name,
                                         taskId = mutation.taskId,
@@ -1360,6 +1357,24 @@ class DefaultSyncCoordinator(
             pulledTasks = snapshot.tasks.size,
             pushedMutations = pushedMutations,
         )
+    }
+
+    // Message delivery precedes DataItem publication. Allow a bounded wait for the response.
+    private suspend fun WearDataLayerClient.requestSnapshot(
+        nodeId: String,
+        trigger: SyncTrigger,
+        requestedAt: Long,
+    ): WearTasksSnapshotPayload? {
+        if (sendSyncRequest(nodeId, WearSyncRequestPayload(trigger, requestedAt)) != 1) return null
+        var latest: WearTasksSnapshotPayload? = null
+        repeat(6) { attempt ->
+            if (attempt > 0) delay(100L shl (attempt - 1))
+            val candidate = readLatestTasksSnapshot(nodeId) ?: return@repeat
+            if (candidate.generatedAtEpochMs >= requestedAt) return candidate
+            latest = candidate
+        }
+        // Older data can confirm a matching edit, never absence.
+        return latest
     }
 
     private fun WearTasksSnapshotPayload.canConfirmAbsence(collectionId: String, requestedAt: Long): Boolean =
@@ -1424,12 +1439,19 @@ class DefaultSyncCoordinator(
         if (!enableOutboundRelay || !config.relayFallbackEnabled) return
         val dataLayer = wearDataLayerClient ?: return
         runCatching {
-            if (config.mode != SyncMode.DIRECT_CALDAV) {
+            if (config.mode == SyncMode.DAVX5_PROVIDER || config.mode == SyncMode.DAVX5_RELAY) {
                 dataLayer.pushSyncConfig(config.copy(password = ""))
             }
             val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
-            val directories = settingsRepository.observeDirectories().first()
-            val published = dataLayer.publishTasksSnapshot(allTasks, directories)
+            val localOnly = config.mode == SyncMode.LOCAL_ONLY
+            val tasks = allTasks.filter { (it.collectionId.ifBlank { "local" } == "local") == localOnly }
+            val directories = if (localOnly) emptyList() else settingsRepository.observeDirectories().first()
+            val complete = if (localOnly) {
+                setOf("local")
+            } else {
+                (tasks.map { it.collectionId } + directories.map { it.url }).toSet() - "local"
+            }
+            val published = dataLayer.publishTasksSnapshot(tasks, directories, complete)
             if (!published) {
                 Log.w("DefaultSyncCoordinator", "Failed publishing tasks snapshot to Wear Data Layer.")
             }

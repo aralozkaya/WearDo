@@ -673,6 +673,14 @@ class DefaultSyncCoordinatorDirectCalDavTest {
 
             repeat(2) { server.takeRequest() }
 
+            assertThat(taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()).isEmpty()
+            val unversioned = reportV2Body.replace("""<D:getetag>"etag-2"</D:getetag>""", "")
+            server.enqueue(MockResponse.Builder().code(207).body(unversioned).build())
+            val unsafe = coordinator.resolveConflictKeepLocal("del-c")
+            assertThat(unsafe).isInstanceOf(SyncOutcome.Failure::class.java)
+            assertThat(server.takeRequest().method).isEqualTo("REPORT")
+            assertThat(taskRepository.getPendingOperations().single().operation).isEqualTo(MutationOperation.DELETE)
+
             // Resolve conflict keeping local deletion: REPORT -> DELETE (204) -> REPORT (empty)
             server.enqueue(MockResponse.Builder().code(207).body(reportV2Body).build())
             server.enqueue(MockResponse.Builder().code(204).build())
@@ -1452,6 +1460,7 @@ class DefaultSyncCoordinatorDirectCalDavTest {
             assertThat(server.requestCount).isEqualTo(1)
             assertThat(server.takeRequest().method).isEqualTo("REPORT")
             assertThat(taskRepository.getTask("deferred")?.syncState).isEqualTo(SyncState.CONFLICT)
+            assertThat(taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()).isEmpty()
         }
 
     @Test
@@ -1662,13 +1671,13 @@ class DefaultSyncCoordinatorDirectCalDavTest {
                     return true
                 }
                 override suspend fun readLatestSyncConfig(): SyncConfig? = null
-                override suspend fun publishTasksSnapshot(tasks: List<TodoTask>, directories: List<CalDavDirectory>): Boolean {
+                override suspend fun publishTasksSnapshot(tasks: List<TodoTask>, directories: List<CalDavDirectory>, completeCollectionIds: Set<String>): Boolean {
                     publishedSnapshots++
                     return true
                 }
-                override suspend fun readLatestTasksSnapshot(): WearTasksSnapshotPayload? = null
-                override suspend fun sendSyncRequest(request: WearSyncRequestPayload): Int = 0
-                override suspend fun sendTaskMutation(mutation: WearTaskMutationPayload): Int = 0
+                override suspend fun readLatestTasksSnapshot(nodeId: String): WearTasksSnapshotPayload? = null
+                override suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int = 0
+                override suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int = 0
             }
 
             val emptyMultistatus = """<D:multistatus xmlns:D="DAV:"/>"""

@@ -36,6 +36,31 @@ class CalDavClientTest {
     private lateinit var client: CalDavClient
     private val creds = CalDavCredentials("alice", "secret")
 
+    @Test
+    fun foreignMutationTargetsAreRejectedBeforeSendingAnyRequest() = runTest(testDispatcher) {
+        val server = serverRule.server
+        val foreign = server.url("/other/task.ics").toString()
+        val origin = "https://calendar.example/tasks/".toHttpUrl()
+        val task = TodoTask(id = "private", uid = "private", collectionId = origin.toString(), summary = "Private", remoteHref = foreign)
+        server.enqueue(MockResponse.Builder().code(204).build())
+        server.enqueue(MockResponse.Builder().code(204).build())
+        assertThat(runCatching { client.upsertTask(origin.toString(), task, creds) }.exceptionOrNull())
+            .isInstanceOf(CalDavSecurityException::class.java)
+        assertThat(runCatching { client.deleteTask(foreign, null, creds, origin) }.exceptionOrNull())
+            .isInstanceOf(CalDavSecurityException::class.java)
+        assertThat(server.requestCount).isEqualTo(0)
+    }
+
+    @Test
+    fun statusOnlyReportItemCannotConfirmAbsence() = runTest(testDispatcher) {
+        val server = serverRule.server
+        val xml = """<D:multistatus xmlns:D="DAV:"><D:response><D:href>/tasks/missing.ics</D:href>
+            <D:status>HTTP/1.1 200 OK</D:status></D:response></D:multistatus>"""
+        server.enqueue(MockResponse.Builder().code(207).body(xml).build())
+        assertThat(runCatching { client.fetchTasks(server.url("/tasks/").toString(), creds) }.exceptionOrNull())
+            .isInstanceOf(CalDavHttpException::class.java)
+    }
+
     @Before
     fun setUp() {
         client = CalDavClient(ioDispatcher = testDispatcher, allowInsecureHttp = true)

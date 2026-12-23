@@ -596,6 +596,33 @@ class DmfsTasksBridgeAndDavx5Test {
     }
 
     @Test
+    fun unreadableAlarmTable_preservesSyncedAbsoluteRemindersAndKeepsEditsPending() = runTest(testDispatcher) {
+        val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+            .create(DmfsTasksContract.AUTHORITY).get()
+        val collection = ContentResolverDmfsTasksBridge.collectionIdForList(provider.insertTaskList("Strict"))
+        settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+        val trigger = Instant.parse("2027-01-01T10:00:00Z")
+        val task = TodoTask(
+            id = "alarm-task", uid = "alarm-task", collectionId = collection, summary = "Original",
+            reminders = listOf(TaskReminder(
+                id = "absolute", offsetMinutes = 0, relation = ReminderRelation.START,
+                action = ReminderAction.AUDIO, triggerAt = trigger,
+            )),
+        )
+        taskRepository.upsertLocalTask(task)
+        assertThat(coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)).isInstanceOf(SyncOutcome.Success::class.java)
+        provider.rejectAlarmsQuery = true
+        assertThat(coordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Success::class.java)
+        val cached = checkNotNull(taskRepository.getTask(task.id))
+        assertThat(cached.reminders.single().triggerAt).isEqualTo(trigger)
+        taskRepository.upsertLocalTask(cached.copy(summary = "Edited"))
+        assertThat(coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)).isInstanceOf(SyncOutcome.Failure::class.java)
+        assertThat(taskRepository.getPendingOperations().single().operation).isEqualTo(MutationOperation.UPDATE)
+        assertThat(taskRepository.getTask(task.id)?.reminders?.single()?.triggerAt).isEqualTo(trigger)
+        assertThat(provider.allTaskRows().single()[DmfsTasksContract.Tasks.TITLE]).isEqualTo("Original")
+    }
+
+    @Test
     fun dmfsProvider_rejectsAlarmsQuery_preservesNonParentRelations_andKeepsDeleteTombstoneOnFailedDelete() =
         runTest(testDispatcher) {
             val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
@@ -666,6 +693,14 @@ class DmfsTasksBridgeAndDavx5Test {
                 "PARENT" to "parent-new",
             )
             assertThat(provider.allAlarmRows()).isEmpty()
+
+            for (unscoped in listOf("local", "https://dav.example/tasks/", listId.toString(), "dmfs:bad")) {
+                assertThat(bridge.deleteTaskResult("uid-rel-keep", unscoped)).isEqualTo(DmfsDeleteResult.ALREADY_ABSENT)
+            }
+            provider.rejectTaskDelete = true
+            assertThat(bridge.deleteTaskResult("uid-rel-keep", colId)).isEqualTo(DmfsDeleteResult.FAILED)
+            assertThat(provider.allPropertyRows()).hasSize(3)
+            provider.rejectTaskDelete = false
 
             // Delete with rejectAlarmsQuery=true succeeds
             assertThat(bridge.deleteTaskResult("uid-rel-keep", colId)).isEqualTo(DmfsDeleteResult.DELETED)
@@ -762,6 +797,7 @@ class DmfsTasksBridgeAndDavx5Test {
     class TestDmfsProvider : ContentProvider() {
         var denyRead = false
         var rejectAlarmsQuery = false
+        var rejectTaskDelete = false
         private val seq = AtomicLong(1L)
         private val lists = CopyOnWriteArrayList<MutableMap<String, Any?>>()
         private val tasks = CopyOnWriteArrayList<MutableMap<String, Any?>>()
@@ -863,6 +899,7 @@ class DmfsTasksBridgeAndDavx5Test {
         override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int {
             val (table, id) = resolve(uri) ?: return 0
             val idKey = if (table === props) DmfsTasksContract.Properties.ID else "_id"
+            if (table === tasks && rejectTaskDelete) return 0
             if (id == null) {
                 if (table === alarms && selection?.trim() == "${DmfsTasksContract.Alarms.TASK_ID} = ?" && selectionArgs?.size == 1) {
                     val targetTaskId = selectionArgs[0].toLongOrNull()

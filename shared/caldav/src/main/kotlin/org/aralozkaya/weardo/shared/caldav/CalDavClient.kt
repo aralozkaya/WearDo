@@ -443,6 +443,9 @@ class CalDavClient(
 
         for (hop in 0..MAX_REDIRECTS) {
             val sendAuth = shouldSendAuth(authorizedOrigin, currentUrl)
+            if (isMutating && !currentUrl.hasSameOriginAs(authorizedOrigin)) {
+                throw CalDavSecurityException("Refusing cross-origin $method request to ${currentUrl.host}.")
+            }
             if (sendAuth && !currentUrl.isHttps && !allowInsecureHttp) {
                 throw CalDavSecurityException(
                     "Refusing to send credentials over insecure HTTP (${currentUrl.scheme}://${currentUrl.host}). Use HTTPS.",
@@ -482,7 +485,7 @@ class CalDavClient(
                                 "Refusing HTTPS-to-HTTP redirect downgrade to ${nextUrl.host}.",
                             )
                         }
-                        if (isMutating && !shouldSendAuth(authorizedOrigin, nextUrl)) {
+                        if (isMutating && !nextUrl.hasSameOriginAs(authorizedOrigin)) {
                             throw CalDavSecurityException(
                                 "Refusing cross-origin redirect for $method request to ${nextUrl.host}.",
                             )
@@ -503,6 +506,9 @@ class CalDavClient(
         }
         throw CalDavHttpException(statusCode = 0, message = "Exceeded redirect limit")
     }
+
+    private fun HttpUrl.hasSameOriginAs(other: HttpUrl): Boolean =
+        scheme == other.scheme && host == other.host && port == other.port
 
     internal fun shouldSendAuth(authorizedOrigin: HttpUrl, targetUrl: HttpUrl): Boolean {
         if (!authorizedOrigin.host.equals(targetUrl.host, ignoreCase = true)) return false
@@ -668,12 +674,14 @@ class CalDavClient(
         val normalizedFinalCollectionPath = xml.finalUrl.encodedPath.trimEnd('/')
 
         for (responseEl in responses) {
-            val hrefText = firstDirectChildText(responseEl, DAV_NS, "href")?.trim() ?: continue
+            val hrefText = firstDirectChildText(responseEl, DAV_NS, "href")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: throw CalDavParseException("Missing resource href in CalDAV REPORT.")
             val resolvedHttpUrl = xml.finalUrl.resolve(hrefText)
-            val resolvedHref = resolvedHttpUrl?.toString() ?: hrefText
-            val isCollectionSelf = resolvedHttpUrl != null &&
-                (resolvedHttpUrl.encodedPath.trimEnd('/') == normalizedCollectionPath ||
-                    resolvedHttpUrl.encodedPath.trimEnd('/') == normalizedFinalCollectionPath)
+                ?: throw CalDavParseException("Invalid resource href in CalDAV REPORT.")
+            val resolvedHref = resolvedHttpUrl.toString()
+            val path = resolvedHttpUrl.encodedPath.trimEnd('/')
+            val isCollectionSelf = (resolvedHttpUrl.hasSameOriginAs(targetUrl) && path == normalizedCollectionPath) ||
+                (resolvedHttpUrl.hasSameOriginAs(xml.finalUrl) && path == normalizedFinalCollectionPath)
 
             val responseStatusText = firstDirectChildText(responseEl, DAV_NS, "status")
             if (!responseStatusText.isNullOrBlank()) {
@@ -705,7 +713,7 @@ class CalDavClient(
 
             val okProps = okPropElements(responseEl)
             if (okProps.isEmpty()) {
-                if (!isCollectionSelf && propstats.isNotEmpty()) {
+                if (!isCollectionSelf) {
                     throw CalDavHttpException(
                         statusCode = 500,
                         message = "Incomplete CalDAV REPORT response: missing 200 OK propstat for $resolvedHref",
