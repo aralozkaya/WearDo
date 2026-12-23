@@ -125,7 +125,6 @@ class CompanionDataLayerSyncTest {
                 taskRepository = customContainer.taskRepository,
                 settingsRepository = customContainer.settingsRepository,
                 syncCoordinator = dmfsCoordinator,
-                wearDataLayerClient = customContainer.wearDataLayerClient,
                 reminderScheduler = customContainer.reminderScheduler,
             )
         }
@@ -177,7 +176,7 @@ class CompanionDataLayerSyncTest {
 
             assertThat(dmfsTasks.keys).containsExactly("uid-watch-1")
             assertThat(dmfsTasks["uid-watch-1"]?.summary).isEqualTo("Buy Bread")
-            val snapAfterCreate = customContainer.fakeWearDataLayerClient.readLatestTasksSnapshot()
+            val snapAfterCreate = customContainer.fakeWearDataLayerClient.publishedSnapshots.lastOrNull()
             assertThat(snapAfterCreate).isNotNull()
             assertThat(snapAfterCreate!!.tasks.map { it.summary }).containsExactly("Buy Bread")
 
@@ -248,7 +247,7 @@ class CompanionDataLayerSyncTest {
             assertThat(dmfsTasks).isEmpty()
             val phoneRemaining = customContainer.taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
             assertThat(phoneRemaining).isEmpty()
-            assertThat(customContainer.fakeWearDataLayerClient.readLatestTasksSnapshot()?.tasks).isEmpty()
+            assertThat(customContainer.fakeWearDataLayerClient.publishedSnapshots.lastOrNull()?.tasks).isEmpty()
         } finally {
             WearDoReminderRuntime.containerProvider = null
             customContainer.close()
@@ -278,9 +277,10 @@ class CompanionDataLayerSyncTest {
             ),
         )
         assertThat(outcome).isInstanceOf(SyncOutcome.Success::class.java)
-        val published = container.fakeWearDataLayerClient.readLatestTasksSnapshot()
+        val published = container.fakeWearDataLayerClient.publishedSnapshots.lastOrNull()
         assertThat(published).isNotNull()
-        assertThat(published!!.tasks.map { it.summary }).containsExactly("Offline Phone Task")
+        assertThat(published!!.completeCollectionIds).containsExactly("local")
+        assertThat(published.tasks.map { it.summary }).containsExactly("Offline Phone Task")
     }
 
     @Test

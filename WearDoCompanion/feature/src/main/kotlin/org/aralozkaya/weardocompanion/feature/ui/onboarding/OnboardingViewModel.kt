@@ -231,7 +231,9 @@ class OnboardingViewModel(
                     syncCoordinator.cancelPeriodicSync()
                 } else {
                     syncCoordinator.schedulePeriodicSync(newConfig.periodicIntervalMinutes)
-                    runCatching { wearDataLayerClient.pushSyncConfig(newConfig) }
+                    if (newConfig.mode != SyncMode.DIRECT_CALDAV) {
+                        runCatching { wearDataLayerClient.pushSyncConfig(newConfig.copy(password = "")) }
+                    }
                     when (val outcome = syncCoordinator.syncNow(SyncTrigger.CONFIG_PUSH)) {
                         is SyncOutcome.Failure -> {
                             val normalized = ErrorMessageFormatter.normalizeUserError(

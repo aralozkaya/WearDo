@@ -629,7 +629,10 @@ class TaskListViewModel(
                         val dirs = settingsRepository.observeDirectories().first()
                         val dataLayer = wearDataLayerClient
                         val pushed = if (dataLayer != null) {
-                            dataLayer.pushSyncConfig(config) && dataLayer.publishTasksSnapshot(tasks, dirs)
+                            val remote = tasks.filter { it.collectionId != "local" }
+                            val complete = (dirs.map { it.url } + remote.map { it.collectionId }).toSet() - "local"
+                            dataLayer.pushSyncConfig(config.copy(password = "")) &&
+                                dataLayer.publishTasksSnapshot(remote, dirs, complete)
                         } else {
                             true
                         }
