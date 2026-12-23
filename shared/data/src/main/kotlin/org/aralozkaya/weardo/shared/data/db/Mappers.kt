@@ -28,6 +28,9 @@ fun TaskWithReminders.toDomain(): TodoTask = TodoTask(
     extraProperties = task.extraProperties,
     sequence = task.sequence,
     remoteHref = task.remoteHref,
+    dtStamp = task.dtStamp,
+    recurrenceId = task.recurrenceId.takeIf { it.isNotEmpty() },
+    temporalMetadata = task.temporalMetadata,
 )
 
 fun ReminderEntity.toDomain(): TaskReminder = TaskReminder(
@@ -39,6 +42,7 @@ fun ReminderEntity.toDomain(): TaskReminder = TaskReminder(
     description = description,
     repeatCount = repeatCount,
     snoozeDurationMinutes = snoozeDurationMinutes,
+    offsetSeconds = offsetSeconds,
 )
 
 fun TodoTask.toEntity(): TaskEntity = TaskEntity(
@@ -64,6 +68,9 @@ fun TodoTask.toEntity(): TaskEntity = TaskEntity(
     extraProperties = extraProperties,
     sequence = sequence,
     remoteHref = remoteHref,
+    dtStamp = dtStamp,
+    recurrenceId = recurrenceId.orEmpty(),
+    temporalMetadata = temporalMetadata,
 )
 
 fun TaskReminder.toEntity(taskId: String): ReminderEntity = ReminderEntity(
@@ -76,6 +83,7 @@ fun TaskReminder.toEntity(taskId: String): ReminderEntity = ReminderEntity(
     description = description,
     repeatCount = repeatCount,
     snoozeDurationMinutes = snoozeDurationMinutes,
+    offsetSeconds = offsetSeconds,
 )
 
 fun CalDavDirectoryEntity.toDomain(): CalDavDirectory = CalDavDirectory(

@@ -2,11 +2,11 @@
   "formatVersion": 1,
   "database": {
     "version": 1,
-    "identityHash": "3ec95d5136d5660c945a9cf49ccbf3ae",
+    "identityHash": "766a74b638f66899e4a2cd056b07f14f",
     "entities": [
       {
         "tableName": "tasks",
-        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `uid` TEXT NOT NULL, `collectionId` TEXT NOT NULL, `summary` TEXT NOT NULL, `description` TEXT, `status` TEXT NOT NULL, `completedAt` INTEGER, `priority` INTEGER NOT NULL, `dtStart` INTEGER, `due` INTEGER, `percentComplete` INTEGER NOT NULL, `categories` TEXT NOT NULL, `recurrenceRule` TEXT, `exDates` TEXT NOT NULL, `rDates` TEXT NOT NULL, `parentUid` TEXT, `etag` TEXT, `syncState` TEXT NOT NULL, `updatedAt` INTEGER NOT NULL, `extraProperties` TEXT NOT NULL, `sequence` INTEGER NOT NULL, `remoteHref` TEXT, PRIMARY KEY(`id`))",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `uid` TEXT NOT NULL, `collectionId` TEXT NOT NULL, `summary` TEXT NOT NULL, `description` TEXT, `status` TEXT NOT NULL, `completedAt` INTEGER, `priority` INTEGER NOT NULL, `dtStart` INTEGER, `due` INTEGER, `percentComplete` INTEGER NOT NULL, `categories` TEXT NOT NULL, `recurrenceRule` TEXT, `exDates` TEXT NOT NULL, `rDates` TEXT NOT NULL, `parentUid` TEXT, `etag` TEXT, `syncState` TEXT NOT NULL, `updatedAt` INTEGER NOT NULL, `extraProperties` TEXT NOT NULL, `sequence` INTEGER NOT NULL, `remoteHref` TEXT, `dtStamp` INTEGER, `recurrenceId` TEXT NOT NULL, `temporalMetadata` TEXT NOT NULL, PRIMARY KEY(`id`))",
         "fields": [
           {
             "fieldPath": "id",
@@ -131,6 +131,23 @@
             "fieldPath": "remoteHref",
             "columnName": "remoteHref",
             "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "dtStamp",
+            "columnName": "dtStamp",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "recurrenceId",
+            "columnName": "recurrenceId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "temporalMetadata",
+            "columnName": "temporalMetadata",
+            "affinity": "TEXT",
+            "notNull": true
           }
         ],
         "primaryKey": {
@@ -141,14 +158,15 @@
         },
         "indices": [
           {
-            "name": "index_tasks_collectionId_uid",
+            "name": "index_tasks_collectionId_uid_recurrenceId",
             "unique": true,
             "columnNames": [
               "collectionId",
-              "uid"
+              "uid",
+              "recurrenceId"
             ],
             "orders": [],
-            "createSql": "CREATE UNIQUE INDEX IF NOT EXISTS `index_tasks_collectionId_uid` ON `${TABLE_NAME}` (`collectionId`, `uid`)"
+            "createSql": "CREATE UNIQUE INDEX IF NOT EXISTS `index_tasks_collectionId_uid_recurrenceId` ON `${TABLE_NAME}` (`collectionId`, `uid`, `recurrenceId`)"
           },
           {
             "name": "index_tasks_parentUid",
@@ -172,7 +190,7 @@
       },
       {
         "tableName": "task_reminders",
-        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `taskId` TEXT NOT NULL, `offsetMinutes` INTEGER NOT NULL, `relation` TEXT NOT NULL, `action` TEXT NOT NULL, `triggerAt` INTEGER, `description` TEXT, `repeatCount` INTEGER NOT NULL, `snoozeDurationMinutes` INTEGER, PRIMARY KEY(`id`), FOREIGN KEY(`taskId`) REFERENCES `tasks`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE )",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `taskId` TEXT NOT NULL, `offsetMinutes` INTEGER NOT NULL, `relation` TEXT NOT NULL, `action` TEXT NOT NULL, `triggerAt` INTEGER, `description` TEXT, `repeatCount` INTEGER NOT NULL, `snoozeDurationMinutes` INTEGER, `offsetSeconds` INTEGER, PRIMARY KEY(`id`), FOREIGN KEY(`taskId`) REFERENCES `tasks`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE )",
         "fields": [
           {
             "fieldPath": "id",
@@ -223,6 +241,11 @@
           {
             "fieldPath": "snoozeDurationMinutes",
             "columnName": "snoozeDurationMinutes",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "offsetSeconds",
+            "columnName": "offsetSeconds",
             "affinity": "INTEGER"
           }
         ],
@@ -400,7 +423,7 @@
     ],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '3ec95d5136d5660c945a9cf49ccbf3ae')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '766a74b638f66899e4a2cd056b07f14f')"
     ]
   }
 }

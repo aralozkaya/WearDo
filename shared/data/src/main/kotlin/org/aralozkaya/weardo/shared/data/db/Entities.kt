@@ -15,7 +15,7 @@ import java.time.Instant
 @Entity(
     tableName = "tasks",
     indices = [
-        Index(value = ["collectionId", "uid"], unique = true),
+        Index(value = ["collectionId", "uid", "recurrenceId"], unique = true),
         Index(value = ["parentUid"]),
         Index(value = ["syncState"]),
     ],
@@ -43,6 +43,9 @@ data class TaskEntity(
     val extraProperties: Map<String, String>,
     val sequence: Int,
     val remoteHref: String?,
+    val dtStamp: Instant? = null,
+    val recurrenceId: String = "",
+    val temporalMetadata: Map<String, String> = emptyMap(),
 )
 
 @Entity(
@@ -69,6 +72,7 @@ data class ReminderEntity(
     val description: String?,
     val repeatCount: Int,
     val snoozeDurationMinutes: Int?,
+    val offsetSeconds: Int? = null,
 )
 
 data class TaskWithReminders(

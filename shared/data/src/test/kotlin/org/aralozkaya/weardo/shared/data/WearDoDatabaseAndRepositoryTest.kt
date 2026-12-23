@@ -909,4 +909,122 @@ class WearDoDatabaseAndRepositoryTest {
                 summaryJob.cancel()
             }
         }
+
+    @Test
+    fun recurrenceIdOverride_coexistsWithMasterInSameCollection() = runTest(testDispatcher) {
+        val col = "https://cal.example.com/tasks/"
+        val master = TodoTask(
+            id = "series-1",
+            uid = "series-1",
+            collectionId = col,
+            summary = "Weekly standup",
+            recurrenceRule = "FREQ=WEEKLY",
+            updatedAt = now,
+        )
+        val override = TodoTask(
+            id = "series-1#20261208T090000Z",
+            uid = "series-1",
+            recurrenceId = "20261208T090000Z",
+            collectionId = col,
+            summary = "Rescheduled standup",
+            updatedAt = now,
+        )
+        repository.applyRemoteSyncResult(col, listOf(master, override))
+        val tasks = repository.observeTasks(TaskFilter(includeCompleted = true)).first()
+        assertThat(tasks).hasSize(2)
+        assertThat(tasks.map { it.summary }).containsExactly("Weekly standup", "Rescheduled standup")
+    }
+
+    @Test
+    fun collectionMigration_doesNotDeleteDirtyCollidingTaskOrOutbox() = runTest(testDispatcher) {
+        val colRemote = "https://cal.example.com/tasks/"
+        val remoteDirty = repository.upsertLocalTask(
+            TodoTask(
+                id = "remote-dirty",
+                uid = "uid-collide",
+                collectionId = colRemote,
+                summary = "Dirty remote edit",
+                updatedAt = now,
+            ),
+        )
+        val localTask = repository.upsertLocalTask(
+            TodoTask(
+                id = "local-migrating",
+                uid = "uid-collide",
+                collectionId = "local",
+                summary = "Local edit",
+                updatedAt = now,
+            ),
+        )
+
+        repository.migrateLocalTaskToRemoteCollection(
+            taskId = localTask.id,
+            targetCollectionId = colRemote,
+            remoteEtag = "\"etag-1\"",
+            remoteHref = "${colRemote}uid-collide.ics",
+        )
+
+        // Dirty colliding task and its pending mutation MUST survive intact
+        val preservedRemote = repository.getTask(remoteDirty.id)
+        assertThat(preservedRemote).isNotNull()
+        assertThat(preservedRemote!!.summary).isEqualTo("Dirty remote edit")
+        assertThat(repository.getPendingOperations().any { it.taskId == remoteDirty.id }).isTrue()
+        // Migrating task stays in "local" marked CONFLICT rather than clobbering target
+        val localAfter = repository.getTask(localTask.id)!!
+        assertThat(localAfter.collectionId).isEqualTo("local")
+        assertThat(localAfter.syncState).isEqualTo(SyncState.CONFLICT)
+    }
+
+    @Test
+    fun acceptServerConflictResolution_isAtomicAndRejectsConcurrentLocalEdits() = runTest(testDispatcher) {
+        val col = "https://cal.example.com/tasks/"
+        val created = repository.upsertLocalTask(
+            TodoTask(
+                id = "conflict-atomic",
+                uid = "u-conflict-atomic",
+                collectionId = col,
+                summary = "Local version",
+                updatedAt = now,
+            ),
+        )
+        repository.markMutationConflict(created.id, "HTTP 412")
+        val conflicted = repository.getTask(created.id)!!
+        val expectedSeqIds = repository.getPendingOperations()
+            .filter { it.taskId == created.id }
+            .map { it.seqId }
+            .toSet()
+
+        // Concurrent edit arrives before resolution commits -> must return false and preserve edit
+        now = now.plusSeconds(30)
+        repository.upsertLocalTask(conflicted.copy(summary = "Newer user edit"))
+        val rejected = repository.acceptServerConflictResolution(
+            taskId = created.id,
+            expectedUpdatedAt = conflicted.updatedAt,
+            expectedMutationSeqIds = expectedSeqIds,
+            collectionId = col,
+            remoteTask = conflicted.copy(summary = "Stale server version", syncState = SyncState.SYNCED),
+        )
+        assertThat(rejected).isFalse()
+        assertThat(repository.getTask(created.id)!!.summary).isEqualTo("Newer user edit")
+
+        // When unchanged -> commits atomically
+        repository.markMutationConflict(created.id, "HTTP 412 again")
+        val conflicted2 = repository.getTask(created.id)!!
+        val expectedSeqIds2 = repository.getPendingOperations()
+            .filter { it.taskId == created.id }
+            .map { it.seqId }
+            .toSet()
+        val accepted = repository.acceptServerConflictResolution(
+            taskId = created.id,
+            expectedUpdatedAt = conflicted2.updatedAt,
+            expectedMutationSeqIds = expectedSeqIds2,
+            collectionId = col,
+            remoteTask = conflicted2.copy(summary = "Server wins", etag = "\"v2\"", syncState = SyncState.SYNCED),
+        )
+        assertThat(accepted).isTrue()
+        val finalTask = repository.getTask(created.id)!!
+        assertThat(finalTask.summary).isEqualTo("Server wins")
+        assertThat(finalTask.syncState).isEqualTo(SyncState.SYNCED)
+        assertThat(repository.getPendingOperations().filter { it.taskId == created.id }).isEmpty()
+    }
 }

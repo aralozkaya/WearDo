@@ -323,9 +323,9 @@ class DmfsTasksBridgeAndDavx5Test {
                     put(DmfsTasksContract.Properties.TASK_ID, taskRowId)
                     put(DmfsTasksContract.Properties.MIMETYPE, DmfsTasksContract.Properties.MIMETYPE_ALARM)
                     put(DmfsTasksContract.Properties.DATA0, -15)
-                    put(DmfsTasksContract.Properties.DATA1, 0)
+                    put(DmfsTasksContract.Properties.DATA1, DmfsTasksContract.Properties.ALARM_REFERENCE_START_DATE)
                     put(DmfsTasksContract.Properties.DATA2, "Reminder")
-                    put(DmfsTasksContract.Properties.DATA3, 0)
+                    put(DmfsTasksContract.Properties.DATA3, DmfsTasksContract.Properties.ALARM_TYPE_MESSAGE)
                 },
             )
             provider.insertRawAlarm(
@@ -333,7 +333,7 @@ class DmfsTasksBridgeAndDavx5Test {
                     put(DmfsTasksContract.Alarms.TASK_ID, taskRowId)
                     put(DmfsTasksContract.Alarms.ALARM_TIME, triggerTime.toEpochMilli())
                     put(DmfsTasksContract.Alarms.DESCRIPTION, "Reminder")
-                    put(DmfsTasksContract.Alarms.ACTION, 0)
+                    put(DmfsTasksContract.Alarms.ACTION, DmfsTasksContract.Properties.ALARM_TYPE_MESSAGE)
                 },
             )
             // Orphaned alarm for non-existent/deleted task row
@@ -342,7 +342,7 @@ class DmfsTasksBridgeAndDavx5Test {
                     put(DmfsTasksContract.Alarms.TASK_ID, 99999L)
                     put(DmfsTasksContract.Alarms.ALARM_TIME, triggerTime.toEpochMilli())
                     put(DmfsTasksContract.Alarms.DESCRIPTION, "Orphan")
-                    put(DmfsTasksContract.Alarms.ACTION, 0)
+                    put(DmfsTasksContract.Alarms.ACTION, DmfsTasksContract.Properties.ALARM_TYPE_MESSAGE)
                 },
             )
 
@@ -416,7 +416,10 @@ class DmfsTasksBridgeAndDavx5Test {
             val fetchAfterDisable = bridge.fetchAllTasks()
             assertThat(fetchAfterDisable.taskLists.map { it.id }).containsExactly(list1, list2)
             assertThat(fetchAfterDisable.tasksByCollectionId.keys).containsExactly(col1)
-            assertThat(bridge.resolveTargetCollectionId(col2)).isEqualTo(col1)
+            // Explicitly addressed disabled list must NOT silently retarget to col1
+            assertThat(bridge.resolveTargetCollectionId(col2)).isNull()
+            // Unaddressed "local" task still resolves to enabled col1
+            assertThat(bridge.resolveTargetCollectionId("local")).isEqualTo(col1)
 
             val secondOutcome = coordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
             assertThat(secondOutcome).isEqualTo(
@@ -452,11 +455,11 @@ class DmfsTasksBridgeAndDavx5Test {
             )
 
             val racingBridge = object : DmfsTasksBridge by bridge {
-                override suspend fun upsertTask(task: TodoTask): String? {
-                    val rowId = bridge.upsertTask(task)
+                override suspend fun upsertTaskWithCollection(task: TodoTask): DmfsUpsertResult? {
+                    val result = bridge.upsertTaskWithCollection(task)
                     // Simulate user deleting the PENDING_CREATE task while upsertTask was in-flight
                     taskRepository.deleteLocalTask(task.id)
-                    return rowId
+                    return result
                 }
             }
             val racingCoordinator = DefaultSyncCoordinator(
@@ -496,10 +499,10 @@ class DmfsTasksBridgeAndDavx5Test {
 
             var throwOnDelete = true
             val racingBridge = object : DmfsTasksBridge by bridge {
-                override suspend fun upsertTask(task: TodoTask): String? {
-                    val rowId = bridge.upsertTask(task)
+                override suspend fun upsertTaskWithCollection(task: TodoTask): DmfsUpsertResult? {
+                    val result = bridge.upsertTaskWithCollection(task)
                     taskRepository.deleteLocalTask(task.id)
-                    return rowId
+                    return result
                 }
 
                 override suspend fun deleteTask(taskUid: String, collectionId: String): Boolean {
@@ -538,6 +541,59 @@ class DmfsTasksBridgeAndDavx5Test {
             assertThat(taskRepository.getPendingOperations()).isEmpty()
             assertThat(provider.allTaskRows()).isEmpty()
         }
+
+    @Test
+    fun dmfsContract_usesOpenTasks142MimeTypesAlarmsTzExdatesAndNoLastModifiedWrite() = runTest(testDispatcher) {
+        assertThat(DmfsTasksContract.Properties.ID).isEqualTo("property_id")
+        assertThat(DmfsTasksContract.Properties.MIMETYPE_CATEGORY).isEqualTo("vnd.android.cursor.item/category")
+        assertThat(DmfsTasksContract.Properties.MIMETYPE_RELATION).isEqualTo("vnd.android.cursor.item/relation")
+        assertThat(DmfsTasksContract.Properties.MIMETYPE_ALARM).isEqualTo("vnd.android.cursor.item/alarm")
+        assertThat(ContentResolverDmfsTasksBridge.alarmActionToDmfs(ReminderAction.DISPLAY)).isEqualTo(1)
+        assertThat(ContentResolverDmfsTasksBridge.alarmActionToDmfs(ReminderAction.EMAIL)).isEqualTo(2)
+        assertThat(ContentResolverDmfsTasksBridge.alarmActionToDmfs(ReminderAction.AUDIO)).isEqualTo(4)
+        assertThat(ContentResolverDmfsTasksBridge.alarmActionFromDmfs(4)).isEqualTo(ReminderAction.AUDIO)
+        assertThat(ContentResolverDmfsTasksBridge.alarmActionFromDmfs(2)).isEqualTo(ReminderAction.EMAIL)
+        assertThat(ContentResolverDmfsTasksBridge.alarmActionFromDmfs(1)).isEqualTo(ReminderAction.DISPLAY)
+
+        val exInstant = Instant.parse("2026-12-10T10:00:00Z")
+        assertThat(ContentResolverDmfsTasksBridge.formatRfc5545UtcList(listOf(exInstant)))
+            .isEqualTo("20261210T100000Z")
+        assertThat(ContentResolverDmfsTasksBridge.parseEpochInstantList("20261210T100000Z"))
+            .containsExactly(exInstant)
+
+        val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+            .create(DmfsTasksContract.AUTHORITY)
+            .get()
+        val listId = provider.insertTaskList("OpenTasks")
+        val colId = ContentResolverDmfsTasksBridge.collectionIdForList(listId)
+        val task = TodoTask(
+            id = "ot-1",
+            uid = "ot-1",
+            collectionId = colId,
+            summary = "Contract task",
+            dtStart = exInstant,
+            exDates = listOf(exInstant),
+            reminders = listOf(
+                TaskReminder(
+                    id = "rem-audio",
+                    offsetMinutes = -15,
+                    relation = ReminderRelation.START,
+                    action = ReminderAction.AUDIO,
+                ),
+            ),
+        )
+        val result = bridge.upsertTaskWithCollection(task)
+        assertThat(result).isNotNull()
+        assertThat(result!!.collectionId).isEqualTo(colId)
+        val row = provider.allTaskRows().single()
+        assertThat(row[DmfsTasksContract.Tasks.TZ]).isEqualTo("UTC")
+        assertThat(row.containsKey(DmfsTasksContract.Tasks.LAST_MODIFIED)).isFalse()
+        assertThat(row[DmfsTasksContract.Tasks.EXDATE]).isEqualTo("20261210T100000Z")
+        val pulled = bridge.fetchAllTasks().tasksByCollectionId[colId]!!.single()
+        assertThat(pulled.exDates).containsExactly(exInstant)
+        assertThat(pulled.reminders.single().action).isEqualTo(ReminderAction.AUDIO)
+        assertThat(pulled.reminders.single().relation).isEqualTo(ReminderRelation.START)
+    }
 
     class TestDmfsProvider : ContentProvider() {
         var denyRead = false
@@ -580,8 +636,13 @@ class DmfsTasksBridgeAndDavx5Test {
 
         fun insertRawTask(values: ContentValues): Long = ContentUris.parseId(insert(DmfsTasksContract.TASKS_URI, values)!!)
 
-        fun insertRawProperty(values: ContentValues): Long =
-            ContentUris.parseId(insert(DmfsTasksContract.PROPERTIES_URI, values)!!)
+        fun insertRawProperty(values: ContentValues): Long {
+            val id = seq.getAndIncrement()
+            val row = linkedMapOf<String, Any?>(DmfsTasksContract.Properties.ID to id)
+            values.valueSet().forEach { row[it.key] = it.value }
+            props += row
+            return id
+        }
 
         fun insertRawAlarm(values: ContentValues): Long =
             ContentUris.parseId(insert(DmfsTasksContract.ALARMS_URI, values)!!)
@@ -599,9 +660,10 @@ class DmfsTasksBridgeAndDavx5Test {
         ): Cursor? {
             if (denyRead) throw SecurityException("READ_TASKS denied")
             val (table, id) = resolve(uri) ?: return null
-            val rows = if (id == null) table else table.filter { it["_id"] == id }
+            val idKey = if (table === props) DmfsTasksContract.Properties.ID else "_id"
+            val rows = if (id == null) table else table.filter { it[idKey] == id }
             val cols = projection?.toList()
-                ?: rows.flatMap { it.keys }.distinct().ifEmpty { listOf("_id") }
+                ?: rows.flatMap { it.keys }.distinct().ifEmpty { listOf(idKey) }
             val cursor = MatrixCursor(cols.toTypedArray())
             rows.forEach { row -> cursor.addRow(cols.map { row[it] }.toTypedArray()) }
             return cursor
@@ -610,7 +672,8 @@ class DmfsTasksBridgeAndDavx5Test {
         override fun insert(uri: Uri, values: ContentValues?): Uri? {
             val (table, _) = resolve(uri) ?: return null
             val id = seq.getAndIncrement()
-            val row = linkedMapOf<String, Any?>("_id" to id)
+            val idKey = if (table === props) DmfsTasksContract.Properties.ID else "_id"
+            val row = linkedMapOf<String, Any?>(idKey to id)
             values?.valueSet()?.forEach { row[it.key] = it.value }
             table += row
             return ContentUris.withAppendedId(uri, id)
@@ -618,8 +681,9 @@ class DmfsTasksBridgeAndDavx5Test {
 
         override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int {
             val (table, id) = resolve(uri) ?: return 0
+            val idKey = if (table === props) DmfsTasksContract.Properties.ID else "_id"
             var count = 0
-            table.filter { id == null || it["_id"] == id }.forEach { row ->
+            table.filter { id == null || it[idKey] == id }.forEach { row ->
                 values?.valueSet()?.forEach { row[it.key] = it.value }
                 count++
             }
@@ -628,12 +692,13 @@ class DmfsTasksBridgeAndDavx5Test {
 
         override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int {
             val (table, id) = resolve(uri) ?: return 0
+            val idKey = if (table === props) DmfsTasksContract.Properties.ID else "_id"
             if (id == null) {
                 val c = table.size
                 table.clear()
                 return c
             }
-            return if (table.removeAll { it["_id"] == id }) 1 else 0
+            return if (table.removeAll { it[idKey] == id }) 1 else 0
         }
 
         override fun getType(uri: Uri): String? = null

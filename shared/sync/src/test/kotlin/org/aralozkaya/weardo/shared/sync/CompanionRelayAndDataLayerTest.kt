@@ -396,7 +396,7 @@ class CompanionRelayAndDataLayerTest {
                     ),
                 ),
                 directories = listOf(remoteDir),
-                generatedAtEpochMs = 3000L,
+                generatedAtEpochMs = System.currentTimeMillis() + 5_000L,
             )
 
             coordinator.syncNow(SyncTrigger.COMPANION_RELAY)
@@ -832,7 +832,7 @@ class CompanionRelayAndDataLayerTest {
             gatedDataLayer.snapshot = WearTasksSnapshotPayload(
                 tasks = emptyList(),
                 directories = listOf(remoteDir),
-                generatedAtEpochMs = 3000L,
+                generatedAtEpochMs = System.currentTimeMillis() + 5_000L,
             )
             val outcome2 = coordinator.syncNow(SyncTrigger.COMPANION_RELAY)
             assertThat(outcome2).isInstanceOf(SyncOutcome.Success::class.java)
@@ -929,11 +929,62 @@ class CompanionRelayAndDataLayerTest {
             gatedDataLayer.snapshot = WearTasksSnapshotPayload(
                 tasks = emptyList(),
                 directories = listOf(remoteDir),
-                generatedAtEpochMs = 3000L,
+                generatedAtEpochMs = System.currentTimeMillis() + 5_000L,
             )
             coordinator.syncNow(SyncTrigger.COMPANION_RELAY)
             assertThat(taskRepository.getTask("w-relay-stale")).isNull()
             assertThat(taskRepository.getPendingOperations()).isEmpty()
+        }
+
+    @Test
+    fun companionRelaySync_doesNotRetireDeleteFromStaleSnapshot_orPruneUnmentionedCollections() =
+        runTest(testDispatcher) {
+            val colA = "https://dav.local/colA/"
+            val colB = "https://dav.local/colB/"
+            val taskA = TodoTask(
+                id = "a-1",
+                uid = "uid-a-1",
+                collectionId = colA,
+                summary = "Task in A",
+                etag = "\"e-a\"",
+                updatedAt = Instant.parse("2026-12-01T10:00:00Z"),
+            )
+            val taskB = TodoTask(
+                id = "b-1",
+                uid = "uid-b-1",
+                collectionId = colB,
+                summary = "Task in B",
+                etag = "\"e-b\"",
+                updatedAt = Instant.parse("2026-12-01T10:00:00Z"),
+            )
+            taskRepository.applyRemoteSyncResult(colA, listOf(taskA))
+            taskRepository.applyRemoteSyncResult(colB, listOf(taskB))
+            taskRepository.deleteLocalTask(taskA.id)
+
+            // Snapshot generated BEFORE delete mutation and ONLY containing colA (colB omitted!)
+            val fakeDataLayer = FakeWearDataLayerClient(
+                nodes = listOf(WearNodeInfo("phone-1", "Pixel 9", isNearby = true)),
+                snapshot = WearTasksSnapshotPayload(
+                    tasks = emptyList(),
+                    directories = listOf(CalDavDirectory(colA, "Col A", setOf("VTODO"), supportsVTodo = true)),
+                    generatedAtEpochMs = 1000L,
+                ),
+            )
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.COMPANION_RELAY) }
+            val coordinator = DefaultSyncCoordinator(
+                taskRepository = taskRepository,
+                settingsRepository = settingsRepository,
+                calDavClient = CalDavClient(ioDispatcher = testDispatcher),
+                wearDataLayerClient = fakeDataLayer,
+                ioDispatcher = testDispatcher,
+            )
+
+            coordinator.syncNow(SyncTrigger.COMPANION_RELAY)
+            // Stale snapshot must NOT clear the pending delete tombstone
+            assertThat(taskRepository.getTask(taskA.id)?.syncState).isEqualTo(SyncState.PENDING_DELETE)
+            assertThat(taskRepository.getPendingOperations().any { it.taskId == taskA.id }).isTrue()
+            // Narrow snapshot omitting colB must NOT delete taskB
+            assertThat(taskRepository.getTask(taskB.id)).isNotNull()
         }
 
     private class FakeWearDataLayerClient(

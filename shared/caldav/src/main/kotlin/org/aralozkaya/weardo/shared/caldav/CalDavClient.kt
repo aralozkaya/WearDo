@@ -39,6 +39,7 @@ class CalDavClient(
     private val documentBuilderFactoryProvider: () -> DocumentBuilderFactory = {
         DocumentBuilderFactory.newInstance()
     },
+    private val allowInsecureHttp: Boolean = false,
 ) {
     private val httpClient: OkHttpClient = baseClient.newBuilder()
         .followRedirects(false)
@@ -51,11 +52,13 @@ class CalDavClient(
     suspend fun discoverVTodoDirectories(
         principalOrHomeUrl: String,
         credentials: CalDavCredentials,
+        authorizedOrigin: HttpUrl? = null,
     ): List<CalDavDirectory> = withContext(ioDispatcher) {
         val startUrl = principalOrHomeUrl.toHttpUrlOrNull()
             ?: throw CalDavParseException("Invalid CalDAV URL: $principalOrHomeUrl")
+        val trustedOrigin = authorizedOrigin ?: startUrl
 
-        val homeUrl = resolveCalendarHomeUrl(startUrl, credentials)
+        val homeUrl = resolveCalendarHomeUrl(startUrl, credentials, trustedOrigin)
         val propfindBody = PROPFIND_COLLECTIONS_BODY.toRequestBody(XML_MEDIA_TYPE)
         val xml = executeXmlDav(
             url = homeUrl,
@@ -63,17 +66,20 @@ class CalDavClient(
             depth = "1",
             body = propfindBody,
             credentials = credentials,
+            authorizedOrigin = trustedOrigin,
         )
 
-        parseDirectories(xml, homeUrl).filter { it.supportsVTodo }
+        parseDirectories(xml).filter { it.supportsVTodo }
     }
 
     suspend fun fetchTasks(
         collectionUrl: String,
         credentials: CalDavCredentials,
+        authorizedOrigin: HttpUrl? = null,
     ): CalDavFetchResult = withContext(ioDispatcher) {
         val targetUrl = collectionUrl.toHttpUrlOrNull()
             ?: throw CalDavParseException("Invalid collection URL: $collectionUrl")
+        val trustedOrigin = authorizedOrigin ?: targetUrl
 
         val reportBody = REPORT_VTODO_QUERY_BODY.toRequestBody(XML_MEDIA_TYPE)
         val xml = executeXmlDav(
@@ -82,6 +88,7 @@ class CalDavClient(
             depth = "1",
             body = reportBody,
             credentials = credentials,
+            authorizedOrigin = trustedOrigin,
         )
 
         parseCalendarQueryResult(xml, targetUrl, collectionUrl)
@@ -91,19 +98,25 @@ class CalDavClient(
         collectionUrl: String,
         task: TodoTask,
         credentials: CalDavCredentials,
+        authorizedOrigin: HttpUrl? = null,
     ): String = withContext(ioDispatcher) {
         val baseUrl = collectionUrl.toHttpUrlOrNull()
             ?: throw CalDavParseException("Invalid collection URL: $collectionUrl")
+        val trustedOrigin = authorizedOrigin ?: baseUrl
 
         val taskUrl = resolveTaskUrl(baseUrl, task)
         val icsPayload = icsCodec.exportTasks(listOf(task))
         val requestBody = icsPayload.toRequestBody(ICS_MEDIA_TYPE)
 
         val headers = mutableMapOf<String, String>()
-        val normalizedEtag = EtagUtils.normalizeStrongEtag(task.etag)
-        if (normalizedEtag != null) {
-            headers["If-Match"] = normalizedEtag
-        } else {
+        val normalizedEtag = EtagUtils.normalizeEtag(task.etag)
+        val strongEtag = EtagUtils.normalizeStrongEtag(task.etag)
+        if (strongEtag != null) {
+            headers["If-Match"] = strongEtag
+        } else if (normalizedEtag == null) {
+            // Only send If-None-Match: * on a true create with no prior ETag.
+            // If a weak ETag is stored, omit both If-Match and If-None-Match rather than
+            // fabricating a strong ETag or falsely asserting creation-only semantics.
             headers["If-None-Match"] = "*"
         }
 
@@ -113,6 +126,7 @@ class CalDavClient(
             body = requestBody,
             headers = headers,
             credentials = credentials,
+            authorizedOrigin = trustedOrigin,
         ) { response ->
             when {
                 response.code == 412 -> {
@@ -142,25 +156,27 @@ class CalDavClient(
                         message = appendErrorDetail("PUT failed with HTTP ${response.code}", detail),
                     )
                 }
-                else -> EtagUtils.normalizeStrongEtag(response.header("ETag"))
+                else -> EtagUtils.normalizeEtag(response.header("ETag"))
             }
         }
 
-        responseEtag ?: fetchEtagFallback(taskUrl, credentials) ?: ""
+        responseEtag ?: ""
     }
 
     suspend fun deleteTask(
         taskUrl: String,
         etag: String?,
         credentials: CalDavCredentials,
+        authorizedOrigin: HttpUrl? = null,
     ) = withContext(ioDispatcher) {
         val targetUrl = taskUrl.toHttpUrlOrNull()
             ?: throw CalDavParseException("Invalid task URL: $taskUrl")
+        val trustedOrigin = authorizedOrigin ?: targetUrl
 
         val headers = mutableMapOf<String, String>()
-        val normalizedEtag = EtagUtils.normalizeStrongEtag(etag)
-        if (normalizedEtag != null) {
-            headers["If-Match"] = normalizedEtag
+        val strongEtag = EtagUtils.normalizeStrongEtag(etag)
+        if (strongEtag != null) {
+            headers["If-Match"] = strongEtag
         }
 
         executeWithRedirects(
@@ -169,6 +185,7 @@ class CalDavClient(
             body = null,
             headers = headers,
             credentials = credentials,
+            authorizedOrigin = trustedOrigin,
         ) { response ->
             when {
                 response.code == 412 -> {
@@ -207,54 +224,20 @@ class CalDavClient(
         if (remoteHref != null) {
             collectionUrl.resolve(remoteHref)?.let { return it }
         }
-        val cleanUid = task.uid.replace("/", "_")
         return collectionUrl.newBuilder()
             .apply {
                 if (collectionUrl.encodedPathSegments.lastOrNull() == "") {
                     removePathSegment(collectionUrl.pathSize - 1)
                 }
             }
-            .addPathSegment("$cleanUid.ics")
+            .addPathSegment("${task.uid}.ics")
             .build()
-    }
-
-    private fun fetchEtagFallback(taskUrl: HttpUrl, credentials: CalDavCredentials): String? {
-        val headEtag = try {
-            executeWithRedirects(
-                initialUrl = taskUrl,
-                method = "HEAD",
-                body = null,
-                headers = emptyMap(),
-                credentials = credentials,
-            ) { response ->
-                if (response.isSuccessful) {
-                    EtagUtils.normalizeStrongEtag(response.header("ETag"))
-                } else {
-                    null
-                }
-            }
-        } catch (_: CalDavException) {
-            null
-        }
-        if (headEtag != null) return headEtag
-
-        return try {
-            val xml = executeXmlDav(
-                url = taskUrl,
-                method = "PROPFIND",
-                depth = "0",
-                body = PROPFIND_ETAG_BODY.toRequestBody(XML_MEDIA_TYPE),
-                credentials = credentials,
-            )
-            extractFirstGetEtag(xml)
-        } catch (_: CalDavException) {
-            null
-        }
     }
 
     private fun resolveCalendarHomeUrl(
         startUrl: HttpUrl,
         credentials: CalDavCredentials,
+        authorizedOrigin: HttpUrl,
     ): HttpUrl {
         val initialDoc = try {
             executeXmlDav(
@@ -263,9 +246,12 @@ class CalDavClient(
                 depth = "0",
                 body = PROPFIND_DISCOVERY_BODY.toRequestBody(XML_MEDIA_TYPE),
                 credentials = credentials,
+                authorizedOrigin = authorizedOrigin,
             )
         } catch (auth: CalDavAuthException) {
             throw auth
+        } catch (sec: CalDavSecurityException) {
+            throw sec
         } catch (ex: CalDavException) {
             if (ex is CalDavHttpException && ex.statusCode == 0) {
                 throw ex
@@ -279,12 +265,15 @@ class CalDavClient(
                     depth = "0",
                     body = PROPFIND_DISCOVERY_BODY.toRequestBody(XML_MEDIA_TYPE),
                     credentials = credentials,
+                    authorizedOrigin = authorizedOrigin,
                 )
             } else {
                 // Direct calendar-home or collection fallback when server rejects Depth:0 discovery
                 return startUrl
             }
         }
+
+        requireMultistatusRoot(initialDoc.doc, "discovery at ${initialDoc.finalUrl}")
 
         val homeHref = extractFirstHrefInProp(initialDoc.doc, CALDAV_NS, "calendar-home-set")
         if (homeHref != null) {
@@ -301,14 +290,18 @@ class CalDavClient(
                     depth = "0",
                     body = PROPFIND_HOME_SET_BODY.toRequestBody(XML_MEDIA_TYPE),
                     credentials = credentials,
+                    authorizedOrigin = authorizedOrigin,
                 )
             } catch (auth: CalDavAuthException) {
                 throw auth
+            } catch (sec: CalDavSecurityException) {
+                throw sec
             } catch (_: CalDavNotFoundException) {
                 null
             }
 
             if (principalDoc != null) {
+                requireMultistatusRoot(principalDoc.doc, "principal lookup at ${principalDoc.finalUrl}")
                 val resolvedHome = extractFirstHrefInProp(principalDoc.doc, CALDAV_NS, "calendar-home-set")
                 if (resolvedHome != null) {
                     principalDoc.finalUrl.resolve(resolvedHome)?.let { return it }
@@ -325,9 +318,12 @@ class CalDavClient(
                     depth = "0",
                     body = PROPFIND_DISCOVERY_BODY.toRequestBody(XML_MEDIA_TYPE),
                     credentials = credentials,
+                    authorizedOrigin = authorizedOrigin,
                 )
             } catch (auth: CalDavAuthException) {
                 throw auth
+            } catch (sec: CalDavSecurityException) {
+                throw sec
             } catch (http: CalDavHttpException) {
                 if (http.statusCode == 0) throw http
                 null
@@ -335,6 +331,7 @@ class CalDavClient(
                 null
             }
             if (wkResult != null) {
+                requireMultistatusRoot(wkResult.doc, ".well-known discovery at ${wkResult.finalUrl}")
                 val wkHome = extractFirstHrefInProp(wkResult.doc, CALDAV_NS, "calendar-home-set")
                 if (wkHome != null) {
                     wkResult.finalUrl.resolve(wkHome)?.let { return it }
@@ -348,7 +345,9 @@ class CalDavClient(
                         depth = "0",
                         body = PROPFIND_HOME_SET_BODY.toRequestBody(XML_MEDIA_TYPE),
                         credentials = credentials,
+                        authorizedOrigin = authorizedOrigin,
                     )
+                    requireMultistatusRoot(pDoc.doc, "well-known principal lookup at ${pDoc.finalUrl}")
                     val resolved = extractFirstHrefInProp(pDoc.doc, CALDAV_NS, "calendar-home-set")
                     if (resolved != null) {
                         pDoc.finalUrl.resolve(resolved)?.let { return it }
@@ -371,12 +370,14 @@ class CalDavClient(
         depth: String,
         body: RequestBody,
         credentials: CalDavCredentials,
+        authorizedOrigin: HttpUrl = url,
     ): XmlResult = executeWithRedirects(
         initialUrl = url,
         method = method,
         body = body,
         headers = mapOf("Depth" to depth),
         credentials = credentials,
+        authorizedOrigin = authorizedOrigin,
     ) { response ->
         when {
             response.code == 401 || response.code == 403 -> {
@@ -417,12 +418,24 @@ class CalDavClient(
         body: RequestBody?,
         headers: Map<String, String>,
         credentials: CalDavCredentials,
+        authorizedOrigin: HttpUrl = initialUrl,
         handler: (Response) -> T,
     ): T {
         var currentUrl = initialUrl
         val basicAuth = Credentials.basic(credentials.username, credentials.password, Charsets.UTF_8)
+        val isMutating = method.equals("PUT", ignoreCase = true) ||
+            method.equals("DELETE", ignoreCase = true) ||
+            method.equals("POST", ignoreCase = true) ||
+            method.equals("PATCH", ignoreCase = true)
 
         for (hop in 0..MAX_REDIRECTS) {
+            val sendAuth = shouldSendAuth(authorizedOrigin, currentUrl)
+            if (sendAuth && !currentUrl.isHttps && !allowInsecureHttp) {
+                throw CalDavSecurityException(
+                    "Refusing to send credentials over insecure HTTP (${currentUrl.scheme}://${currentUrl.host}). Use HTTPS.",
+                )
+            }
+
             val requestBuilder = Request.Builder()
                 .url(currentUrl)
                 .method(method, body)
@@ -431,7 +444,7 @@ class CalDavClient(
                 requestBuilder.header(k, v)
             }
 
-            if (shouldSendAuth(initialUrl, currentUrl)) {
+            if (sendAuth) {
                 requestBuilder.header("Authorization", basicAuth)
             }
 
@@ -449,8 +462,19 @@ class CalDavClient(
                                 statusCode = response.code,
                                 message = "Redirect ${response.code} without Location header",
                             )
-                        currentUrl = currentUrl.resolve(location)
+                        val nextUrl = currentUrl.resolve(location)
                             ?: throw CalDavParseException("Invalid redirect Location: $location")
+                        if (currentUrl.isHttps && !nextUrl.isHttps && !allowInsecureHttp) {
+                            throw CalDavSecurityException(
+                                "Refusing HTTPS-to-HTTP redirect downgrade to ${nextUrl.host}.",
+                            )
+                        }
+                        if (isMutating && !shouldSendAuth(authorizedOrigin, nextUrl)) {
+                            throw CalDavSecurityException(
+                                "Refusing cross-origin redirect for $method request to ${nextUrl.host}.",
+                            )
+                        }
+                        currentUrl = nextUrl
                     } else {
                         return handler(response)
                     }
@@ -467,10 +491,10 @@ class CalDavClient(
         throw CalDavHttpException(statusCode = 0, message = "Exceeded redirect limit")
     }
 
-    internal fun shouldSendAuth(initialUrl: HttpUrl, targetUrl: HttpUrl): Boolean {
-        if (!initialUrl.host.equals(targetUrl.host, ignoreCase = true)) return false
-        val sameOrigin = initialUrl.scheme == targetUrl.scheme && initialUrl.port == targetUrl.port
-        val safeHttpsUpgrade = initialUrl.scheme == "http" && targetUrl.isHttps
+    internal fun shouldSendAuth(authorizedOrigin: HttpUrl, targetUrl: HttpUrl): Boolean {
+        if (!authorizedOrigin.host.equals(targetUrl.host, ignoreCase = true)) return false
+        val sameOrigin = authorizedOrigin.scheme == targetUrl.scheme && authorizedOrigin.port == targetUrl.port
+        val safeHttpsUpgrade = authorizedOrigin.scheme == "http" && targetUrl.isHttps
         return sameOrigin || safeHttpsUpgrade
     }
 
@@ -522,13 +546,26 @@ class CalDavClient(
         return factory.newDocumentBuilder()
     }
 
-    private fun parseDirectories(xml: XmlResult, homeUrl: HttpUrl): List<CalDavDirectory> {
+    private fun requireMultistatusRoot(doc: Document, context: String) {
+        val root = doc.documentElement
+            ?: throw CalDavParseException("Empty XML document for $context")
+        val isMultistatus = root.localName.equals("multistatus", ignoreCase = true) &&
+            root.namespaceURI == DAV_NS
+        if (!isMultistatus) {
+            throw CalDavParseException(
+                "Expected WebDAV <multistatus> response for $context, got <${root.tagName}>",
+            )
+        }
+    }
+
+    private fun parseDirectories(xml: XmlResult): List<CalDavDirectory> {
+        requireMultistatusRoot(xml.doc, "directory listing at ${xml.finalUrl}")
         val responses = elementsByTagNameNs(xml.doc.documentElement, DAV_NS, "response")
         val directories = mutableListOf<CalDavDirectory>()
 
         for (responseEl in responses) {
             val hrefText = firstDirectChildText(responseEl, DAV_NS, "href")?.trim() ?: continue
-            val resolvedUrl = homeUrl.resolve(hrefText)?.toString() ?: continue
+            val resolvedUrl = xml.finalUrl.resolve(hrefText)?.toString() ?: continue
 
             val okProps = okPropElements(responseEl)
             if (okProps.isEmpty()) continue
@@ -609,29 +646,81 @@ class CalDavClient(
         targetUrl: HttpUrl,
         collectionId: String,
     ): CalDavFetchResult {
+        requireMultistatusRoot(xml.doc, "calendar-query at ${xml.finalUrl}")
         val responses = elementsByTagNameNs(xml.doc.documentElement, DAV_NS, "response")
         val items = mutableListOf<CalDavFetchedTask>()
         val allTasks = mutableListOf<TodoTask>()
 
+        val normalizedCollectionPath = targetUrl.encodedPath.trimEnd('/')
+        val normalizedFinalCollectionPath = xml.finalUrl.encodedPath.trimEnd('/')
+
         for (responseEl in responses) {
             val hrefText = firstDirectChildText(responseEl, DAV_NS, "href")?.trim() ?: continue
-            val resolvedHref = targetUrl.resolve(hrefText)?.toString() ?: hrefText
+            val resolvedHttpUrl = xml.finalUrl.resolve(hrefText)
+            val resolvedHref = resolvedHttpUrl?.toString() ?: hrefText
+            val isCollectionSelf = resolvedHttpUrl != null &&
+                (resolvedHttpUrl.encodedPath.trimEnd('/') == normalizedCollectionPath ||
+                    resolvedHttpUrl.encodedPath.trimEnd('/') == normalizedFinalCollectionPath)
+
+            val responseStatusText = firstDirectChildText(responseEl, DAV_NS, "status")
+            if (!responseStatusText.isNullOrBlank()) {
+                val statusCode = parseHttpStatusCode(responseStatusText)
+                if (statusCode == null || statusCode !in 200..299) {
+                    throw CalDavHttpException(
+                        statusCode = statusCode ?: 500,
+                        message = "Incomplete CalDAV REPORT response: item $resolvedHref returned status ${statusCode ?: responseStatusText.trim()}",
+                    )
+                }
+            }
+
+            val propstats = directChildren(responseEl, DAV_NS, "propstat")
+            for (propstat in propstats) {
+                val statusText = firstDirectChildText(propstat, DAV_NS, "status") ?: ""
+                val statusCode = parseHttpStatusCode(statusText)
+                if (statusCode != null && statusCode !in 200..299) {
+                    val hasCalendarDataProp = directChildren(propstat, DAV_NS, "prop").any { prop ->
+                        firstDirectChild(prop, CALDAV_NS, "calendar-data") != null
+                    }
+                    if (hasCalendarDataProp && !isCollectionSelf) {
+                        throw CalDavHttpException(
+                            statusCode = statusCode,
+                            message = "Failed to retrieve calendar-data for $resolvedHref (HTTP $statusCode)",
+                        )
+                    }
+                }
+            }
+
             val okProps = okPropElements(responseEl)
-            if (okProps.isEmpty()) continue
+            if (okProps.isEmpty()) {
+                if (!isCollectionSelf && propstats.isNotEmpty()) {
+                    throw CalDavHttpException(
+                        statusCode = 500,
+                        message = "Incomplete CalDAV REPORT response: missing 200 OK propstat for $resolvedHref",
+                    )
+                }
+                continue
+            }
 
             var etag: String? = null
             var calendarData: String? = null
 
             for (propEl in okProps) {
                 firstDirectChildText(propEl, DAV_NS, "getetag")?.takeIf { it.isNotBlank() }?.let {
-                    etag = EtagUtils.normalizeStrongEtag(it)
+                    etag = EtagUtils.normalizeEtag(it)
                 }
                 firstDirectChildText(propEl, CALDAV_NS, "calendar-data")?.takeIf { it.isNotBlank() }?.let {
                     calendarData = it
                 }
             }
 
-            val rawIcs = calendarData ?: continue
+            val rawIcs = calendarData ?: run {
+                if (!isCollectionSelf) {
+                    throw CalDavParseException(
+                        "Incomplete CalDAV REPORT response: missing calendar-data for $resolvedHref",
+                    )
+                }
+                continue
+            }
             val parsedTasks = try {
                 icsCodec.parseTasks(rawIcs, defaultCollectionId = collectionId)
             } catch (ex: IcsParseException) {
@@ -683,19 +772,6 @@ class CalDavClient(
         return null
     }
 
-    private fun extractFirstGetEtag(xml: XmlResult): String? {
-        val responses = elementsByTagNameNs(xml.doc.documentElement, DAV_NS, "response")
-        for (responseEl in responses) {
-            for (propEl in okPropElements(responseEl)) {
-                val etag = firstDirectChildText(propEl, DAV_NS, "getetag")
-                if (!etag.isNullOrBlank()) {
-                    return EtagUtils.normalizeStrongEtag(etag)
-                }
-            }
-        }
-        return null
-    }
-
     private fun okPropElements(responseEl: Element): List<Element> {
         val propstats = directChildren(responseEl, DAV_NS, "propstat")
         if (propstats.isEmpty()) {
@@ -712,10 +788,13 @@ class CalDavClient(
         return okProps
     }
 
-    private fun isHttp200Status(statusLine: String): Boolean {
+    private fun parseHttpStatusCode(statusLine: String): Int? {
         val parts = statusLine.trim().split(Regex("\\s+"))
-        return parts.size >= 2 && parts[1] == "200"
+        return parts.getOrNull(1)?.toIntOrNull()
     }
+
+    private fun isHttp200Status(statusLine: String): Boolean =
+        parseHttpStatusCode(statusLine) == 200
 
     private fun elementsByTagNameNs(root: Element, ns: String, localName: String): List<Element> {
         val result = mutableListOf<Element>()
@@ -860,15 +939,6 @@ class CalDavClient(
                 <C:supported-calendar-component-set/>
                 <CS:getctag/>
                 <D:sync-token/>
-              </D:prop>
-            </D:propfind>
-        """.trimIndent()
-
-        private val PROPFIND_ETAG_BODY = """
-            <?xml version="1.0" encoding="utf-8"?>
-            <D:propfind xmlns:D="DAV:">
-              <D:prop>
-                <D:getetag/>
               </D:prop>
             </D:propfind>
         """.trimIndent()

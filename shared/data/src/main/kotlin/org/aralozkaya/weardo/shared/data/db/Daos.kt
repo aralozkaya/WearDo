@@ -38,8 +38,16 @@ interface TaskDao {
     suspend fun getTaskById(id: String): TaskWithReminders?
 
     @Transaction
-    @Query("SELECT * FROM tasks WHERE collectionId = :collectionId AND uid = :uid LIMIT 1")
+    @Query("SELECT * FROM tasks WHERE collectionId = :collectionId AND uid = :uid AND recurrenceId = '' LIMIT 1")
     suspend fun getTaskByCollectionAndUid(collectionId: String, uid: String): TaskWithReminders?
+
+    @Transaction
+    @Query("SELECT * FROM tasks WHERE collectionId = :collectionId AND uid = :uid AND recurrenceId = :recurrenceId LIMIT 1")
+    suspend fun getTaskByCollectionUidAndRecurrenceId(
+        collectionId: String,
+        uid: String,
+        recurrenceId: String,
+    ): TaskWithReminders?
 
     @Transaction
     @Query("SELECT * FROM tasks WHERE collectionId = :collectionId")

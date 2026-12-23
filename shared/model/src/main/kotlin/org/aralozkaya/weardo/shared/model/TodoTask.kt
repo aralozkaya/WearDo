@@ -79,7 +79,11 @@ data class TaskReminder(
     val description: String? = null,
     val repeatCount: Int = 0,
     val snoozeDurationMinutes: Int? = null,
-)
+    val offsetSeconds: Int? = null,
+) {
+    val effectiveOffsetSeconds: Long
+        get() = offsetSeconds?.toLong() ?: (offsetMinutes.toLong() * 60L)
+}
 
 @Serializable
 enum class SyncState {
@@ -113,6 +117,7 @@ data class RecurrenceRule(
     val byDay: List<String> = emptyList(),
     val byMonthDay: List<Int> = emptyList(),
     val byMonth: List<Int> = emptyList(),
+    val extraParts: Map<String, String> = emptyMap(),
 )
 
 /**
@@ -143,4 +148,7 @@ data class TodoTask(
     val extraProperties: Map<String, String> = emptyMap(),
     val sequence: Int = 0,
     val remoteHref: String? = null,
+    val dtStamp: Instant? = null,
+    val recurrenceId: String? = null,
+    val temporalMetadata: Map<String, String> = emptyMap(),
 )

@@ -37,6 +37,14 @@ object TaskSnapshotMatcher {
 
     private fun normalizedReminderKeys(reminders: List<TaskReminder>): List<String> =
         reminders.map {
-            "${it.offsetMinutes}|${it.relation.name}|${it.action.name}|${it.triggerAt.truncateToSeconds()?.toEpochMilli()}"
+            listOf(
+                it.effectiveOffsetSeconds.toString(),
+                it.relation.name,
+                it.action.name,
+                it.triggerAt.truncateToSeconds()?.toEpochMilli()?.toString().orEmpty(),
+                it.description?.trim().orEmpty(),
+                it.repeatCount.toString(),
+                it.snoozeDurationMinutes?.toString().orEmpty(),
+            ).joinToString("|")
         }.sorted()
 }

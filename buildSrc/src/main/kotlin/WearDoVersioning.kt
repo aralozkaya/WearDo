@@ -174,20 +174,63 @@ object WearDoVersioning {
         channel: String?,
         preNumber: Int?,
     ): Int {
-        if (major == 0 && minor == 0 && patch == 0 && channel == null) {
-            return 1
+        require(major in 0..200) {
+            "Major version $major exceeds supported versionCode range (0..200)."
         }
-        val base = ((major.coerceIn(0, 200) * 100 + minor.coerceIn(0, 99)) * 100 + patch.coerceIn(0, 99)) * 1000
+        require(minor in 0..99) {
+            "Minor version $minor exceeds supported versionCode range (0..99)."
+        }
+        require(patch in 0..99) {
+            "Patch version $patch exceeds supported versionCode range (0..99)."
+        }
+        val base = ((major * 100 + minor) * 100 + patch) * 1000
         val n = preNumber ?: 0
-        val stageOffset = when (channel) {
-            "dev", "snapshot", "nightly", "canary" -> 100 + n.coerceIn(0, 99)
-            "alpha" -> 200 + n.coerceIn(0, 199)
-            "beta" -> 400 + n.coerceIn(0, 199)
-            "pre", "preview" -> 600 + n.coerceIn(0, 99)
-            "rc" -> 700 + n.coerceIn(0, 199)
-            null -> 900
-            else -> 50 + n.coerceIn(0, 49)
+        require(n >= 0) {
+            "Prerelease number $n must be non-negative."
         }
-        return (base + stageOffset).coerceIn(1, 2_100_000_000)
+        val stageOffset = when (channel) {
+            "dev", "snapshot", "nightly", "canary" -> {
+                require(n in 0..99) {
+                    "Prerelease number $n for channel '$channel' exceeds supported versionCode range (0..99)."
+                }
+                100 + n
+            }
+            "alpha" -> {
+                require(n in 0..199) {
+                    "Prerelease number $n for channel '$channel' exceeds supported versionCode range (0..199)."
+                }
+                200 + n
+            }
+            "beta" -> {
+                require(n in 0..199) {
+                    "Prerelease number $n for channel '$channel' exceeds supported versionCode range (0..199)."
+                }
+                400 + n
+            }
+            "pre", "preview" -> {
+                require(n in 0..99) {
+                    "Prerelease number $n for channel '$channel' exceeds supported versionCode range (0..99)."
+                }
+                600 + n
+            }
+            "rc" -> {
+                require(n in 0..199) {
+                    "Prerelease number $n for channel '$channel' exceeds supported versionCode range (0..199)."
+                }
+                700 + n
+            }
+            null -> 900
+            else -> {
+                require(n in 0..49) {
+                    "Prerelease number $n for channel '$channel' exceeds supported versionCode range (0..49)."
+                }
+                50 + n
+            }
+        }
+        val code = base + stageOffset
+        require(code in 1..2_100_000_000) {
+            "Computed versionCode $code is outside supported Android range (1..2100000000)."
+        }
+        return code
     }
 }

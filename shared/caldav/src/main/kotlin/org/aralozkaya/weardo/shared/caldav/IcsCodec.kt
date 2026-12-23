@@ -8,6 +8,7 @@ import biweekly.component.VAlarm
 import biweekly.component.VTodo
 import biweekly.io.ParseContext
 import biweekly.io.ParseWarning
+import biweekly.io.TimezoneAssignment
 import biweekly.io.TimezoneInfo
 import biweekly.io.WriteContext
 import biweekly.io.scribe.property.RecurrenceRuleScribe
@@ -24,10 +25,12 @@ import biweekly.property.ICalProperty
 import biweekly.property.ProductId
 import biweekly.property.RawProperty
 import biweekly.property.RecurrenceDates
+import biweekly.property.RecurrenceId
 import biweekly.property.RecurrenceRule
 import biweekly.property.RelatedTo
 import biweekly.property.Status
 import biweekly.property.Trigger
+import biweekly.util.DateTimeComponents
 import biweekly.util.Duration
 import biweekly.util.ICalDate
 import org.aralozkaya.weardo.shared.model.DateTimeUtils
@@ -40,9 +43,14 @@ import org.aralozkaya.weardo.shared.model.TaskValidation
 import org.aralozkaya.weardo.shared.model.TodoTask
 import java.nio.charset.StandardCharsets
 import java.time.Instant
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import java.util.Date
+import java.util.TimeZone
 import java.util.UUID
 import kotlin.math.abs
 
@@ -73,7 +81,13 @@ object IcsCodec {
         "SEQUENCE",
         "DURATION",
         "TRIGGER",
+        "RECURRENCE-ID",
     )
+
+    private val DATE_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyyMMdd")
+    private val LOCAL_DATETIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss")
+    private val UTC_DATETIME_FORMATTER: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'").withZone(ZoneOffset.UTC)
 
     private val STRICT_VALARM_PROPS = setOf(
         "TRIGGER",
@@ -138,8 +152,9 @@ object IcsCodec {
         val calendar = ICalendar().apply {
             productId = ProductId("-//WearDo//WearDo CalDAV 1.0//EN")
         }
+        val tzInfo = calendar.timezoneInfo
         for (task in tasks) {
-            calendar.addTodo(modelToVTodo(task))
+            calendar.addTodo(modelToVTodo(task, tzInfo))
         }
         val unfolded = Biweekly.write(calendar).foldLines(false).go()
         return foldIcsContent(unfolded)
@@ -344,14 +359,34 @@ object IcsCodec {
         val priority = TaskValidation.clampPriority(vtodo.priority?.value ?: 0)
         val percentComplete = TaskValidation.clampPercentComplete(vtodo.percentComplete?.value ?: 0)
 
-        val dtStart = vtodo.dateStart?.value?.let { icDateToInstant(it) }
-        val explicitDue = vtodo.dateDue?.value?.let { icDateToInstant(it) }
+        val dtStartProp = vtodo.dateStart
+        val dtStart = dtStartProp?.value?.let { icDateToInstant(it) }
+        val explicitDueProp = vtodo.dateDue
+        val explicitDue = explicitDueProp?.value?.let { icDateToInstant(it) }
         val duration = vtodo.duration?.value
         val due = when {
             explicitDue != null -> explicitDue
             dtStart != null && duration != null -> addDurationUtc(dtStart, duration)
             else -> null
         }
+
+        val temporalMetadata = linkedMapOf<String, String>()
+        if (dtStartProp?.value != null && dtStart != null) {
+            encodeTemporalSpec(dtStartProp, dtStartProp.value, dtStart, tzInfo)?.let {
+                temporalMetadata["DTSTART"] = it
+            }
+        }
+        if (explicitDueProp?.value != null && explicitDue != null) {
+            encodeTemporalSpec(explicitDueProp, explicitDueProp.value, explicitDue, tzInfo)?.let {
+                temporalMetadata["DUE"] = it
+            }
+        }
+
+        val recurrenceIdProp = vtodo.recurrenceId
+        val recurrenceId = recurrenceIdProp?.value?.let { recDate ->
+            formatRecurrenceId(recurrenceIdProp, recDate, tzInfo)
+        }
+        val taskId = if (recurrenceId != null) "$uid#$recurrenceId" else uid
 
         val categories = TaskValidation.sanitizeCategories(
             vtodo.categories.flatMap { it.values }.map(::normalizeNewlines),
@@ -367,13 +402,31 @@ object IcsCodec {
             )
         }
 
-        val exDates = vtodo.exceptionDates
-            .flatMap { it.values }
-            .map { icDateToInstant(it) }
+        val exDates = mutableListOf<Instant>()
+        val exDateSpecs = mutableListOf<String>()
+        for (exProp in vtodo.exceptionDates) {
+            for (d in exProp.values) {
+                val inst = icDateToInstant(d)
+                exDates += inst
+                exDateSpecs += encodeTemporalSpec(exProp, d, inst, tzInfo) ?: "UTC|${inst.toEpochMilli()}"
+            }
+        }
+        if (exDateSpecs.any { !it.startsWith("UTC|") }) {
+            temporalMetadata["EXDATE"] = exDateSpecs.joinToString(",")
+        }
 
-        val rDates = vtodo.recurrenceDates
-            .flatMap { it.dates }
-            .map { icDateToInstant(it) }
+        val rDates = mutableListOf<Instant>()
+        val rDateSpecs = mutableListOf<String>()
+        for (rdProp in vtodo.recurrenceDates) {
+            for (d in rdProp.dates) {
+                val inst = icDateToInstant(d)
+                rDates += inst
+                rDateSpecs += encodeTemporalSpec(rdProp, d, inst, tzInfo) ?: "UTC|${inst.toEpochMilli()}"
+            }
+        }
+        if (rDateSpecs.any { !it.startsWith("UTC|") }) {
+            temporalMetadata["RDATE"] = rDateSpecs.joinToString(",")
+        }
 
         var parentUid: String? = null
         val extraProps = linkedMapOf<String, String>()
@@ -399,10 +452,18 @@ object IcsCodec {
             }
         }
 
+        val dupExtraIndices = mutableMapOf<String, Int>()
         for (rawProp in vtodo.experimentalProperties) {
             val upper = rawProp.name.uppercase()
             if (upper in STRICT_STANDARD_PROPS) continue
-            val key = encodeRawPropertyKey(rawProp)
+            val baseKey = encodeRawPropertyKey(rawProp)
+            val key = if (baseKey !in extraProps) {
+                baseKey
+            } else {
+                val next = (dupExtraIndices[baseKey] ?: 1) + 1
+                dupExtraIndices[baseKey] = next
+                "$baseKey#$next"
+            }
             extraProps[key] = rawProp.value ?: ""
         }
 
@@ -415,17 +476,18 @@ object IcsCodec {
                     )
                 }
             }
-            alarmToReminder(uid, index, alarm)
+            alarmToReminder(taskId, index, alarm)
         }
 
+        val dtStamp = vtodo.dateTimeStamp?.value?.let { icDateToInstant(it) }
         val updatedAt = vtodo.lastModified?.value?.let { icDateToInstant(it) }
-            ?: vtodo.dateTimeStamp?.value?.let { icDateToInstant(it) }
+            ?: dtStamp
             ?: Instant.now()
 
         val sequence = (vtodo.sequence?.value ?: 0).coerceAtLeast(0)
 
         return TodoTask(
-            id = uid,
+            id = taskId,
             uid = uid,
             collectionId = defaultCollectionId,
             summary = summary,
@@ -447,17 +509,25 @@ object IcsCodec {
             updatedAt = updatedAt,
             extraProperties = extraProps,
             sequence = sequence,
+            dtStamp = dtStamp,
+            recurrenceId = recurrenceId,
+            temporalMetadata = temporalMetadata,
         )
     }
 
-    private fun modelToVTodo(task: TodoTask): VTodo {
+    private fun modelToVTodo(task: TodoTask, tzInfo: TimezoneInfo): VTodo {
         val vtodo = VTodo()
         vtodo.setUid(task.uid)
-        vtodo.setDateTimeStamp(Date.from(task.updatedAt))
+        vtodo.setDateTimeStamp(Date.from(task.dtStamp ?: task.updatedAt))
         vtodo.setLastModified(Date.from(task.updatedAt))
         vtodo.setSequence(task.sequence.coerceAtLeast(0))
         vtodo.setSummary(task.summary)
         task.description?.let { vtodo.setDescription(it) }
+
+        task.recurrenceId?.takeIf { it.isNotBlank() }?.let { rawRecId ->
+            val recProp = buildRecurrenceIdProperty(rawRecId, tzInfo)
+            vtodo.recurrenceId = recProp
+        }
 
         val status = when (task.status) {
             TaskStatus.NEEDS_ACTION -> Status.needsAction()
@@ -483,8 +553,20 @@ object IcsCodec {
             vtodo.setPercentComplete(clampedPercent)
         }
 
-        task.dtStart?.let { vtodo.dateStart = DateStart(Date.from(it)) }
-        task.due?.let { vtodo.dateDue = DateDue(Date.from(it)) }
+        task.dtStart?.let { dtStart ->
+            val dateStart = DateStart(Date.from(dtStart))
+            applyTemporalSpec(dateStart, dtStart, task.temporalMetadata["DTSTART"], tzInfo) { updated ->
+                dateStart.value = updated
+            }
+            vtodo.dateStart = dateStart
+        }
+        task.due?.let { due ->
+            val dateDue = DateDue(Date.from(due))
+            applyTemporalSpec(dateDue, due, task.temporalMetadata["DUE"], tzInfo) { updated ->
+                dateDue.value = updated
+            }
+            vtodo.dateDue = dateDue
+        }
 
         val categories = TaskValidation.sanitizeCategories(task.categories)
         if (categories.isNotEmpty()) {
@@ -519,15 +601,51 @@ object IcsCodec {
         }
 
         if (task.exDates.isNotEmpty()) {
-            val ex = ExceptionDates()
-            task.exDates.forEach { ex.values.add(ICalDate(Date.from(it), true)) }
-            vtodo.addExceptionDates(ex)
+            val specs = task.temporalMetadata["EXDATE"]?.split(',')?.takeIf { it.size == task.exDates.size }
+            if (specs != null) {
+                val grouped = linkedMapOf<String, MutableList<Pair<Instant, String>>>()
+                task.exDates.forEachIndexed { idx, inst ->
+                    val spec = specs[idx]
+                    val groupKey = temporalGroupKey(spec, inst)
+                    grouped.getOrPut(groupKey) { mutableListOf() }.add(inst to spec)
+                }
+                for ((_, entries) in grouped) {
+                    val ex = ExceptionDates()
+                    applyTemporalGroupContext(ex, entries.first().second, entries.first().first, tzInfo)
+                    for ((inst, spec) in entries) {
+                        ex.values.add(buildICalDateForSpec(inst, spec))
+                    }
+                    vtodo.addExceptionDates(ex)
+                }
+            } else {
+                val ex = ExceptionDates()
+                task.exDates.forEach { ex.values.add(ICalDate(Date.from(it), true)) }
+                vtodo.addExceptionDates(ex)
+            }
         }
 
         if (task.rDates.isNotEmpty()) {
-            val rd = RecurrenceDates()
-            task.rDates.forEach { rd.dates.add(ICalDate(Date.from(it), true)) }
-            vtodo.addRecurrenceDates(rd)
+            val specs = task.temporalMetadata["RDATE"]?.split(',')?.takeIf { it.size == task.rDates.size }
+            if (specs != null) {
+                val grouped = linkedMapOf<String, MutableList<Pair<Instant, String>>>()
+                task.rDates.forEachIndexed { idx, inst ->
+                    val spec = specs[idx]
+                    val groupKey = temporalGroupKey(spec, inst)
+                    grouped.getOrPut(groupKey) { mutableListOf() }.add(inst to spec)
+                }
+                for ((_, entries) in grouped) {
+                    val rd = RecurrenceDates()
+                    applyTemporalGroupContext(rd, entries.first().second, entries.first().first, tzInfo)
+                    for ((inst, spec) in entries) {
+                        rd.dates.add(buildICalDateForSpec(inst, spec))
+                    }
+                    vtodo.addRecurrenceDates(rd)
+                }
+            } else {
+                val rd = RecurrenceDates()
+                task.rDates.forEach { rd.dates.add(ICalDate(Date.from(it), true)) }
+                vtodo.addRecurrenceDates(rd)
+            }
         }
 
         val sanitizedParent = TaskValidation.sanitizeParentUid(task.uid, task.parentUid)
@@ -553,19 +671,20 @@ object IcsCodec {
                 continue
             }
 
-            val propName = rawKey.substringBefore(';').trim()
+            val strippedKey = stripDuplicateSuffix(rawKey)
+            val propName = strippedKey.substringBefore(';').trim()
             if (propName.isEmpty() || propName.uppercase() in STRICT_STANDARD_PROPS) {
                 continue
             }
             val rawProp = vtodo.addExperimentalProperty(propName, rawValue)
-            if (';' in rawKey) {
-                val paramPart = rawKey.substringAfter(';')
+            if (';' in strippedKey) {
+                val paramPart = strippedKey.substringAfter(';')
                 for (segment in paramPart.split(';')) {
                     val eqIdx = segment.indexOf('=')
                     if (eqIdx > 0) {
                         val pName = segment.substring(0, eqIdx).trim()
                         val pVals = segment.substring(eqIdx + 1).split(',')
-                        pVals.forEach { v -> rawProp.parameters.put(pName, v.trim()) }
+                        pVals.forEach { v -> rawProp.parameters.put(pName, percentDecodeParamValue(v.trim())) }
                     }
                 }
             }
@@ -631,15 +750,16 @@ object IcsCodec {
             ReminderRelation.START
         }
 
-        val offsetMinutes = if (triggerDuration != null) {
-            durationToSignedMinutes(triggerDuration)
+        val offsetSeconds = if (triggerDuration != null) {
+            durationToSignedSeconds(triggerDuration)
         } else {
-            0
+            0L
         }
+        val offsetMinutes = (offsetSeconds / 60L).toInt()
 
         val triggerAt = triggerDate?.let { icDateToInstant(it) }
         val repeatCount = (alarm.repeat?.value ?: 0).coerceAtLeast(0)
-        val snoozeMinutes = alarm.duration?.value?.let { abs(durationToSignedMinutes(it)) }
+        val snoozeMinutes = alarm.duration?.value?.let { abs((durationToSignedSeconds(it) / 60L).toInt()) }
 
         return TaskReminder(
             id = "$taskUid-alarm-$index",
@@ -650,6 +770,7 @@ object IcsCodec {
             description = (alarm.description?.value ?: alarm.summary?.value)?.let(::normalizeNewlines),
             repeatCount = repeatCount,
             snoozeDurationMinutes = snoozeMinutes,
+            offsetSeconds = if (triggerDuration != null) offsetSeconds.toInt() else null,
         )
     }
 
@@ -657,17 +778,25 @@ object IcsCodec {
         val trigger = if (reminder.triggerAt != null) {
             Trigger(Date.from(reminder.triggerAt))
         } else {
-            val minutes = reminder.offsetMinutes
-            val duration = Duration.builder()
-                .prior(minutes < 0)
-                .minutes(abs(minutes))
-                .build()
+            val totalSeconds = reminder.effectiveOffsetSeconds
+            val absSec = abs(totalSeconds)
+            val days = (absSec / 86_400L).toInt()
+            val remAfterDays = absSec % 86_400L
+            val hours = (remAfterDays / 3_600L).toInt()
+            val remAfterHours = remAfterDays % 3_600L
+            val minutes = (remAfterHours / 60L).toInt()
+            val seconds = (remAfterHours % 60L).toInt()
+            val durationBuilder = Duration.builder().prior(totalSeconds < 0)
+            if (days > 0) durationBuilder.days(days)
+            if (hours > 0) durationBuilder.hours(hours)
+            if (minutes > 0 || (days == 0 && hours == 0 && seconds == 0)) durationBuilder.minutes(minutes)
+            if (seconds > 0) durationBuilder.seconds(seconds)
             val related = if (reminder.relation == ReminderRelation.END) {
                 Related.END
             } else {
                 Related.START
             }
-            Trigger(duration, related)
+            Trigger(durationBuilder.build(), related)
         }
 
         val alarm = when (reminder.action) {
@@ -695,14 +824,246 @@ object IcsCodec {
         return alarm
     }
 
-    private fun durationToSignedMinutes(duration: Duration): Int {
-        val weeks = duration.weeks ?: 0
-        val days = duration.days ?: 0
-        val hours = duration.hours ?: 0
-        val minutes = duration.minutes ?: 0
-        val seconds = duration.seconds ?: 0
-        val totalMinutes = (weeks * 7 * 24 * 60) + (days * 24 * 60) + (hours * 60) + minutes + (seconds / 60)
-        return if (duration.isPrior) -totalMinutes else totalMinutes
+    private fun durationToSignedSeconds(duration: Duration): Long {
+        val weeks = (duration.weeks ?: 0).toLong()
+        val days = (duration.days ?: 0).toLong()
+        val hours = (duration.hours ?: 0).toLong()
+        val minutes = (duration.minutes ?: 0).toLong()
+        val seconds = (duration.seconds ?: 0).toLong()
+        val totalSeconds = (weeks * 7L * 86_400L) + (days * 86_400L) + (hours * 3_600L) + (minutes * 60L) + seconds
+        return if (duration.isPrior) -totalSeconds else totalSeconds
+    }
+
+    private fun encodeTemporalSpec(
+        prop: ICalProperty,
+        date: ICalDate,
+        instant: Instant,
+        tzInfo: TimezoneInfo,
+    ): String? {
+        if (!date.hasTime()) {
+            val rc = date.rawComponents
+            val dateText = if (rc != null) {
+                "%04d%02d%02d".format(rc.year, rc.month, rc.date)
+            } else {
+                DATE_FORMATTER.format(instant.atZone(ZoneOffset.UTC).toLocalDate())
+            }
+            return "DATE:$dateText|${instant.toEpochMilli()}"
+        }
+        val assignedTz = tzInfo.getTimezone(prop)
+        val tzId = assignedTz?.globalId?.takeIf { it.isNotBlank() }
+            ?: prop.parameters?.timezoneId?.takeIf { it.isNotBlank() }
+        if (tzId != null && !tzId.equals("UTC", ignoreCase = true) && !tzId.equals("Etc/UTC", ignoreCase = true)) {
+            return "TZID:$tzId|${instant.toEpochMilli()}"
+        }
+        if (tzInfo.isFloating(prop)) {
+            val rc = date.rawComponents
+            val localText = if (rc != null) {
+                "%04d%02d%02dT%02d%02d%02d".format(rc.year, rc.month, rc.date, rc.hour, rc.minute, rc.second)
+            } else {
+                LOCAL_DATETIME_FORMATTER.format(LocalDateTime.ofInstant(instant, ZoneOffset.UTC))
+            }
+            return "FLOATING:$localText|${instant.toEpochMilli()}"
+        }
+        return null
+    }
+
+    private fun formatRecurrenceId(
+        prop: RecurrenceId,
+        date: ICalDate,
+        tzInfo: TimezoneInfo,
+    ): String {
+        if (!date.hasTime()) {
+            val rc = date.rawComponents
+            val dateText = if (rc != null) {
+                "%04d%02d%02d".format(rc.year, rc.month, rc.date)
+            } else {
+                DATE_FORMATTER.format(icDateToInstant(date).atZone(ZoneOffset.UTC).toLocalDate())
+            }
+            return "DATE:$dateText"
+        }
+        val assignedTz = tzInfo.getTimezone(prop)
+        val tzId = assignedTz?.globalId?.takeIf { it.isNotBlank() }
+            ?: prop.parameters?.timezoneId?.takeIf { it.isNotBlank() }
+        val rc = date.rawComponents
+        if (tzId != null && !tzId.equals("UTC", ignoreCase = true) && !tzId.equals("Etc/UTC", ignoreCase = true)) {
+            val localText = if (rc != null) {
+                "%04d%02d%02dT%02d%02d%02d".format(rc.year, rc.month, rc.date, rc.hour, rc.minute, rc.second)
+            } else {
+                val zone = runCatching { ZoneId.of(tzId) }.getOrDefault(ZoneOffset.UTC)
+                LOCAL_DATETIME_FORMATTER.format(LocalDateTime.ofInstant(icDateToInstant(date), zone))
+            }
+            return "TZID=$tzId:$localText"
+        }
+        if (tzInfo.isFloating(prop)) {
+            val localText = if (rc != null) {
+                "%04d%02d%02dT%02d%02d%02d".format(rc.year, rc.month, rc.date, rc.hour, rc.minute, rc.second)
+            } else {
+                LOCAL_DATETIME_FORMATTER.format(LocalDateTime.ofInstant(icDateToInstant(date), ZoneOffset.UTC))
+            }
+            return "FLOATING:$localText"
+        }
+        return UTC_DATETIME_FORMATTER.format(icDateToInstant(date))
+    }
+
+    private fun buildRecurrenceIdProperty(rawRecId: String, tzInfo: TimezoneInfo): RecurrenceId {
+        return when {
+            rawRecId.startsWith("DATE:") -> {
+                val dateStr = rawRecId.removePrefix("DATE:")
+                val ld = LocalDate.parse(dateStr, DATE_FORMATTER)
+                val comps = DateTimeComponents(ld.year, ld.monthValue, ld.dayOfMonth)
+                RecurrenceId(ICalDate(comps, false))
+            }
+            rawRecId.startsWith("TZID=") -> {
+                val afterPrefix = rawRecId.removePrefix("TZID=")
+                val tzId = afterPrefix.substringBefore(':')
+                val dtStr = afterPrefix.substringAfter(':')
+                val ldt = LocalDateTime.parse(dtStr, LOCAL_DATETIME_FORMATTER)
+                val tz = TimeZone.getTimeZone(tzId)
+                val comps = DateTimeComponents(ldt.year, ldt.monthValue, ldt.dayOfMonth, ldt.hour, ldt.minute, ldt.second, false)
+                val instant = ldt.atZone(tz.toZoneId()).toInstant()
+                val prop = RecurrenceId(ICalDate(Date.from(instant), comps, true))
+                tzInfo.setTimezone(prop, TimezoneAssignment.download(tz, true))
+                prop
+            }
+            rawRecId.startsWith("FLOATING:") -> {
+                val dtStr = rawRecId.removePrefix("FLOATING:")
+                val ldt = LocalDateTime.parse(dtStr, LOCAL_DATETIME_FORMATTER)
+                val comps = DateTimeComponents(ldt.year, ldt.monthValue, ldt.dayOfMonth, ldt.hour, ldt.minute, ldt.second, false)
+                val prop = RecurrenceId(ICalDate(comps, true))
+                tzInfo.setFloating(prop, true)
+                prop
+            }
+            else -> {
+                val inst = runCatching { Instant.from(UTC_DATETIME_FORMATTER.parse(rawRecId)) }
+                    .getOrElse { Instant.parse(rawRecId) }
+                RecurrenceId(ICalDate(Date.from(inst), true))
+            }
+        }
+    }
+
+    private fun applyTemporalSpec(
+        prop: ICalProperty,
+        instant: Instant,
+        spec: String?,
+        tzInfo: TimezoneInfo,
+        setDate: (ICalDate) -> Unit,
+    ) {
+        if (spec == null) return
+        val expectedMillis = spec.substringAfterLast('|', "").toLongOrNull() ?: return
+        if (expectedMillis != instant.toEpochMilli()) return
+        val descriptor = spec.substringBeforeLast('|')
+        when {
+            descriptor.startsWith("DATE:") -> {
+                val ld = LocalDate.parse(descriptor.removePrefix("DATE:"), DATE_FORMATTER)
+                setDate(ICalDate(DateTimeComponents(ld.year, ld.monthValue, ld.dayOfMonth), false))
+            }
+            descriptor.startsWith("TZID:") -> {
+                val tzId = descriptor.removePrefix("TZID:")
+                val tz = TimeZone.getTimeZone(tzId)
+                val zdt = instant.atZone(tz.toZoneId())
+                val comps = DateTimeComponents(zdt.year, zdt.monthValue, zdt.dayOfMonth, zdt.hour, zdt.minute, zdt.second, false)
+                setDate(ICalDate(Date.from(instant), comps, true))
+                tzInfo.setTimezone(prop, TimezoneAssignment.download(tz, true))
+            }
+            descriptor.startsWith("FLOATING:") -> {
+                val ldt = LocalDateTime.parse(descriptor.removePrefix("FLOATING:"), LOCAL_DATETIME_FORMATTER)
+                val comps = DateTimeComponents(ldt.year, ldt.monthValue, ldt.dayOfMonth, ldt.hour, ldt.minute, ldt.second, false)
+                setDate(ICalDate(comps, true))
+                tzInfo.setFloating(prop, true)
+            }
+        }
+    }
+
+    private fun temporalGroupKey(spec: String, instant: Instant): String {
+        val expectedMillis = spec.substringAfterLast('|', "").toLongOrNull()
+        if (expectedMillis == null || expectedMillis != instant.toEpochMilli()) return "UTC"
+        val descriptor = spec.substringBeforeLast('|')
+        return when {
+            descriptor.startsWith("DATE:") -> "DATE"
+            descriptor.startsWith("TZID:") -> "TZID:${descriptor.removePrefix("TZID:")}"
+            descriptor.startsWith("FLOATING:") -> "FLOATING"
+            else -> "UTC"
+        }
+    }
+
+    private fun applyTemporalGroupContext(
+        prop: ICalProperty,
+        spec: String,
+        instant: Instant,
+        tzInfo: TimezoneInfo,
+    ) {
+        val groupKey = temporalGroupKey(spec, instant)
+        when {
+            groupKey.startsWith("TZID:") -> {
+                val tz = TimeZone.getTimeZone(groupKey.removePrefix("TZID:"))
+                tzInfo.setTimezone(prop, TimezoneAssignment.download(tz, true))
+            }
+            groupKey == "FLOATING" -> tzInfo.setFloating(prop, true)
+        }
+    }
+
+    private fun buildICalDateForSpec(instant: Instant, spec: String): ICalDate {
+        val expectedMillis = spec.substringAfterLast('|', "").toLongOrNull()
+        if (expectedMillis == null || expectedMillis != instant.toEpochMilli()) {
+            return ICalDate(Date.from(instant), true)
+        }
+        val descriptor = spec.substringBeforeLast('|')
+        return when {
+            descriptor.startsWith("DATE:") -> {
+                val ld = LocalDate.parse(descriptor.removePrefix("DATE:"), DATE_FORMATTER)
+                ICalDate(DateTimeComponents(ld.year, ld.monthValue, ld.dayOfMonth), false)
+            }
+            descriptor.startsWith("TZID:") -> {
+                val tzId = descriptor.removePrefix("TZID:")
+                val zdt = instant.atZone(TimeZone.getTimeZone(tzId).toZoneId())
+                val comps = DateTimeComponents(zdt.year, zdt.monthValue, zdt.dayOfMonth, zdt.hour, zdt.minute, zdt.second, false)
+                ICalDate(Date.from(instant), comps, true)
+            }
+            descriptor.startsWith("FLOATING:") -> {
+                val ldt = LocalDateTime.parse(descriptor.removePrefix("FLOATING:"), LOCAL_DATETIME_FORMATTER)
+                val comps = DateTimeComponents(ldt.year, ldt.monthValue, ldt.dayOfMonth, ldt.hour, ldt.minute, ldt.second, false)
+                ICalDate(comps, true)
+            }
+            else -> ICalDate(Date.from(instant), true)
+        }
+    }
+
+    private fun stripDuplicateSuffix(rawKey: String): String {
+        val hashIdx = rawKey.lastIndexOf('#')
+        if (hashIdx <= 0) return rawKey
+        val suffix = rawKey.substring(hashIdx + 1)
+        return if (suffix.isNotEmpty() && suffix.all { it.isDigit() }) {
+            rawKey.substring(0, hashIdx)
+        } else {
+            rawKey
+        }
+    }
+
+    private fun percentEncodeParamValue(value: String): String {
+        val sb = StringBuilder(value.length)
+        for (ch in value) {
+            when (ch) {
+                '%' -> sb.append("%25")
+                ';' -> sb.append("%3B")
+                ',' -> sb.append("%2C")
+                '=' -> sb.append("%3D")
+                '"' -> sb.append("%22")
+                '#' -> sb.append("%23")
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun percentDecodeParamValue(value: String): String {
+        if ('%' !in value) return value
+        return value
+            .replace("%23", "#")
+            .replace("%22", "\"")
+            .replace("%3D", "=")
+            .replace("%2C", ",")
+            .replace("%3B", ";")
+            .replace("%25", "%")
     }
 
     private fun encodeRawPropertyKey(rawProp: RawProperty): String {
@@ -712,7 +1073,9 @@ object IcsCodec {
         }
         val paramSuffix = params.asMap().entries
             .sortedBy { it.key }
-            .joinToString(";") { (k, values) -> "$k=${values.joinToString(",")}" }
+            .joinToString(";") { (k, values) ->
+                "$k=${values.joinToString(",") { percentEncodeParamValue(it) }}"
+            }
         return "${rawProp.name};$paramSuffix"
     }
 

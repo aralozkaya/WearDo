@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.aralozkaya.weardo.shared.caldav.CalDavAuthException
 import org.aralozkaya.weardo.shared.caldav.CalDavClient
@@ -13,7 +14,11 @@ import org.aralozkaya.weardo.shared.caldav.CalDavConflictException
 import org.aralozkaya.weardo.shared.caldav.CalDavException
 import org.aralozkaya.weardo.shared.caldav.CalDavNotFoundException
 import org.aralozkaya.weardo.shared.caldav.CalDavParseException
+import org.aralozkaya.weardo.shared.caldav.CalDavSecurityException
 import org.aralozkaya.weardo.shared.caldav.IcsParseException
+import android.util.Log
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 import org.aralozkaya.weardo.shared.data.db.MutationOperation
 import org.aralozkaya.weardo.shared.data.repository.PendingMutation
 import org.aralozkaya.weardo.shared.data.repository.SettingsRepository
@@ -103,6 +108,7 @@ class DefaultSyncCoordinator(
                             retryable = false,
                         )
                     }
+                    val serverHttpUrl = serverUrl.toHttpUrlOrNull()
                     val credentials = CalDavCredentials(config.username, config.password)
                     val targetCollections = try {
                         resolveTargetCollections(config, serverUrl, credentials)
@@ -110,6 +116,8 @@ class DefaultSyncCoordinator(
                         throw ex
                     } catch (auth: CalDavAuthException) {
                         return@withLock failureFromException(auth, "Authentication failed.", retryable = false)
+                    } catch (sec: CalDavSecurityException) {
+                        return@withLock failureFromException(sec, "Insecure CalDAV configuration.", retryable = false)
                     } catch (parse: IcsParseException) {
                         return@withLock failureFromException(parse, "Malformed iCalendar response.", retryable = false)
                     } catch (parse: CalDavParseException) {
@@ -126,8 +134,14 @@ class DefaultSyncCoordinator(
                         ?: return@withLock syncNowInternal(SyncTrigger.LOCAL_MUTATION)
 
                     try {
-                        val latestServerTasks = calDavClient.fetchTasks(collectionUrl, credentials).tasks
-                        val serverMatch = latestServerTasks.firstOrNull { it.uid == task.uid }
+                        val latestServerTasks = calDavClient.fetchTasks(
+                            collectionUrl = collectionUrl,
+                            credentials = credentials,
+                            authorizedOrigin = serverHttpUrl,
+                        ).tasks
+                        val serverMatch = latestServerTasks.firstOrNull {
+                            it.uid == task.uid && it.recurrenceId.orEmpty() == task.recurrenceId.orEmpty()
+                        }
                         if (isDeleteConflict) {
                             if (serverMatch != null) {
                                 val candidateHref = serverMatch.remoteHref?.takeIf { it.isNotBlank() }
@@ -143,6 +157,7 @@ class DefaultSyncCoordinator(
                                         taskUrl = targetUrl,
                                         etag = latestEtag,
                                         credentials = credentials,
+                                        authorizedOrigin = serverHttpUrl,
                                     )
                                 } catch (_: CalDavNotFoundException) {
                                     // Already removed remotely; finalize local deletion cleanly.
@@ -169,6 +184,7 @@ class DefaultSyncCoordinator(
                                 collectionUrl = collectionUrl,
                                 task = taskForPush,
                                 credentials = credentials,
+                                authorizedOrigin = serverHttpUrl,
                             )
                             val resolvedHref = resolveTaskUrlString(collectionUrl, taskForPush)
                             taskRepository.markMutationSynced(
@@ -192,6 +208,8 @@ class DefaultSyncCoordinator(
                         SyncOutcome.PartialConflict(conflictCount = 1, message = msg)
                     } catch (auth: CalDavAuthException) {
                         failureFromException(auth, "Authentication failed while resolving conflict.", retryable = false)
+                    } catch (sec: CalDavSecurityException) {
+                        failureFromException(sec, "Insecure CalDAV request rejected.", retryable = false)
                     } catch (parse: IcsParseException) {
                         failureFromException(parse, "Malformed iCalendar response while resolving conflict.", retryable = false)
                     } catch (parse: CalDavParseException) {
@@ -259,13 +277,22 @@ class DefaultSyncCoordinator(
                 retryable = false,
             )
         }
+        val serverHttpUrl = serverUrl.toHttpUrlOrNull()
         val credentials = CalDavCredentials(config.username, config.password)
+        val expectedUpdatedAt = task.updatedAt
+        val expectedMutationSeqIds = taskRepository.getPendingOperations()
+            .filter { it.taskId == task.id }
+            .map { it.seqId }
+            .toSet()
+
         val targetCollections = try {
             resolveTargetCollections(config, serverUrl, credentials)
         } catch (ex: CancellationException) {
             throw ex
         } catch (auth: CalDavAuthException) {
             return failureFromException(auth, "Authentication failed.", retryable = false)
+        } catch (sec: CalDavSecurityException) {
+            return failureFromException(sec, "Insecure CalDAV configuration.", retryable = false)
         } catch (parse: IcsParseException) {
             return failureFromException(parse, "Malformed iCalendar response.", retryable = false)
         } catch (parse: CalDavParseException) {
@@ -282,11 +309,17 @@ class DefaultSyncCoordinator(
             ?: return SyncOutcome.Success(syncedCollections = 0, pulledTasks = 0, pushedMutations = 0)
 
         val fetchResult = try {
-            calDavClient.fetchTasks(collectionUrl, credentials)
+            calDavClient.fetchTasks(
+                collectionUrl = collectionUrl,
+                credentials = credentials,
+                authorizedOrigin = serverHttpUrl,
+            )
         } catch (ex: CancellationException) {
             throw ex
         } catch (auth: CalDavAuthException) {
             return failureFromException(auth, "Authentication failed while fetching tasks.", retryable = false)
+        } catch (sec: CalDavSecurityException) {
+            return failureFromException(sec, "Insecure CalDAV request rejected.", retryable = false)
         } catch (parse: IcsParseException) {
             return failureFromException(parse, "Malformed iCalendar response while fetching tasks.", retryable = false)
         } catch (parse: CalDavParseException) {
@@ -297,8 +330,27 @@ class DefaultSyncCoordinator(
             return failureFromException(ex, "Failed fetching tasks from $collectionUrl.", retryable = true)
         }
 
-        // Only clear CONFLICT/outbox after the server fetch succeeds.
-        taskRepository.markMutationSynced(task.id, newEtag = null, newCollectionId = collectionUrl)
+        val remoteMatch = fetchResult.tasks.firstOrNull {
+            it.uid == task.uid && it.recurrenceId.orEmpty() == task.recurrenceId.orEmpty()
+        }
+        val accepted = if (task.syncState == SyncState.CONFLICT) {
+            taskRepository.acceptServerConflictResolution(
+                taskId = task.id,
+                expectedUpdatedAt = expectedUpdatedAt,
+                expectedMutationSeqIds = expectedMutationSeqIds,
+                collectionId = collectionUrl,
+                remoteTask = remoteMatch,
+            )
+        } else {
+            taskRepository.markMutationSynced(task.id, newEtag = null, newCollectionId = collectionUrl)
+            true
+        }
+        if (!accepted) {
+            return SyncOutcome.Failure(
+                reason = "Task was modified locally while fetching the server version. Please retry.",
+                retryable = true,
+            )
+        }
         taskRepository.applyRemoteSyncResult(
             collectionId = collectionUrl,
             remoteTasks = fetchResult.tasks,
@@ -309,7 +361,11 @@ class DefaultSyncCoordinator(
         for (otherCollectionUrl in targetCollections) {
             if (otherCollectionUrl == collectionUrl) continue
             try {
-                val otherFetch = calDavClient.fetchTasks(otherCollectionUrl, credentials)
+                val otherFetch = calDavClient.fetchTasks(
+                    collectionUrl = otherCollectionUrl,
+                    credentials = credentials,
+                    authorizedOrigin = serverHttpUrl,
+                )
                 taskRepository.applyRemoteSyncResult(
                     collectionId = otherCollectionUrl,
                     remoteTasks = otherFetch.tasks,
@@ -320,6 +376,8 @@ class DefaultSyncCoordinator(
                 throw ex
             } catch (auth: CalDavAuthException) {
                 return failureFromException(auth, "Authentication failed while fetching tasks.", retryable = false)
+            } catch (sec: CalDavSecurityException) {
+                return failureFromException(sec, "Insecure CalDAV request rejected.", retryable = false)
             } catch (parse: IcsParseException) {
                 return failureFromException(parse, "Malformed iCalendar response while fetching tasks.", retryable = false)
             } catch (parse: CalDavParseException) {
@@ -359,6 +417,11 @@ class DefaultSyncCoordinator(
             )
             DmfsAvailability.Available -> Unit
         }
+        val expectedUpdatedAt = task.updatedAt
+        val expectedMutationSeqIds = taskRepository.getPendingOperations()
+            .filter { it.taskId == task.id }
+            .map { it.seqId }
+            .toSet()
         val fetched = try {
             bridge.fetchAllTasks()
         } catch (_: SecurityException) {
@@ -368,7 +431,29 @@ class DefaultSyncCoordinator(
             )
         }
 
-        taskRepository.markMutationSynced(task.id, newEtag = null)
+        val remoteEntry = fetched.tasksByCollectionId.entries.firstNotNullOfOrNull { (colId, tasks) ->
+            tasks.firstOrNull {
+                it.uid == task.uid && it.recurrenceId.orEmpty() == task.recurrenceId.orEmpty()
+            }?.let { colId to it }
+        }
+        val accepted = if (task.syncState == SyncState.CONFLICT) {
+            taskRepository.acceptServerConflictResolution(
+                taskId = task.id,
+                expectedUpdatedAt = expectedUpdatedAt,
+                expectedMutationSeqIds = expectedMutationSeqIds,
+                collectionId = remoteEntry?.first ?: task.collectionId,
+                remoteTask = remoteEntry?.second,
+            )
+        } else {
+            taskRepository.markMutationSynced(task.id, newEtag = null)
+            true
+        }
+        if (!accepted) {
+            return SyncOutcome.Failure(
+                reason = "Task was modified locally while fetching from DAVx5. Please retry.",
+                retryable = true,
+            )
+        }
         var pulledCount = 0
         for ((collectionId, tasks) in fetched.tasksByCollectionId) {
             taskRepository.applyRemoteSyncResult(
@@ -415,6 +500,11 @@ class DefaultSyncCoordinator(
                 retryable = true,
             )
         }
+        val expectedUpdatedAt = task.updatedAt
+        val expectedMutationSeqIds = taskRepository.getPendingOperations()
+            .filter { it.taskId == task.id }
+            .map { it.seqId }
+            .toSet()
         dataLayer.sendSyncRequest(
             WearSyncRequestPayload(
                 trigger = SyncTrigger.MANUAL_PULL_TO_REFRESH,
@@ -427,16 +517,36 @@ class DefaultSyncCoordinator(
                 retryable = true,
             )
 
-        taskRepository.markMutationSynced(task.id, newEtag = null)
+        val remoteMatch = snapshot.tasks.firstOrNull {
+            it.uid == task.uid && it.recurrenceId.orEmpty() == task.recurrenceId.orEmpty()
+        }
+        val accepted = if (task.syncState == SyncState.CONFLICT) {
+            taskRepository.acceptServerConflictResolution(
+                taskId = task.id,
+                expectedUpdatedAt = expectedUpdatedAt,
+                expectedMutationSeqIds = expectedMutationSeqIds,
+                collectionId = remoteMatch?.collectionId?.takeIf { it.isNotBlank() } ?: task.collectionId,
+                remoteTask = remoteMatch,
+            )
+        } else {
+            taskRepository.markMutationSynced(task.id, newEtag = null)
+            true
+        }
+        if (!accepted) {
+            return SyncOutcome.Failure(
+                reason = "Task was modified locally while fetching relay snapshot. Please retry.",
+                retryable = true,
+            )
+        }
         if (snapshot.directories.isNotEmpty()) {
             settingsRepository.saveDirectories(snapshot.directories)
         }
         val existingLocalTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
         val grouped = snapshot.tasks.groupBy { it.collectionId.ifBlank { "local" } }
+        // Only prune collections explicitly represented in the snapshot or its directory manifest.
         val targetCollections = linkedSetOf<String>().apply {
             addAll(grouped.keys)
             addAll(snapshot.directories.map { it.url })
-            addAll(existingLocalTasks.map { it.collectionId })
         }.filterNot { it == "local" }
         for (collectionId in targetCollections) {
             taskRepository.applyRemoteSyncResult(
@@ -482,6 +592,11 @@ class DefaultSyncCoordinator(
                     retryable = false,
                 )
             }
+            val serverHttpUrl = serverUrl.toHttpUrlOrNull()
+                ?: return SyncOutcome.Failure(
+                    reason = "Invalid CalDAV server URL: $serverUrl",
+                    retryable = false,
+                )
             val credentials = CalDavCredentials(
                 username = config.username,
                 password = config.password,
@@ -493,6 +608,8 @@ class DefaultSyncCoordinator(
                 throw ex
             } catch (auth: CalDavAuthException) {
                 return failureFromException(auth, "Authentication failed.", retryable = false)
+            } catch (sec: CalDavSecurityException) {
+                return failureFromException(sec, "Insecure CalDAV configuration.", retryable = false)
             } catch (parse: IcsParseException) {
                 return failureFromException(parse, "Malformed iCalendar response.", retryable = false)
             } catch (parse: CalDavParseException) {
@@ -518,9 +635,22 @@ class DefaultSyncCoordinator(
                 if (currentTask?.syncState == SyncState.CONFLICT) {
                     continue
                 }
-                val collectionUrl = mutation.collectionId
-                    .takeIf { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
-                    ?: defaultCollectionUrl
+                val isHttpCollection = mutation.collectionId.startsWith("http://", ignoreCase = true) ||
+                    mutation.collectionId.startsWith("https://", ignoreCase = true)
+                val collectionUrl = if (isHttpCollection) {
+                    val mutUrl = mutation.collectionId.toHttpUrlOrNull()
+                    if (mutUrl == null || !isSameOrigin(serverHttpUrl, mutUrl)) {
+                        // Never push a queued mutation belonging to another server/account origin.
+                        taskRepository.markMutationRetry(
+                            mutation.seqId,
+                            "Queued mutation belongs to a different CalDAV account.",
+                        )
+                        continue
+                    }
+                    mutation.collectionId
+                } else {
+                    defaultCollectionUrl
+                }
 
                 try {
                     when (mutation.operation) {
@@ -545,6 +675,7 @@ class DefaultSyncCoordinator(
                                 collectionUrl = collectionUrl,
                                 task = taskForPush,
                                 credentials = credentials,
+                                authorizedOrigin = serverHttpUrl,
                             )
                             val resolvedHref = resolveTaskUrlString(collectionUrl, taskForPush)
                             val normalizedNewEtag = newEtag.ifBlank { null }
@@ -562,19 +693,37 @@ class DefaultSyncCoordinator(
                                     etag = normalizedNewEtag,
                                     remoteHref = resolvedHref,
                                 )
+                                // Persist tombstone BEFORE awaiting remote cleanup so CancellationException
+                                // or process death cannot lose the pending delete.
+                                taskRepository.ensurePendingDeleteTombstone(tombstoneTask)
+                                if (normalizedNewEtag == null) {
+                                    // Server omitted ETag on PUT: do NOT issue an unconditional DELETE.
+                                    // Keep the tombstone queued so a later sync deletes safely with ETag.
+                                    continue
+                                }
                                 var cleanupConflict = false
                                 try {
                                     calDavClient.deleteTask(
                                         taskUrl = resolvedHref,
                                         etag = normalizedNewEtag,
                                         credentials = credentials,
+                                        authorizedOrigin = serverHttpUrl,
+                                    )
+                                    taskRepository.markMutationSynced(
+                                        taskId = mutation.taskId,
+                                        newEtag = null,
+                                        expectedOperation = MutationOperation.DELETE,
                                     )
                                 } catch (ce: CancellationException) {
                                     throw ce
                                 } catch (_: CalDavNotFoundException) {
                                     // Already removed remotely.
+                                    taskRepository.markMutationSynced(
+                                        taskId = mutation.taskId,
+                                        newEtag = null,
+                                        expectedOperation = MutationOperation.DELETE,
+                                    )
                                 } catch (conflict: CalDavConflictException) {
-                                    taskRepository.ensurePendingDeleteTombstone(tombstoneTask)
                                     conflictCount++
                                     lastConflictMessage = ErrorMessageFormatter.fromThrowable(
                                         conflict,
@@ -582,28 +731,30 @@ class DefaultSyncCoordinator(
                                     )
                                     cleanupConflict = true
                                 } catch (auth: CalDavAuthException) {
-                                    taskRepository.ensurePendingDeleteTombstone(tombstoneTask)
                                     return failureFromException(
                                         auth,
                                         "Authentication failed during sync push.",
                                         retryable = false,
                                     )
+                                } catch (sec: CalDavSecurityException) {
+                                    return failureFromException(
+                                        sec,
+                                        "Insecure CalDAV request rejected.",
+                                        retryable = false,
+                                    )
                                 } catch (parse: IcsParseException) {
-                                    taskRepository.ensurePendingDeleteTombstone(tombstoneTask)
                                     return failureFromException(
                                         parse,
                                         "Malformed iCalendar payload during sync push.",
                                         retryable = false,
                                     )
                                 } catch (parse: CalDavParseException) {
-                                    taskRepository.ensurePendingDeleteTombstone(tombstoneTask)
                                     return failureFromException(
                                         parse,
                                         "Malformed CalDAV payload during sync push.",
                                         retryable = false,
                                     )
                                 } catch (ex: Exception) {
-                                    taskRepository.ensurePendingDeleteTombstone(tombstoneTask)
                                     return failureFromException(
                                         ex,
                                         "Failed deleting cancelled task ${mutation.taskUid}.",
@@ -635,6 +786,7 @@ class DefaultSyncCoordinator(
                                     taskUrl = targetUrl,
                                     etag = mutation.expectedEtag,
                                     credentials = credentials,
+                                    authorizedOrigin = serverHttpUrl,
                                 )
                             } catch (_: CalDavNotFoundException) {
                                 // Already deleted remotely; finalize local tombstone cleanup.
@@ -657,6 +809,8 @@ class DefaultSyncCoordinator(
                     taskRepository.markMutationConflict(mutation.taskId, conflictMsg)
                 } catch (auth: CalDavAuthException) {
                     return failureFromException(auth, "Authentication failed during sync push.", retryable = false)
+                } catch (sec: CalDavSecurityException) {
+                    return failureFromException(sec, "Insecure CalDAV request rejected.", retryable = false)
                 } catch (parse: IcsParseException) {
                     return failureFromException(parse, "Malformed iCalendar payload during sync push.", retryable = false)
                 } catch (parse: CalDavParseException) {
@@ -675,7 +829,11 @@ class DefaultSyncCoordinator(
             var pulledTasks = 0
             for (collectionUrl in targetCollections) {
                 try {
-                    val fetchResult = calDavClient.fetchTasks(collectionUrl, credentials)
+                    val fetchResult = calDavClient.fetchTasks(
+                        collectionUrl = collectionUrl,
+                        credentials = credentials,
+                        authorizedOrigin = serverHttpUrl,
+                    )
                     taskRepository.applyRemoteSyncResult(
                         collectionId = collectionUrl,
                         remoteTasks = fetchResult.tasks,
@@ -686,6 +844,8 @@ class DefaultSyncCoordinator(
                     throw ex
                 } catch (auth: CalDavAuthException) {
                     return failureFromException(auth, "Authentication failed while fetching tasks.", retryable = false)
+                } catch (sec: CalDavSecurityException) {
+                    return failureFromException(sec, "Insecure CalDAV request rejected.", retryable = false)
                 } catch (parse: IcsParseException) {
                     return failureFromException(parse, "Malformed iCalendar response while fetching tasks.", retryable = false)
                 } catch (parse: CalDavParseException) {
@@ -726,16 +886,28 @@ class DefaultSyncCoordinator(
         credentials: CalDavCredentials,
     ): List<String> {
         return try {
+            val serverHttpUrl = serverUrl.toHttpUrlOrNull()
+            fun belongsToConfiguredOrigin(url: String): Boolean {
+                val parsed = url.toHttpUrlOrNull() ?: return false
+                return serverHttpUrl == null || isSameOrigin(serverHttpUrl, parsed)
+            }
             if (config.selectedCollectionUrls.isNotEmpty()) {
-                return config.selectedCollectionUrls.distinct()
+                val matchingSelected = config.selectedCollectionUrls.filter(::belongsToConfiguredOrigin).distinct()
+                if (matchingSelected.isNotEmpty()) {
+                    return matchingSelected
+                }
             }
             val cachedVTodo = settingsRepository.observeDirectories().first()
-                .filter { it.supportsVTodo }
+                .filter { it.supportsVTodo && belongsToConfiguredOrigin(it.url) }
                 .map { it.url }
             if (cachedVTodo.isNotEmpty()) {
                 return cachedVTodo.distinct()
             }
-            val discovered = calDavClient.discoverVTodoDirectories(serverUrl, credentials)
+            val discovered = calDavClient.discoverVTodoDirectories(
+                principalOrHomeUrl = serverUrl,
+                credentials = credentials,
+                authorizedOrigin = serverHttpUrl,
+            )
             settingsRepository.saveDirectories(discovered)
             discovered.filter { it.supportsVTodo }.map { it.url }.distinct()
         } catch (ce: CancellationException) {
@@ -790,14 +962,10 @@ class DefaultSyncCoordinator(
                             )
                             continue
                         }
-                        val rowId = bridge.upsertTask(payload)
-                        if (rowId != null) {
-                            val resolvedCollectionId = payload.collectionId
-                                .takeIf { it.startsWith(ContentResolverDmfsTasksBridge.COLLECTION_PREFIX) }
-                                ?: bridge.resolveTargetCollectionId(payload.collectionId)
-                            if (resolvedCollectionId == null) {
-                                unresolvedPushedUids[mutation.taskId] = payload.uid
-                            }
+                        val upsertResult = bridge.upsertTaskWithCollection(payload)
+                        if (upsertResult != null) {
+                            val rowId = upsertResult.rowId
+                            val resolvedCollectionId = upsertResult.collectionId
                             taskRepository.markMutationSynced(
                                 taskId = mutation.taskId,
                                 newEtag = payload.etag,
@@ -808,23 +976,28 @@ class DefaultSyncCoordinator(
                             )
                             if (taskRepository.getTask(mutation.taskId) == null) {
                                 unresolvedPushedUids.remove(mutation.taskId)
-                                val targetCollectionId = resolvedCollectionId ?: mutation.collectionId
                                 val tombstoneTask = payload.copy(
-                                    collectionId = targetCollectionId,
+                                    collectionId = resolvedCollectionId,
                                     remoteHref = "${DmfsTasksContract.TASKS_URI}/$rowId",
                                 )
+                                // Persist tombstone BEFORE awaiting cleanup delete so CancellationException
+                                // cannot drop the pending delete.
+                                taskRepository.ensurePendingDeleteTombstone(tombstoneTask)
                                 try {
-                                    bridge.deleteTask(mutation.taskUid, targetCollectionId)
+                                    bridge.deleteTask(mutation.taskUid, resolvedCollectionId)
+                                    taskRepository.markMutationSynced(
+                                        taskId = mutation.taskId,
+                                        newEtag = null,
+                                        expectedOperation = MutationOperation.DELETE,
+                                    )
                                 } catch (ce: CancellationException) {
                                     throw ce
                                 } catch (_: SecurityException) {
-                                    taskRepository.ensurePendingDeleteTombstone(tombstoneTask)
                                     return SyncOutcome.Failure(
                                         reason = "Permission denied writing to org.dmfs.tasks provider.",
                                         retryable = false,
                                     )
                                 } catch (ex: Exception) {
-                                    taskRepository.ensurePendingDeleteTombstone(tombstoneTask)
                                     return failureFromException(
                                         ex,
                                         "Failed deleting cancelled task from DAVx5 provider.",
@@ -834,7 +1007,11 @@ class DefaultSyncCoordinator(
                             }
                             pushedCount++
                         } else {
-                            taskRepository.markMutationRetry(mutation.seqId, "No DAVx5 task list available.")
+                            taskRepository.markMutationRetry(mutation.seqId, "Target DAVx5 task list is unavailable or disabled.")
+                            return SyncOutcome.Failure(
+                                reason = "Target DAVx5 task list is unavailable or disabled.",
+                                retryable = false,
+                            )
                         }
                     }
                     MutationOperation.DELETE -> {
@@ -988,10 +1165,11 @@ class DefaultSyncCoordinator(
             }
         }
 
+        val syncRequestedAtMs = System.currentTimeMillis()
         dataLayer.sendSyncRequest(
             WearSyncRequestPayload(
                 trigger = trigger,
-                requestedAtEpochMs = System.currentTimeMillis(),
+                requestedAtEpochMs = syncRequestedAtMs,
             ),
         )
 
@@ -1008,11 +1186,12 @@ class DefaultSyncCoordinator(
         for ((mutation, effectivePayload) in deliveredMutations) {
             when (mutation.operation) {
                 MutationOperation.DELETE -> {
+                    val isFreshForDelete = snapshot.generatedAtEpochMs >= mutation.createdAt.toEpochMilli()
                     val stillInSnapshot = snapshot.tasks.any { remote ->
                         remote.uid == mutation.taskUid &&
                             (mutation.collectionId == "local" || remote.collectionId == mutation.collectionId)
                     }
-                    if (!stillInSnapshot) {
+                    if (isFreshForDelete && !stillInSnapshot) {
                         taskRepository.markMutationSynced(
                             taskId = mutation.taskId,
                             newEtag = null,
@@ -1101,10 +1280,10 @@ class DefaultSyncCoordinator(
 
         val existingLocalTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
         val grouped = snapshot.tasks.groupBy { it.collectionId.ifBlank { "local" } }
+        // Only prune missing synced tasks in collections explicitly represented by this snapshot.
         val targetCollections = linkedSetOf<String>().apply {
             addAll(grouped.keys)
             addAll(snapshot.directories.map { it.url })
-            addAll(existingLocalTasks.map { it.collectionId })
         }.filterNot { it == "local" }
         for (collectionId in targetCollections) {
             taskRepository.applyRemoteSyncResult(
@@ -1133,6 +1312,11 @@ class DefaultSyncCoordinator(
         )
     }
 
+    private fun isSameOrigin(expected: HttpUrl, actual: HttpUrl): Boolean =
+        expected.scheme.equals(actual.scheme, ignoreCase = true) &&
+            expected.host.equals(actual.host, ignoreCase = true) &&
+            expected.port == actual.port
+
     private fun resolveTaskUrlString(
         collectionUrl: String,
         task: TodoTask,
@@ -1140,7 +1324,7 @@ class DefaultSyncCoordinator(
         ?.let { calDavClient.resolveTaskUrl(it, task).toString() }
         ?: run {
             val remoteHref = task.remoteHref?.trim()?.takeIf { it.isNotEmpty() }
-            remoteHref ?: "${collectionUrl.trimEnd('/')}/${task.uid.replace("/", "_")}.ics"
+            remoteHref ?: "${collectionUrl.trimEnd('/')}/${URLEncoder.encode(task.uid, StandardCharsets.UTF_8.name())}.ics"
         }
 
     private fun failureFromException(
@@ -1160,7 +1344,10 @@ class DefaultSyncCoordinator(
             dataLayer.pushSyncConfig(config)
             val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
             val directories = settingsRepository.observeDirectories().first()
-            dataLayer.publishTasksSnapshot(allTasks, directories)
+            val published = dataLayer.publishTasksSnapshot(allTasks, directories)
+            if (!published) {
+                Log.w("DefaultSyncCoordinator", "Failed publishing tasks snapshot to Wear Data Layer.")
+            }
         }
     }
 }

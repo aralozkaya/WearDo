@@ -113,4 +113,57 @@ class RecurrenceAndReminderHelpersTest {
         assertThat(toDaily.byMonthDay).isEmpty()
         assertThat(toDaily.byMonth).isEmpty()
     }
+
+    @Test
+    fun recurrenceRuleCodec_preservesUnsupportedPartsLosslessly() {
+        val raw = "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1;WKST=MO"
+        val parsed = RecurrenceRuleCodec.parse(raw)!!
+        assertThat(parsed.extraParts).containsEntry("BYSETPOS", "-1")
+        assertThat(parsed.extraParts).containsEntry("WKST", "MO")
+        val formatted = RecurrenceRuleCodec.format(parsed)
+        assertThat(formatted).contains("BYSETPOS=-1")
+        assertThat(formatted).contains("WKST=MO")
+        assertThat(RecurrenceRuleCodec.parse(formatted)).isEqualTo(parsed)
+    }
+
+    @Test
+    fun taskSnapshotMatcher_detectsReminderMetadataChanges() {
+        val base = TodoTask(
+            id = "m1",
+            uid = "u1",
+            collectionId = "c1",
+            summary = "Reminder edit",
+            reminders = listOf(
+                TaskReminder(
+                    id = "r1",
+                    offsetMinutes = -15,
+                    relation = ReminderRelation.START,
+                    action = ReminderAction.DISPLAY,
+                    description = "Old note",
+                    repeatCount = 1,
+                    snoozeDurationMinutes = 5,
+                ),
+            ),
+        )
+        val descChanged = base.copy(reminders = listOf(base.reminders.single().copy(description = "New note")))
+        val repeatChanged = base.copy(reminders = listOf(base.reminders.single().copy(repeatCount = 2)))
+        val snoozeChanged = base.copy(reminders = listOf(base.reminders.single().copy(snoozeDurationMinutes = 10)))
+        val secChanged = base.copy(reminders = listOf(base.reminders.single().copy(offsetSeconds = -30)))
+
+        assertThat(TaskSnapshotMatcher.isTaskReflectedInSnapshot(descChanged, base)).isFalse()
+        assertThat(TaskSnapshotMatcher.isTaskReflectedInSnapshot(repeatChanged, base)).isFalse()
+        assertThat(TaskSnapshotMatcher.isTaskReflectedInSnapshot(snoozeChanged, base)).isFalse()
+        assertThat(TaskSnapshotMatcher.isTaskReflectedInSnapshot(secChanged, base)).isFalse()
+    }
+
+    @Test
+    fun wearDataLayerClient_usesAssetAboveThresholdOnly() {
+        assertThat(PlayServicesWearDataLayerClient.shouldUseAsset(1024)).isFalse()
+        assertThat(
+            PlayServicesWearDataLayerClient.shouldUseAsset(PlayServicesWearDataLayerClient.ASSET_THRESHOLD_BYTES),
+        ).isFalse()
+        assertThat(
+            PlayServicesWearDataLayerClient.shouldUseAsset(PlayServicesWearDataLayerClient.ASSET_THRESHOLD_BYTES + 1),
+        ).isTrue()
+    }
 }

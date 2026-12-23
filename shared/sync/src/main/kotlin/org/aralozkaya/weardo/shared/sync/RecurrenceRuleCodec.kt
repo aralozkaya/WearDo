@@ -55,6 +55,13 @@ object RecurrenceRuleCodec {
             ?.split(',')
             ?.mapNotNull { it.trim().toIntOrNull() }
             ?: emptyList()
+        val knownKeys = setOf("FREQ", "INTERVAL", "COUNT", "UNTIL", "BYDAY", "BYMONTHDAY", "BYMONTH")
+        val extraParts = linkedMapOf<String, String>()
+        for ((key, value) in parts) {
+            if (key !in knownKeys && value.isNotEmpty()) {
+                extraParts[key] = value
+            }
+        }
 
         return RecurrenceRule(
             frequency = frequency,
@@ -64,6 +71,7 @@ object RecurrenceRuleCodec {
             byDay = byDay,
             byMonthDay = byMonthDay,
             byMonth = byMonth,
+            extraParts = extraParts,
         )
     }
 
@@ -86,6 +94,13 @@ object RecurrenceRuleCodec {
             tokens += "COUNT=${rule.count}"
         } else if (rule.until != null) {
             tokens += "UNTIL=${UNTIL_UTC_FORMATTER.format(rule.until)}"
+        }
+        for ((key, value) in rule.extraParts) {
+            val cleanKey = key.trim().uppercase()
+            val cleanVal = value.trim()
+            if (cleanKey.isNotEmpty() && cleanVal.isNotEmpty()) {
+                tokens += "$cleanKey=$cleanVal"
+            }
         }
         return tokens.joinToString(";")
     }

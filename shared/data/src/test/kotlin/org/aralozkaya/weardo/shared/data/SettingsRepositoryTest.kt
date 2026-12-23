@@ -411,7 +411,9 @@ class SettingsRepositoryTest {
             }
         }.exceptionOrNull()
         assertThat(prefErr).isInstanceOf(IOException::class.java)
-        assertThat(controllableCredStore.getCredentials()).isEqualTo(CalDavCredentials("alice", "old-password"))
+        assertThat(controllableCredStore.getCredentials()).isEqualTo(
+            CalDavCredentials("alice", "old-password", serverUrl = "https://old.example/dav"),
+        )
         assertThat(atomicRepo.getSyncConfig()).isEqualTo(initialConfig)
     }
 
@@ -613,4 +615,50 @@ class SettingsRepositoryTest {
             job2.cancelAndJoin()
         }
     }
+
+    @Test
+    fun syncConfig_rejectsMismatchedBoundCredentials_andClearsDirectoriesOnAccountSwitch() =
+        runTest(testDispatcher) {
+            repository.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = "https://server-a.example.com/dav",
+                    username = "alice",
+                    password = "pw-a",
+                )
+            }
+            repository.saveDirectories(
+                listOf(
+                    CalDavDirectory(
+                        url = "https://server-a.example.com/dav/tasks/",
+                        displayName = "Server A Tasks",
+                        supportedComponents = setOf("VTODO"),
+                        supportsVTodo = true,
+                    ),
+                ),
+            )
+            assertThat(repository.observeDirectories().first()).hasSize(1)
+
+            // Simulate a crash mid-switch where credentials belong to server-b while prefs still say server-a
+            credentialStore.saveCredentials(
+                CalDavCredentials(
+                    username = "alice",
+                    password = "pw-b",
+                    serverUrl = "https://server-b.example.com/dav",
+                ),
+            )
+            assertThat(repository.getSyncConfig().password).isEmpty()
+
+            // Switching accounts via updateSyncConfig clears cached directories
+            repository.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = "https://server-b.example.com/dav",
+                    username = "bob",
+                    password = "pw-bob",
+                )
+            }
+            assertThat(repository.observeDirectories().first()).isEmpty()
+            assertThat(repository.getSyncConfig().password).isEqualTo("pw-bob")
+        }
 }

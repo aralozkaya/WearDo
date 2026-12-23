@@ -775,4 +775,117 @@ class IcsCodecTest {
         assertThat(tasks.single().uid).isEqualTo("todo-with-alarm")
         assertThat(tasks.single().reminders).hasSize(1)
     }
+
+    @Test
+    fun roundTrip_preservesValueDateFloatingTzidExdatesAndRdates() {
+        val ics = """
+            BEGIN:VCALENDAR
+            VERSION:2.0
+            BEGIN:VTODO
+            UID:temporal-1
+            SUMMARY:Temporal fidelity
+            DTSTART;VALUE=DATE:20261205
+            DUE;TZID=Europe/Istanbul:20261206T120000
+            EXDATE;VALUE=DATE:20261212
+            RDATE;TZID=Europe/Istanbul:20261213T120000
+            END:VTODO
+            END:VCALENDAR
+        """.trimIndent()
+
+        val parsed = IcsCodec.parseTasks(ics).single()
+        val exported = IcsCodec.exportTasks(listOf(parsed))
+        assertThat(exported).contains("DTSTART;VALUE=DATE:20261205")
+        assertThat(exported).contains("TZID=Europe/Istanbul:20261206T120000")
+        assertThat(exported).contains("EXDATE;VALUE=DATE:20261212")
+        assertThat(exported).contains("RDATE;TZID=Europe/Istanbul:20261213T120000")
+    }
+
+    @Test
+    fun roundTrip_preservesRepeatedXPropertiesAndDelimitedParamValues() {
+        val ics = """
+            BEGIN:VCALENDAR
+            VERSION:2.0
+            BEGIN:VTODO
+            UID:xprop-1
+            SUMMARY:Repeated X props
+            X-TAG:alpha
+            X-TAG:beta
+            X-CUSTOM;FOO="A;B,C":val1
+            END:VTODO
+            END:VCALENDAR
+        """.trimIndent()
+
+        val parsed = IcsCodec.parseTasks(ics).single()
+        val exported = IcsCodec.exportTasks(listOf(parsed))
+        assertThat(exported).contains("X-TAG:alpha")
+        assertThat(exported).contains("X-TAG:beta")
+
+        val reparsed = IcsCodec.parseTasks(exported).single()
+        assertThat(reparsed.extraProperties.values).containsAtLeast("alpha", "beta", "val1")
+    }
+
+    @Test
+    fun roundTrip_preservesRecurrenceIdOverridesSeparatelyFromMaster() {
+        val ics = """
+            BEGIN:VCALENDAR
+            VERSION:2.0
+            BEGIN:VTODO
+            UID:series-1
+            SUMMARY:Master task
+            RRULE:FREQ=WEEKLY
+            DTSTART:20261201T090000Z
+            END:VTODO
+            BEGIN:VTODO
+            UID:series-1
+            RECURRENCE-ID:20261208T090000Z
+            SUMMARY:Override instance
+            DTSTART:20261208T100000Z
+            END:VTODO
+            END:VCALENDAR
+        """.trimIndent()
+
+        val parsed = IcsCodec.parseTasks(ics)
+        assertThat(parsed).hasSize(2)
+        val master = parsed.first { it.recurrenceId == null }
+        val override = parsed.first { it.recurrenceId != null }
+        assertThat(master.id).isEqualTo("series-1")
+        assertThat(override.id).isEqualTo("series-1#20261208T090000Z")
+        assertThat(override.summary).isEqualTo("Override instance")
+
+        val exported = IcsCodec.exportTasks(parsed)
+        assertThat(exported).contains("RECURRENCE-ID:20261208T090000Z")
+        val reparsed = IcsCodec.parseTasks(exported)
+        assertThat(reparsed).hasSize(2)
+    }
+
+    @Test
+    fun roundTrip_preservesDtStampDistinctFromLastModified_andSubMinuteTrigger() {
+        val ics = """
+            BEGIN:VCALENDAR
+            VERSION:2.0
+            BEGIN:VTODO
+            UID:precision-1
+            SUMMARY:Sub-minute reminder
+            DTSTAMP:20261201T080000Z
+            LAST-MODIFIED:20261202T143000Z
+            DTSTART:20261205T090000Z
+            BEGIN:VALARM
+            ACTION:DISPLAY
+            DESCRIPTION:30 seconds before
+            TRIGGER:-PT30S
+            END:VALARM
+            END:VTODO
+            END:VCALENDAR
+        """.trimIndent()
+
+        val parsed = IcsCodec.parseTasks(ics).single()
+        assertThat(parsed.dtStamp).isEqualTo(Instant.parse("2026-12-01T08:00:00Z"))
+        assertThat(parsed.updatedAt).isEqualTo(Instant.parse("2026-12-02T14:30:00Z"))
+        assertThat(parsed.reminders.single().offsetSeconds).isEqualTo(-30)
+
+        val exported = IcsCodec.exportTasks(listOf(parsed))
+        assertThat(exported).contains("DTSTAMP:20261201T080000Z")
+        assertThat(exported).contains("LAST-MODIFIED:20261202T143000Z")
+        assertThat(exported).contains("TRIGGER;RELATED=START:-PT30S")
+    }
 }

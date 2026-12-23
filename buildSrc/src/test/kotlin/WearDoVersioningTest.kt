@@ -68,6 +68,10 @@ class WearDoVersioningTest {
     fun versionCodesAreStrictlyMonotonic() {
         val ordered = listOf(
             WearDoVersioning.normalize(null, isLocalDev = true),
+            WearDoVersioning.normalize("v0.0.0-alpha.1", isLocalDev = false),
+            WearDoVersioning.normalize("v0.0.0-beta.1", isLocalDev = false),
+            WearDoVersioning.normalize("v0.0.0-rc.1", isLocalDev = false),
+            WearDoVersioning.normalize("v0.0.0", isLocalDev = false),
             WearDoVersioning.normalize("v0.1.0-alpha", isLocalDev = false),
             WearDoVersioning.normalize("v0.1.0-alpha.1", isLocalDev = false),
             WearDoVersioning.normalize("v0.1.0-alpha.2", isLocalDev = false),
@@ -86,6 +90,22 @@ class WearDoVersioningTest {
                 "Expected ${ordered[i].versionName} (${ordered[i].versionCode}) < ${ordered[i + 1].versionName} (${ordered[i + 1].versionCode})",
                 ordered[i].versionCode < ordered[i + 1].versionCode,
             )
+        }
+        assertEquals(900, WearDoVersioning.normalize("v0.0.0", isLocalDev = false).versionCode)
+        assertEquals(1, WearDoVersioning.normalize("not-a-version", isLocalDev = false).versionCode)
+    }
+
+    @Test
+    fun rejectsOutOfRangeVersionComponentsInsteadOfColliding() {
+        val invalidTags = listOf("v201.0.0", "v1.100.0", "v1.2.100", "v1.0.0-rc.200", "v1.0.0-preview.100")
+        for (tag in invalidTags) {
+            var threw = false
+            try {
+                WearDoVersioning.normalize(tag, isLocalDev = false)
+            } catch (_: IllegalArgumentException) {
+                threw = true
+            }
+            assertTrue("Expected IllegalArgumentException for tag '$tag'", threw)
         }
     }
 }

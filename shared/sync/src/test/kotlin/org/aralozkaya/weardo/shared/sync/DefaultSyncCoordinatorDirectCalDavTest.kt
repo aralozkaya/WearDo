@@ -85,7 +85,7 @@ class DefaultSyncCoordinatorDirectCalDavTest {
             directoryDao = database.directoryDao(),
             ioDispatcher = testDispatcher,
         )
-        calDavClient = CalDavClient(ioDispatcher = testDispatcher)
+        calDavClient = CalDavClient(ioDispatcher = testDispatcher, allowInsecureHttp = true)
         coordinator = DefaultSyncCoordinator(
             taskRepository = taskRepository,
             settingsRepository = settingsRepository,
@@ -1697,6 +1697,7 @@ class DefaultSyncCoordinatorDirectCalDavTest {
                     }
                     .build(),
                 ioDispatcher = testDispatcher,
+                allowInsecureHttp = true,
             )
             val resilientCoordinator = DefaultSyncCoordinator(
                 taskRepository = taskRepository,
@@ -1752,4 +1753,39 @@ class DefaultSyncCoordinatorDirectCalDavTest {
             }.exceptionOrNull()
             assertThat(cancelCaught).isInstanceOf(CancellationException::class.java)
         }
+
+    @Test
+    fun syncDirectCalDav_skipsQueuedMutationBelongingToDifferentServerOrigin() = runTest(testDispatcher) {
+        val server = serverRule.server
+        val currentCol = server.url("/dav/tasks/").toString()
+        settingsRepository.updateSyncConfig {
+            it.copy(
+                mode = SyncMode.DIRECT_CALDAV,
+                serverUrl = server.url("/dav/").toString(),
+                username = "alice",
+                password = "secret",
+                selectedCollectionUrls = listOf(currentCol),
+            )
+        }
+        val foreignTask = taskRepository.upsertLocalTask(
+            TodoTask(
+                id = "foreign-1",
+                uid = "uid-foreign-1",
+                collectionId = "https://other-account.example.com/dav/tasks/",
+                summary = "Belongs to other server",
+            ),
+        )
+        server.enqueue(
+            MockResponse.Builder()
+                .code(207)
+                .body("""<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"/>""")
+                .build(),
+        )
+
+        val outcome = coordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
+        assertThat(outcome).isInstanceOf(SyncOutcome.Success::class.java)
+        assertThat(server.requestCount).isEqualTo(1)
+        assertThat(server.takeRequest().method).isEqualTo("REPORT")
+        assertThat(taskRepository.getPendingOperations().any { it.taskId == foreignTask.id }).isTrue()
+    }
 }

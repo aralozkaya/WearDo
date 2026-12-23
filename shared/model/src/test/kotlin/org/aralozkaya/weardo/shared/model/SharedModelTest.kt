@@ -33,6 +33,7 @@ class SharedModelTest {
                     relation = ReminderRelation.END,
                     action = ReminderAction.DISPLAY,
                     description = "Reminder",
+                    offsetSeconds = -900,
                 ),
             ),
             etag = "\"etag-1\"",
@@ -41,6 +42,9 @@ class SharedModelTest {
             extraProperties = mapOf("X-CUSTOM" to "val"),
             sequence = 3,
             remoteHref = "/tasks/uid-1.ics",
+            dtStamp = Instant.parse("2026-12-03T08:30:00Z"),
+            recurrenceId = "20261203T080000Z",
+            temporalMetadata = mapOf("DTSTART" to "TZID:Europe/Istanbul|1796284800000"),
         )
 
         val encoded = Json.encodeToString(original)
@@ -52,18 +56,29 @@ class SharedModelTest {
     @Test
     fun etagUtils_normalizesWeakAndUnquotedEtags() {
         assertThat(EtagUtils.isWeakEtag("W/\"abc123\"")).isTrue()
+        assertThat(EtagUtils.isWeakEtag("w/\"abc123\"")).isTrue()
         assertThat(EtagUtils.isWeakEtag("\"abc123\"")).isFalse()
 
-        assertThat(EtagUtils.normalizeStrongEtag("W/\"abc123\"")).isEqualTo("\"abc123\"")
-        assertThat(EtagUtils.normalizeStrongEtag("  w/abc123  ")).isEqualTo("\"abc123\"")
+        assertThat(EtagUtils.normalizeEtag("W/\"abc123\"")).isEqualTo("W/\"abc123\"")
+        assertThat(EtagUtils.normalizeEtag("  w/abc123  ")).isEqualTo("W/\"abc123\"")
+        assertThat(EtagUtils.normalizeEtag("\"\"")).isEqualTo("\"\"")
+        assertThat(EtagUtils.normalizeEtag("W/\"\"")).isEqualTo("W/\"\"")
+        assertThat(EtagUtils.normalizeEtag("   ")).isNull()
+        assertThat(EtagUtils.normalizeEtag("*")).isNull()
+
+        assertThat(EtagUtils.normalizeStrongEtag("W/\"abc123\"")).isNull()
+        assertThat(EtagUtils.normalizeStrongEtag("  w/abc123  ")).isNull()
         assertThat(EtagUtils.normalizeStrongEtag("abc123")).isEqualTo("\"abc123\"")
         assertThat(EtagUtils.normalizeStrongEtag("\"abc123\"")).isEqualTo("\"abc123\"")
+        assertThat(EtagUtils.normalizeStrongEtag("\"\"")).isEqualTo("\"\"")
         assertThat(EtagUtils.normalizeStrongEtag("   ")).isNull()
         assertThat(EtagUtils.normalizeStrongEtag("*")).isNull()
         assertThat(EtagUtils.normalizeStrongEtag(" * ")).isNull()
 
         assertThat(EtagUtils.etagsMatch("W/\"tag1\"", "tag1")).isTrue()
+        assertThat(EtagUtils.etagsMatch("\"\"", "\"\"")).isTrue()
         assertThat(EtagUtils.etagsMatch("\"tag1\"", "\"tag2\"")).isFalse()
+        assertThat(EtagUtils.etagsMatch(null, "\"tag2\"")).isFalse()
     }
 
     @Test

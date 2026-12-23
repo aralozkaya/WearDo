@@ -152,8 +152,13 @@ class DataStoreSettingsRepository(
                     CalDavCredentials(
                         username = normalized.username,
                         password = normalized.password,
+                        serverUrl = normalized.serverUrl.takeIf { it.isNotBlank() },
                     )
                 }
+                val accountChanged = !current.serverUrl.equals(normalized.serverUrl, ignoreCase = true) ||
+                    current.username != normalized.username ||
+                    (current.mode != normalized.mode &&
+                        (current.mode == SyncMode.DIRECT_CALDAV || normalized.mode == SyncMode.DIRECT_CALDAV))
                 val credentialsChanged = targetCredentials != previousCredentials
 
                 if (credentialsChanged) {
@@ -171,6 +176,9 @@ class DataStoreSettingsRepository(
                             this[Keys.periodicSyncEnabled] = normalized.periodicSyncEnabled
                             this[Keys.relayFallbackEnabled] = normalized.relayFallbackEnabled
                         }
+                    }
+                    if (accountChanged) {
+                        directoryDao.deleteAll()
                     }
                 } catch (t: Throwable) {
                     if (credentialsChanged) {
@@ -261,17 +269,29 @@ class DataStoreSettingsRepository(
     private fun decodeSyncConfig(
         prefs: Preferences,
         credentials: CalDavCredentials?,
-    ): SyncConfig = SyncConfig(
-        mode = prefs[Keys.syncMode]?.let { runCatching { SyncMode.valueOf(it) }.getOrNull() }
-            ?: SyncMode.LOCAL_ONLY,
-        serverUrl = prefs[Keys.serverUrl] ?: "",
-        username = credentials?.username ?: (prefs[Keys.username] ?: ""),
-        password = credentials?.password ?: "",
-        selectedCollectionUrls = prefs[Keys.selectedCollections]?.toList()?.sorted() ?: emptyList(),
-        periodicIntervalMinutes = (prefs[Keys.periodicIntervalMinutes] ?: 30).coerceAtLeast(15),
-        periodicSyncEnabled = prefs[Keys.periodicSyncEnabled] ?: true,
-        relayFallbackEnabled = prefs[Keys.relayFallbackEnabled] ?: true,
-    )
+    ): SyncConfig {
+        val prefsServerUrl = prefs[Keys.serverUrl] ?: ""
+        val prefsUsername = prefs[Keys.username] ?: ""
+        val boundServerUrl = credentials?.serverUrl?.trim()?.takeIf { it.isNotEmpty() }
+        val serverMatches = boundServerUrl == null ||
+            prefsServerUrl.isBlank() ||
+            boundServerUrl.equals(prefsServerUrl.trim(), ignoreCase = true)
+        val userMatches = credentials == null ||
+            prefsUsername.isBlank() ||
+            credentials.username == prefsUsername
+        val usableCredentials = if (serverMatches && userMatches) credentials else null
+        return SyncConfig(
+            mode = prefs[Keys.syncMode]?.let { runCatching { SyncMode.valueOf(it) }.getOrNull() }
+                ?: SyncMode.LOCAL_ONLY,
+            serverUrl = prefsServerUrl,
+            username = usableCredentials?.username ?: prefsUsername,
+            password = usableCredentials?.password ?: "",
+            selectedCollectionUrls = prefs[Keys.selectedCollections]?.toList()?.sorted() ?: emptyList(),
+            periodicIntervalMinutes = (prefs[Keys.periodicIntervalMinutes] ?: 30).coerceAtLeast(15),
+            periodicSyncEnabled = prefs[Keys.periodicSyncEnabled] ?: true,
+            relayFallbackEnabled = prefs[Keys.relayFallbackEnabled] ?: true,
+        )
+    }
 
     private fun decodeAppSettings(prefs: Preferences): AppSettings = AppSettings(
         themeMode = prefs[Keys.themeMode]?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() }

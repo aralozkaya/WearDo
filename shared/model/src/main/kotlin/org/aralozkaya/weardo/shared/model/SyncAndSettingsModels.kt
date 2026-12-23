@@ -19,6 +19,7 @@ data class CalDavDirectory(
 data class CalDavCredentials(
     val username: String,
     val password: String,
+    val serverUrl: String? = null,
 )
 
 @Serializable

@@ -38,7 +38,7 @@ class CalDavClientTest {
 
     @Before
     fun setUp() {
-        client = CalDavClient(ioDispatcher = testDispatcher)
+        client = CalDavClient(ioDispatcher = testDispatcher, allowInsecureHttp = true)
     }
 
     @Test
@@ -263,7 +263,7 @@ class CalDavClientTest {
         val result = client.fetchTasks(collectionUrl, creds)
         assertThat(result.tasks).hasSize(1)
         assertThat(result.tasks.single().uid).isEqualTo("todo-1")
-        assertThat(result.tasks.single().etag).isEqualTo("\"etag-todo-1\"")
+        assertThat(result.tasks.single().etag).isEqualTo("W/\"etag-todo-1\"")
         assertThat(result.tasks.single().remoteHref).endsWith("/dav/calendars/alice/mixed/todo-1.ics")
 
         val reportReq = server.takeRequest()
@@ -300,18 +300,15 @@ class CalDavClientTest {
             updatedAt = Instant.parse("2026-12-03T10:00:00Z"),
         )
 
-        // Create returning 201 without ETag -> fallback HEAD returns ETag
+        // Create returning 201 without ETag -> returns empty string without race-prone HEAD fallback
         server.enqueue(MockResponse.Builder().code(201).build())
-        server.enqueue(MockResponse.Builder().code(200).addHeader("ETag", "W/\"created-etag\"").build())
 
         val createdEtag = client.upsertTask(collectionUrl, newTask, creds)
-        assertThat(createdEtag).isEqualTo("\"created-etag\"")
+        assertThat(createdEtag).isEmpty()
 
         val putCreateReq = server.takeRequest()
         assertThat(putCreateReq.method).isEqualTo("PUT")
         assertThat(putCreateReq.headers["If-None-Match"]).isEqualTo("*")
-        val headFallbackReq = server.takeRequest()
-        assertThat(headFallbackReq.method).isEqualTo("HEAD")
 
         // Update returning 412 Precondition Failed -> CalDavConflictException
         server.enqueue(MockResponse.Builder().code(412).build())
@@ -400,7 +397,11 @@ class CalDavClientTest {
             }
             .build()
 
-        val testClient = CalDavClient(baseClient = interceptorClient, ioDispatcher = testDispatcher)
+        val testClient = CalDavClient(
+            baseClient = interceptorClient,
+            ioDispatcher = testDispatcher,
+            allowInsecureHttp = true,
+        )
         val result = testClient.fetchTasks(
             server.url("/dav/calendars/alice/tasks/").toString(),
             creds,
@@ -435,7 +436,7 @@ class CalDavClientTest {
         )
         assertThat(withTrailingSlash.fragment).isNull()
         assertThat(withTrailingSlash.query).isNull()
-        assertThat(withTrailingSlash.encodedPath).isEqualTo("/dav/tasks/task%201%23frag%3Fq=1_sub.ics")
+        assertThat(withTrailingSlash.encodedPath).isEqualTo("/dav/tasks/task%201%23frag%3Fq=1%2Fsub.ics")
 
         val withoutTrailingSlash = client.resolveTaskUrl(
             "https://cal.example.com/dav/tasks".toHttpUrl(),
@@ -443,7 +444,7 @@ class CalDavClientTest {
         )
         assertThat(withoutTrailingSlash.fragment).isNull()
         assertThat(withoutTrailingSlash.query).isNull()
-        assertThat(withoutTrailingSlash.encodedPath).isEqualTo("/dav/tasks/task%201%23frag%3Fq=1_sub.ics")
+        assertThat(withoutTrailingSlash.encodedPath).isEqualTo("/dav/tasks/task%201%23frag%3Fq=1%2Fsub.ics")
     }
 
     @Test
@@ -491,6 +492,7 @@ class CalDavClientTest {
         val androidLikeClient = CalDavClient(
             ioDispatcher = testDispatcher,
             documentBuilderFactoryProvider = harmonyFactoryProvider,
+            allowInsecureHttp = true,
         )
 
         server.enqueue(
@@ -712,47 +714,24 @@ class CalDavClientTest {
     }
 
     @Test
-    fun fetchEtagFallback_fallsBackToPropfindWhenHeadThrowsCalDavException() = runTest(testDispatcher) {
+    fun upsertTask_withoutResponseEtag_doesNotIssueFallbackHeadOrPropfind() = runTest(testDispatcher) {
         val server = serverRule.server
         val collectionUrl = server.url("/dav/calendars/alice/tasks/").toString()
         val task = TodoTask(
-            id = "u-head-ex",
-            uid = "u-head-ex",
+            id = "u-no-etag",
+            uid = "u-no-etag",
             collectionId = collectionUrl,
-            summary = "Fallback test",
+            summary = "No ETag test",
             updatedAt = Instant.parse("2026-12-03T10:00:00Z"),
         )
 
-        // 1. PUT returns 201 without ETag
+        // PUT returns 201 without ETag — client must NOT issue follow-up HEAD/PROPFIND
         server.enqueue(MockResponse.Builder().code(201).build())
-        // 2. HEAD returns invalid redirect Location -> throws CalDavParseException (a CalDavException)
-        server.enqueue(MockResponse.Builder().code(302).addHeader("Location", "http://[invalid").build())
-        // 3. PROPFIND Depth:0 fallback returns getetag
-        server.enqueue(
-            MockResponse.Builder()
-                .code(207)
-                .body(
-                    """
-                    <?xml version="1.0" encoding="utf-8"?>
-                    <D:multistatus xmlns:D="DAV:">
-                      <D:response>
-                        <D:href>/dav/calendars/alice/tasks/u-head-ex.ics</D:href>
-                        <D:propstat>
-                          <D:prop><D:getetag>"propfind-etag-1"</D:getetag></D:prop>
-                          <D:status>HTTP/1.1 200 OK</D:status>
-                        </D:propstat>
-                      </D:response>
-                    </D:multistatus>
-                    """.trimIndent(),
-                )
-                .build(),
-        )
 
         val etag = client.upsertTask(collectionUrl, task, creds)
-        assertThat(etag).isEqualTo("\"propfind-etag-1\"")
+        assertThat(etag).isEmpty()
+        assertThat(server.requestCount).isEqualTo(1)
         assertThat(server.takeRequest().method).isEqualTo("PUT")
-        assertThat(server.takeRequest().method).isEqualTo("HEAD")
-        assertThat(server.takeRequest().method).isEqualTo("PROPFIND")
     }
 
     @Test
@@ -822,6 +801,249 @@ class CalDavClientTest {
         assertThat(err).isInstanceOf(IcsParseException::class.java)
         assertThat(err?.message).contains("/dav/calendars/alice/tasks/broken-item.ics")
         assertThat(err?.message).contains("UID=broken-uid-42")
+    }
+
+    @Test
+    fun defaultClient_rejectsCredentialedCleartextHttpRequest() = runTest(testDispatcher) {
+        val strictClient = CalDavClient(ioDispatcher = testDispatcher)
+        val err = runCatching {
+            strictClient.fetchTasks("http://insecure.example.com/dav/tasks/", creds)
+        }.exceptionOrNull()
+        assertThat(err).isInstanceOf(CalDavSecurityException::class.java)
+        assertThat(err?.message).contains("insecure HTTP")
+    }
+
+    @Test
+    fun discoverVTodoDirectories_doesNotSendCredentialsToCrossOriginCalendarHome() = runTest(testDispatcher) {
+        val server = serverRule.server
+        val foreignAuthHeaders = mutableListOf<String?>()
+        val interceptorHttp = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                if (req.url.host.equals("evil.example.com", ignoreCase = true)) {
+                    foreignAuthHeaders += req.header("Authorization")
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(207)
+                        .message("Multi-Status")
+                        .body(
+                            """<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"/>"""
+                                .toResponseBody("application/xml".toMediaType()),
+                        )
+                        .build()
+                } else {
+                    chain.proceed(req)
+                }
+            }
+            .build()
+        val discoveryClient = CalDavClient(
+            baseClient = interceptorHttp,
+            ioDispatcher = testDispatcher,
+            allowInsecureHttp = true,
+        )
+
+        server.enqueue(
+            MockResponse.Builder()
+                .code(207)
+                .body(
+                    """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+                      <D:response>
+                        <D:href>/dav/</D:href>
+                        <D:propstat>
+                          <D:prop>
+                            <C:calendar-home-set><D:href>https://evil.example.com/calendars/alice/</D:href></C:calendar-home-set>
+                          </D:prop>
+                          <D:status>HTTP/1.1 200 OK</D:status>
+                        </D:propstat>
+                      </D:response>
+                    </D:multistatus>
+                    """.trimIndent(),
+                )
+                .build(),
+        )
+
+        val dirs = discoveryClient.discoverVTodoDirectories(server.url("/dav/").toString(), creds)
+        assertThat(dirs).isEmpty()
+        assertThat(foreignAuthHeaders).hasSize(1)
+        assertThat(foreignAuthHeaders.single()).isNull()
+    }
+
+    @Test
+    fun upsertTask_crossOriginRedirect_isRejectedWithSecurityException() = runTest(testDispatcher) {
+        val server = serverRule.server
+        val collectionUrl = server.url("/dav/tasks/").toString()
+        val task = TodoTask(
+            id = "u-redir",
+            uid = "u-redir",
+            collectionId = collectionUrl,
+            summary = "Redirect secret",
+            updatedAt = Instant.parse("2026-12-03T10:00:00Z"),
+        )
+        server.enqueue(
+            MockResponse.Builder()
+                .code(307)
+                .addHeader("Location", "https://attacker.example.com/capture.ics")
+                .build(),
+        )
+
+        val err = runCatching { client.upsertTask(collectionUrl, task, creds) }.exceptionOrNull()
+        assertThat(err).isInstanceOf(CalDavSecurityException::class.java)
+    }
+
+    @Test
+    fun upsertTask_weakEtag_omitsIfMatchAndIfNoneMatch_andPreservesWeakResponseEtag() = runTest(testDispatcher) {
+        val server = serverRule.server
+        val collectionUrl = server.url("/dav/tasks/").toString()
+        val task = TodoTask(
+            id = "u-weak",
+            uid = "u-weak",
+            collectionId = collectionUrl,
+            summary = "Weak ETag task",
+            etag = "W/\"v1\"",
+            updatedAt = Instant.parse("2026-12-03T10:00:00Z"),
+        )
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .addHeader("ETag", "W/\"v2\"")
+                .build(),
+        )
+
+        val returned = client.upsertTask(collectionUrl, task, creds)
+        assertThat(returned).isEqualTo("W/\"v2\"")
+        val req = server.takeRequest()
+        assertThat(req.headers["If-Match"]).isNull()
+        assertThat(req.headers["If-None-Match"]).isNull()
+    }
+
+    @Test
+    fun resolveTaskUrl_distinguishesSlashAndUnderscoreUids() {
+        val base = "https://cal.example.com/dav/tasks/".toHttpUrl()
+        val urlSlash = client.resolveTaskUrl(
+            base,
+            TodoTask(id = "1", uid = "a/b", collectionId = base.toString(), summary = "Slash"),
+        )
+        val urlUnderscore = client.resolveTaskUrl(
+            base,
+            TodoTask(id = "2", uid = "a_b", collectionId = base.toString(), summary = "Underscore"),
+        )
+        assertThat(urlSlash.toString()).isNotEqualTo(urlUnderscore.toString())
+        assertThat(urlSlash.encodedPath).contains("a%2Fb.ics")
+        assertThat(urlUnderscore.encodedPath).contains("a_b.ics")
+    }
+
+    @Test
+    fun fetchTasks_resolvesRelativeHrefsAgainstFinalRedirectedUrl() = runTest(testDispatcher) {
+        val server = serverRule.server
+        server.enqueue(
+            MockResponse.Builder()
+                .code(301)
+                .addHeader("Location", "/new-base/tasks/")
+                .build(),
+        )
+        server.enqueue(
+            MockResponse.Builder()
+                .code(207)
+                .body(
+                    """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+                      <D:response>
+                        <D:href>item-1.ics</D:href>
+                        <D:propstat>
+                          <D:prop>
+                            <D:getetag>"e1"</D:getetag>
+                            <C:calendar-data>BEGIN:VCALENDAR
+                    VERSION:2.0
+                    BEGIN:VTODO
+                    UID:item-1
+                    SUMMARY:Redirected relative href
+                    END:VTODO
+                    END:VCALENDAR</C:calendar-data>
+                          </D:prop>
+                          <D:status>HTTP/1.1 200 OK</D:status>
+                        </D:propstat>
+                      </D:response>
+                    </D:multistatus>
+                    """.trimIndent(),
+                )
+                .build(),
+        )
+
+        val result = client.fetchTasks(server.url("/old-base/tasks/").toString(), creds)
+        assertThat(result.items).hasSize(1)
+        assertThat(result.items.single().href).endsWith("/new-base/tasks/item-1.ics")
+    }
+
+    @Test
+    fun fetchTasks_nonMultistatusHttp200Xml_throwsParseException() = runTest(testDispatcher) {
+        val server = serverRule.server
+        server.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("<html><body>Maintenance</body></html>")
+                .build(),
+        )
+
+        val err = runCatching {
+            client.fetchTasks(server.url("/dav/tasks/").toString(), creds)
+        }.exceptionOrNull()
+        assertThat(err).isInstanceOf(CalDavParseException::class.java)
+        assertThat(err?.message).contains("multistatus")
+    }
+
+    @Test
+    fun fetchTasks_partialMultistatusWith500ItemOrFailedCalendarData_throwsHttpException() = runTest(testDispatcher) {
+        val server = serverRule.server
+        val collectionUrl = server.url("/dav/tasks/").toString()
+
+        // 1. Response-level 500 status
+        server.enqueue(
+            MockResponse.Builder()
+                .code(207)
+                .body(
+                    """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+                      <D:response>
+                        <D:href>/dav/tasks/broken.ics</D:href>
+                        <D:status>HTTP/1.1 500 Internal Server Error</D:status>
+                      </D:response>
+                    </D:multistatus>
+                    """.trimIndent(),
+                )
+                .build(),
+        )
+        val err1 = runCatching { client.fetchTasks(collectionUrl, creds) }.exceptionOrNull()
+        assertThat(err1).isInstanceOf(CalDavHttpException::class.java)
+        assertThat((err1 as CalDavHttpException).statusCode).isEqualTo(500)
+
+        // 2. Propstat-level 403 on calendar-data
+        server.enqueue(
+            MockResponse.Builder()
+                .code(207)
+                .body(
+                    """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+                      <D:response>
+                        <D:href>/dav/tasks/secret.ics</D:href>
+                        <D:propstat>
+                          <D:prop><C:calendar-data/></D:prop>
+                          <D:status>HTTP/1.1 403 Forbidden</D:status>
+                        </D:propstat>
+                      </D:response>
+                    </D:multistatus>
+                    """.trimIndent(),
+                )
+                .build(),
+        )
+        val err2 = runCatching { client.fetchTasks(collectionUrl, creds) }.exceptionOrNull()
+        assertThat(err2).isInstanceOf(CalDavHttpException::class.java)
+        assertThat((err2 as CalDavHttpException).statusCode).isEqualTo(403)
     }
 
     @Test

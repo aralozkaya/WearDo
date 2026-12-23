@@ -42,6 +42,7 @@ import kotlinx.coroutines.CancellationException
 internal data class StoredCredentialsPayload(
     val username: String = "",
     val password: String = "",
+    val serverUrl: String? = null,
 )
 
 private object StoredCredentialsSerializer : Serializer<StoredCredentialsPayload> {
@@ -64,7 +65,7 @@ private object StoredCredentialsSerializer : Serializer<StoredCredentialsPayload
     }
 }
 
-private class RecoveringCredentialSerializer(
+internal class RecoveringCredentialSerializer(
     private val delegate: Serializer<StoredCredentialsPayload>,
 ) : Serializer<StoredCredentialsPayload> {
     override val defaultValue: StoredCredentialsPayload = delegate.defaultValue
@@ -76,6 +77,10 @@ private class RecoveringCredentialSerializer(
             throw ce
         } catch (ce: CorruptionException) {
             throw ce
+        } catch (io: IOException) {
+            // Preserve transient I/O errors instead of turning them into corruption
+            // and wiping valid encrypted credentials via ReplaceFileCorruptionHandler.
+            throw io
         } catch (ex: GeneralSecurityException) {
             throw CorruptionException("Corrupted encrypted credentials payload", ex)
         } catch (ex: Exception) {
@@ -111,6 +116,7 @@ class TinkCredentialStore private constructor(
                     StoredCredentialsPayload(
                         username = credentials.username,
                         password = credentials.password,
+                        serverUrl = credentials.serverUrl,
                     )
                 }
             }
@@ -134,6 +140,7 @@ class TinkCredentialStore private constructor(
                     CalDavCredentials(
                         username = payload.username,
                         password = payload.password,
+                        serverUrl = payload.serverUrl,
                     )
                 }
             }

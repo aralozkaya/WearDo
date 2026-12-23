@@ -118,4 +118,22 @@ class TinkCredentialStoreTest {
         assertThat(credentialStore.getCredentials()).isNull()
         assertThat(credentialStore.observeCredentials().first()).isNull()
     }
+
+    @Test
+    fun recoveringCredentialSerializer_rethrowsIoExceptionInsteadOfMarkingCorruption() = runBlocking {
+        val ioBoom = IOException("Transient read error")
+        val failingDelegate = object : Serializer<StoredCredentialsPayload> {
+            override val defaultValue = StoredCredentialsPayload()
+            override suspend fun readFrom(input: InputStream): StoredCredentialsPayload {
+                throw ioBoom
+            }
+
+            override suspend fun writeTo(t: StoredCredentialsPayload, output: OutputStream) {}
+        }
+        val serializer = org.aralozkaya.weardo.shared.data.repository.RecoveringCredentialSerializer(failingDelegate)
+        val thrown = runCatching {
+            serializer.readFrom(ByteArray(0).inputStream())
+        }.exceptionOrNull()
+        assertThat(thrown).isSameInstanceAs(ioBoom)
+    }
 }

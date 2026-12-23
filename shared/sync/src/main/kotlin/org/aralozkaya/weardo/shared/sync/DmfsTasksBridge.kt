@@ -15,6 +15,10 @@ import org.aralozkaya.weardo.shared.model.TaskStatus
 import org.aralozkaya.weardo.shared.model.TaskValidation
 import org.aralozkaya.weardo.shared.model.TodoTask
 import java.time.Instant
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 
 /**
  * Clean-room contract constants for `org.dmfs.tasks` ContentProvider (OpenTasks / DAVx5 bridge).
@@ -50,6 +54,7 @@ object DmfsTasksContract {
         const val PRIORITY = "priority"
         const val DTSTART = "dtstart"
         const val DUE = "due"
+        const val TZ = "tz"
         const val PERCENT_COMPLETE = "percent_complete"
         const val RRULE = "rrule"
         const val EXDATE = "exdate"
@@ -68,7 +73,7 @@ object DmfsTasksContract {
     }
 
     object Properties {
-        const val ID = "_id"
+        const val ID = "property_id"
         const val TASK_ID = "task_id"
         const val MIMETYPE = "mimetype"
         const val DATA0 = "data0"
@@ -76,9 +81,18 @@ object DmfsTasksContract {
         const val DATA2 = "data2"
         const val DATA3 = "data3"
 
-        const val MIMETYPE_CATEGORY = "vnd.android.cursor.item/org.dmfs.tasks.category"
-        const val MIMETYPE_RELATION = "vnd.android.cursor.item/org.dmfs.tasks.relation"
-        const val MIMETYPE_ALARM = "vnd.android.cursor.item/org.dmfs.tasks.alarm"
+        const val MIMETYPE_CATEGORY = "vnd.android.cursor.item/category"
+        const val MIMETYPE_RELATION = "vnd.android.cursor.item/relation"
+        const val MIMETYPE_ALARM = "vnd.android.cursor.item/alarm"
+
+        // OpenTasks 1.4.2 TaskContract.Property.Alarm enum values
+        const val ALARM_TYPE_NOTHING = 0
+        const val ALARM_TYPE_MESSAGE = 1
+        const val ALARM_TYPE_EMAIL = 2
+        const val ALARM_TYPE_SOUND = 4
+
+        const val ALARM_REFERENCE_DUE_DATE = 1
+        const val ALARM_REFERENCE_START_DATE = 2
     }
 
     const val STATUS_NEEDS_ACTION = 0
@@ -106,10 +120,23 @@ data class DmfsFetchResult(
     val tasksByCollectionId: Map<String, List<TodoTask>>,
 )
 
+data class DmfsUpsertResult(
+    val rowId: String,
+    val collectionId: String,
+)
+
 interface DmfsTasksBridge {
     suspend fun checkAvailability(): DmfsAvailability
     suspend fun fetchAllTasks(): DmfsFetchResult
     suspend fun upsertTask(task: TodoTask): String?
+    suspend fun upsertTaskWithCollection(task: TodoTask): DmfsUpsertResult? {
+        val rowId = upsertTask(task) ?: return null
+        val targetCollectionId = task.collectionId
+            .takeIf { it.startsWith(ContentResolverDmfsTasksBridge.COLLECTION_PREFIX) }
+            ?: resolveTargetCollectionId(task.collectionId)
+            ?: return DmfsUpsertResult(rowId = rowId, collectionId = task.collectionId)
+        return DmfsUpsertResult(rowId = rowId, collectionId = targetCollectionId)
+    }
     suspend fun deleteTask(taskUid: String, collectionId: String): Boolean
     suspend fun resolveTargetCollectionId(collectionId: String): String? = null
 }
@@ -243,8 +270,12 @@ class ContentResolverDmfsTasksBridge(
         )
     }
 
-    override suspend fun upsertTask(task: TodoTask): String? = withContext(ioDispatcher) {
+    override suspend fun upsertTask(task: TodoTask): String? =
+        upsertTaskWithCollection(task)?.rowId
+
+    override suspend fun upsertTaskWithCollection(task: TodoTask): DmfsUpsertResult? = withContext(ioDispatcher) {
         val targetListId = resolveTargetListId(task.collectionId) ?: return@withContext null
+        val resolvedCollectionId = collectionIdForList(targetListId)
         val existingRowId = findTaskRowIdByUid(task.uid, targetListId)
         val parentRowId = task.parentUid?.let {
             findTaskRowIdByUid(it, targetListId) ?: findTaskRowIdByUid(it)
@@ -265,29 +296,42 @@ class ContentResolverDmfsTasksBridge(
             else putNull(DmfsTasksContract.Tasks.DTSTART)
             if (task.due != null) put(DmfsTasksContract.Tasks.DUE, task.due!!.toEpochMilli())
             else putNull(DmfsTasksContract.Tasks.DUE)
+            if (task.dtStart != null || task.due != null) {
+                put(DmfsTasksContract.Tasks.TZ, "UTC")
+            } else {
+                putNull(DmfsTasksContract.Tasks.TZ)
+            }
             put(DmfsTasksContract.Tasks.PERCENT_COMPLETE, TaskValidation.clampPercentComplete(task.percentComplete))
             if (!task.recurrenceRule.isNullOrBlank()) put(DmfsTasksContract.Tasks.RRULE, task.recurrenceRule)
             else putNull(DmfsTasksContract.Tasks.RRULE)
-            if (task.exDates.isNotEmpty()) put(DmfsTasksContract.Tasks.EXDATE, formatEpochInstantList(task.exDates))
+            if (task.exDates.isNotEmpty()) put(DmfsTasksContract.Tasks.EXDATE, formatRfc5545UtcList(task.exDates))
             else putNull(DmfsTasksContract.Tasks.EXDATE)
-            if (task.rDates.isNotEmpty()) put(DmfsTasksContract.Tasks.RDATE, formatEpochInstantList(task.rDates))
+            if (task.rDates.isNotEmpty()) put(DmfsTasksContract.Tasks.RDATE, formatRfc5545UtcList(task.rDates))
             else putNull(DmfsTasksContract.Tasks.RDATE)
             if (parentRowId != null) put(DmfsTasksContract.Tasks.PARENT_ID, parentRowId)
             else putNull(DmfsTasksContract.Tasks.PARENT_ID)
-            put(DmfsTasksContract.Tasks.LAST_MODIFIED, task.updatedAt.toEpochMilli())
+            // Do not write LAST_MODIFIED: OpenTasks rejects last_modified from non-sync-adapter callers.
         }
 
         val rowId = if (existingRowId != null) {
             val itemUri = ContentUris.withAppendedId(DmfsTasksContract.TASKS_URI, existingRowId)
-            resolver.update(itemUri, values, null, null)
-            existingRowId
+            val updatedRows = resolver.update(itemUri, values, null, null)
+            if (updatedRows > 0) {
+                existingRowId
+            } else {
+                // Row disappeared between lookup and update -> insert fresh row instead of acknowledging a no-op.
+                val insertedUri = resolver.insert(DmfsTasksContract.TASKS_URI, values)
+                    ?: throw IllegalStateException("DMFS update matched 0 rows and fallback insert returned null for ${task.uid}.")
+                runCatching { ContentUris.parseId(insertedUri) }.getOrNull()
+                    ?: throw IllegalStateException("DMFS fallback insert returned invalid URI $insertedUri for ${task.uid}.")
+            }
         } else {
             val insertedUri = resolver.insert(DmfsTasksContract.TASKS_URI, values) ?: return@withContext null
             runCatching { ContentUris.parseId(insertedUri) }.getOrNull() ?: return@withContext null
         }
 
         replaceTaskPropertiesAndAlarms(rowId, task)
-        rowId.toString()
+        DmfsUpsertResult(rowId = rowId.toString(), collectionId = resolvedCollectionId)
     }
 
     override suspend fun deleteTask(taskUid: String, collectionId: String): Boolean = withContext(ioDispatcher) {
@@ -350,19 +394,21 @@ class ContentResolverDmfsTasksBridge(
                         }
                         DmfsTasksContract.Properties.MIMETYPE_ALARM -> {
                             val offsetMinutes = cursor.getIntOrNull(DmfsTasksContract.Properties.DATA0) ?: -15
-                            val refRaw = cursor.getIntOrNull(DmfsTasksContract.Properties.DATA1) ?: 0
+                            val refRaw = cursor.getIntOrNull(DmfsTasksContract.Properties.DATA1)
+                                ?: DmfsTasksContract.Properties.ALARM_REFERENCE_START_DATE
                             val msg = cursor.getStringOrNull(DmfsTasksContract.Properties.DATA2)
-                            val actionRaw = cursor.getIntOrNull(DmfsTasksContract.Properties.DATA3) ?: 0
+                            val actionRaw = cursor.getIntOrNull(DmfsTasksContract.Properties.DATA3)
+                                ?: DmfsTasksContract.Properties.ALARM_TYPE_MESSAGE
                             remindersByTaskRowId.getOrPut(taskId) { mutableListOf() }.add(
                                 TaskReminder(
                                     id = "dmfs-$taskId-prop-${remindersByTaskRowId[taskId]?.size ?: 0}",
                                     offsetMinutes = offsetMinutes,
-                                    relation = if (refRaw == 1) ReminderRelation.END else ReminderRelation.START,
-                                    action = when (actionRaw) {
-                                        1 -> ReminderAction.AUDIO
-                                        2 -> ReminderAction.EMAIL
-                                        else -> ReminderAction.DISPLAY
+                                    relation = if (refRaw == DmfsTasksContract.Properties.ALARM_REFERENCE_DUE_DATE) {
+                                        ReminderRelation.END
+                                    } else {
+                                        ReminderRelation.START
                                     },
+                                    action = alarmActionFromDmfs(actionRaw),
                                     description = msg,
                                 ),
                             )
@@ -412,11 +458,7 @@ class ContentResolverDmfsTasksBridge(
                                     id = "dmfs-$taskId-alarm-${existing.size}",
                                     offsetMinutes = 0,
                                     relation = ReminderRelation.START,
-                                    action = when (actionInt) {
-                                        1 -> ReminderAction.AUDIO
-                                        2 -> ReminderAction.EMAIL
-                                        else -> ReminderAction.DISPLAY
-                                    },
+                                    action = alarmActionFromDmfs(actionInt),
                                     triggerAt = triggerAt,
                                     description = description,
                                 ),
@@ -429,10 +471,11 @@ class ContentResolverDmfsTasksBridge(
     }
 
     private fun resolveTargetListId(collectionId: String): Long? {
-        val parsed = collectionId.removePrefix(COLLECTION_PREFIX).toLongOrNull()
         val lists = queryTaskLists().filter { it.syncEnabled }
-        if (parsed != null && lists.any { it.id == parsed }) {
-            return parsed
+        if (collectionId.startsWith(COLLECTION_PREFIX)) {
+            val parsed = collectionId.removePrefix(COLLECTION_PREFIX).toLongOrNull() ?: return null
+            // Never silently retarget an explicitly addressed dmfs:<id> list to another list.
+            return lists.firstOrNull { it.id == parsed }?.id
         }
         return lists.firstOrNull()?.id
     }
@@ -464,7 +507,9 @@ class ContentResolverDmfsTasksBridge(
                 put(DmfsTasksContract.Properties.MIMETYPE, DmfsTasksContract.Properties.MIMETYPE_CATEGORY)
                 put(DmfsTasksContract.Properties.DATA1, category)
             }
-            runCatching { resolver.insert(DmfsTasksContract.PROPERTIES_URI, values) }
+            checkNotNull(resolver.insert(DmfsTasksContract.PROPERTIES_URI, values)) {
+                "Failed inserting category property '$category' for DMFS task $taskRowId."
+            }
         }
         val parentUid = TaskValidation.sanitizeParentUid(task.uid, task.parentUid)
         if (parentUid != null) {
@@ -474,14 +519,12 @@ class ContentResolverDmfsTasksBridge(
                 put(DmfsTasksContract.Properties.DATA2, "PARENT")
                 put(DmfsTasksContract.Properties.DATA3, parentUid)
             }
-            runCatching { resolver.insert(DmfsTasksContract.PROPERTIES_URI, values) }
+            checkNotNull(resolver.insert(DmfsTasksContract.PROPERTIES_URI, values)) {
+                "Failed inserting parent relation property for DMFS task $taskRowId."
+            }
         }
         for (reminder in task.reminders) {
-            val actionInt = when (reminder.action) {
-                ReminderAction.AUDIO -> 1
-                ReminderAction.EMAIL -> 2
-                ReminderAction.DISPLAY -> 0
-            }
+            val actionInt = alarmActionToDmfs(reminder.action)
             if (reminder.triggerAt == null) {
                 val propValues = ContentValues().apply {
                     put(DmfsTasksContract.Properties.TASK_ID, taskRowId)
@@ -489,12 +532,18 @@ class ContentResolverDmfsTasksBridge(
                     put(DmfsTasksContract.Properties.DATA0, reminder.offsetMinutes)
                     put(
                         DmfsTasksContract.Properties.DATA1,
-                        if (reminder.relation == ReminderRelation.END) 1 else 0,
+                        if (reminder.relation == ReminderRelation.END) {
+                            DmfsTasksContract.Properties.ALARM_REFERENCE_DUE_DATE
+                        } else {
+                            DmfsTasksContract.Properties.ALARM_REFERENCE_START_DATE
+                        },
                     )
                     put(DmfsTasksContract.Properties.DATA2, reminder.description ?: task.summary)
                     put(DmfsTasksContract.Properties.DATA3, actionInt)
                 }
-                runCatching { resolver.insert(DmfsTasksContract.PROPERTIES_URI, propValues) }
+                checkNotNull(resolver.insert(DmfsTasksContract.PROPERTIES_URI, propValues)) {
+                    "Failed inserting alarm property for DMFS task $taskRowId."
+                }
             }
 
             val absolute = ReminderTriggerCalculator.computeTriggerInstant(task, reminder)
@@ -505,41 +554,38 @@ class ContentResolverDmfsTasksBridge(
                     put(DmfsTasksContract.Alarms.DESCRIPTION, reminder.description ?: task.summary)
                     put(DmfsTasksContract.Alarms.ACTION, actionInt)
                 }
-                runCatching { resolver.insert(DmfsTasksContract.ALARMS_URI, alarmValues) }
+                checkNotNull(resolver.insert(DmfsTasksContract.ALARMS_URI, alarmValues)) {
+                    "Failed inserting alarm row for DMFS task $taskRowId."
+                }
             }
         }
     }
 
     private fun deleteRelatedPropertiesAndAlarms(taskRowId: Long) {
         val propIds = mutableListOf<Long>()
-        runCatching {
-            resolver.query(DmfsTasksContract.PROPERTIES_URI, null, null, null, null)?.use { cursor ->
-                while (cursor.moveToNext()) {
-                    if (cursor.getLongOrNull(DmfsTasksContract.Properties.TASK_ID) == taskRowId) {
-                        cursor.getLongOrNull(DmfsTasksContract.Properties.ID)?.let { propIds += it }
-                    }
+        resolver.query(DmfsTasksContract.PROPERTIES_URI, null, null, null, null)?.use { cursor ->
+            while (cursor.moveToNext()) {
+                val mimetype = cursor.getStringOrNull(DmfsTasksContract.Properties.MIMETYPE)
+                if (cursor.getLongOrNull(DmfsTasksContract.Properties.TASK_ID) == taskRowId &&
+                    mimetype in OWNED_PROPERTY_MIMETYPES
+                ) {
+                    cursor.getLongOrNull(DmfsTasksContract.Properties.ID)?.let { propIds += it }
                 }
             }
         }
         for (id in propIds) {
-            runCatching {
-                resolver.delete(ContentUris.withAppendedId(DmfsTasksContract.PROPERTIES_URI, id), null, null)
-            }
+            resolver.delete(ContentUris.withAppendedId(DmfsTasksContract.PROPERTIES_URI, id), null, null)
         }
         val alarmIds = mutableListOf<Long>()
-        runCatching {
-            resolver.query(DmfsTasksContract.ALARMS_URI, null, null, null, null)?.use { cursor ->
-                while (cursor.moveToNext()) {
-                    if (cursor.getLongOrNull(DmfsTasksContract.Alarms.TASK_ID) == taskRowId) {
-                        cursor.getLongOrNull(DmfsTasksContract.Alarms.ID)?.let { alarmIds += it }
-                    }
+        resolver.query(DmfsTasksContract.ALARMS_URI, null, null, null, null)?.use { cursor ->
+            while (cursor.moveToNext()) {
+                if (cursor.getLongOrNull(DmfsTasksContract.Alarms.TASK_ID) == taskRowId) {
+                    cursor.getLongOrNull(DmfsTasksContract.Alarms.ID)?.let { alarmIds += it }
                 }
             }
         }
         for (id in alarmIds) {
-            runCatching {
-                resolver.delete(ContentUris.withAppendedId(DmfsTasksContract.ALARMS_URI, id), null, null)
-            }
+            resolver.delete(ContentUris.withAppendedId(DmfsTasksContract.ALARMS_URI, id), null, null)
         }
     }
 
@@ -565,7 +611,32 @@ class ContentResolverDmfsTasksBridge(
     companion object {
         const val COLLECTION_PREFIX = "dmfs:"
 
+        private val OWNED_PROPERTY_MIMETYPES = setOf(
+            DmfsTasksContract.Properties.MIMETYPE_CATEGORY,
+            DmfsTasksContract.Properties.MIMETYPE_RELATION,
+            DmfsTasksContract.Properties.MIMETYPE_ALARM,
+        )
+
+        private val RFC5545_UTC_FORMATTER: DateTimeFormatter =
+            DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'").withZone(ZoneOffset.UTC)
+        private val RFC5545_LOCAL_FORMATTER: DateTimeFormatter =
+            DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss")
+        private val RFC5545_DATE_FORMATTER: DateTimeFormatter =
+            DateTimeFormatter.ofPattern("yyyyMMdd")
+
         fun collectionIdForList(listId: Long): String = "$COLLECTION_PREFIX$listId"
+
+        internal fun alarmActionFromDmfs(code: Int?): ReminderAction = when (code) {
+            DmfsTasksContract.Properties.ALARM_TYPE_SOUND -> ReminderAction.AUDIO
+            DmfsTasksContract.Properties.ALARM_TYPE_EMAIL -> ReminderAction.EMAIL
+            else -> ReminderAction.DISPLAY
+        }
+
+        internal fun alarmActionToDmfs(action: ReminderAction): Int = when (action) {
+            ReminderAction.AUDIO -> DmfsTasksContract.Properties.ALARM_TYPE_SOUND
+            ReminderAction.EMAIL -> DmfsTasksContract.Properties.ALARM_TYPE_EMAIL
+            ReminderAction.DISPLAY -> DmfsTasksContract.Properties.ALARM_TYPE_MESSAGE
+        }
 
         internal fun statusFromDmfs(code: Int?): TaskStatus = when (code) {
             DmfsTasksContract.STATUS_IN_PROCESS -> TaskStatus.IN_PROCESS
@@ -581,18 +652,26 @@ class ContentResolverDmfsTasksBridge(
             TaskStatus.CANCELLED -> DmfsTasksContract.STATUS_CANCELLED
         }
 
-        private fun parseEpochInstantList(raw: String?): List<Instant> {
+        internal fun parseEpochInstantList(raw: String?): List<Instant> {
             if (raw.isNullOrBlank()) return emptyList()
             return raw.split(',')
                 .mapNotNull { token ->
                     val trimmed = token.trim()
-                    trimmed.toLongOrNull()?.let(Instant::ofEpochMilli)
+                    if (trimmed.isEmpty()) return@mapNotNull null
+                    runCatching { Instant.from(RFC5545_UTC_FORMATTER.parse(trimmed)) }.getOrNull()
+                        ?: runCatching {
+                            LocalDateTime.parse(trimmed, RFC5545_LOCAL_FORMATTER).toInstant(ZoneOffset.UTC)
+                        }.getOrNull()
+                        ?: runCatching {
+                            LocalDate.parse(trimmed, RFC5545_DATE_FORMATTER).atStartOfDay(ZoneOffset.UTC).toInstant()
+                        }.getOrNull()
+                        ?: trimmed.toLongOrNull()?.let(Instant::ofEpochMilli)
                         ?: runCatching { Instant.parse(trimmed) }.getOrNull()
                 }
         }
 
-        private fun formatEpochInstantList(instants: List<Instant>): String =
-            instants.joinToString(",") { it.toEpochMilli().toString() }
+        internal fun formatRfc5545UtcList(instants: List<Instant>): String =
+            instants.joinToString(",") { RFC5545_UTC_FORMATTER.format(it) }
     }
 }
 

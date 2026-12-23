@@ -28,6 +28,10 @@ class CalDavHttpException(
     message: String,
 ) : CalDavException(message)
 
+class CalDavSecurityException(
+    message: String,
+) : CalDavException(message)
+
 open class CalDavParseException(
     message: String,
     cause: Throwable? = null,

@@ -57,7 +57,7 @@ object ReminderTriggerCalculator {
             ReminderRelation.END -> task.due ?: task.dtStart
         } ?: return null
 
-        return anchor.plusSeconds(reminder.offsetMinutes.toLong() * 60L)
+        return anchor.plusSeconds(reminder.effectiveOffsetSeconds)
     }
 
     fun computeUpcomingTriggers(

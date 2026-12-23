@@ -3,6 +3,7 @@ package org.aralozkaya.weardo.shared.sync
 import android.content.Context
 import android.net.Uri
 import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.wearable.Asset
 import com.google.android.gms.wearable.CapabilityClient
 import com.google.android.gms.wearable.DataMapItem
 import com.google.android.gms.wearable.PutDataMapRequest
@@ -202,8 +203,16 @@ class PlayServicesWearDataLayerClient(
     }
 
     private suspend fun putJsonDataItem(path: String, jsonString: String, timestampMs: Long) {
+        val bytes = jsonString.toByteArray(StandardCharsets.UTF_8)
+        val useAsset = shouldUseAsset(bytes.size)
         val request = PutDataMapRequest.create(path).apply {
-            dataMap.putString(KEY_JSON, jsonString)
+            if (useAsset) {
+                dataMap.remove(KEY_JSON)
+                dataMap.putAsset(KEY_JSON_ASSET, Asset.createFromBytes(bytes))
+            } else {
+                dataMap.remove(KEY_JSON_ASSET)
+                dataMap.putString(KEY_JSON, jsonString)
+            }
             dataMap.putLong(KEY_TIMESTAMP, timestampMs)
         }.asPutDataRequest().setUrgent()
         Wearable.getDataClient(appContext).putDataItem(request).await()
@@ -213,22 +222,27 @@ class PlayServicesWearDataLayerClient(
         val buffer = Wearable.getDataClient(appContext)
             .getDataItems(Uri.parse("wear://*$path"))
             .await()
-        return try {
-            var latestTimestamp = Long.MIN_VALUE
-            var latestJson: String? = null
+        var latestTimestamp = Long.MIN_VALUE
+        var latestJson: String? = null
+        var latestAsset: Asset? = null
+        try {
             for (item in buffer) {
                 val map = DataMapItem.fromDataItem(item).dataMap
+                val candidateAsset = map.getAsset(KEY_JSON_ASSET)
                 val candidateJson = map.getString(KEY_JSON)
                 val ts = map.getLong(KEY_TIMESTAMP, 0L)
-                if (candidateJson != null && ts >= latestTimestamp) {
+                if ((candidateAsset != null || candidateJson != null) && ts >= latestTimestamp) {
                     latestTimestamp = ts
-                    latestJson = candidateJson
+                    latestAsset = candidateAsset
+                    latestJson = if (candidateAsset != null) null else candidateJson
                 }
             }
-            latestJson
         } finally {
             buffer.release()
         }
+        val asset = latestAsset ?: return latestJson
+        val fdResult = Wearable.getDataClient(appContext).getFdForAsset(asset).await()
+        return fdResult.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
     }
 
     private suspend fun sendMessageToAllConnectedNodes(path: String, bytes: ByteArray): Int {
@@ -266,6 +280,10 @@ class PlayServicesWearDataLayerClient(
 
     companion object {
         private const val KEY_JSON = "json"
+        private const val KEY_JSON_ASSET = "json_asset"
         private const val KEY_TIMESTAMP = "timestamp"
+        internal const val ASSET_THRESHOLD_BYTES = 48 * 1024
+
+        internal fun shouldUseAsset(byteSize: Int): Boolean = byteSize > ASSET_THRESHOLD_BYTES
     }
 }
