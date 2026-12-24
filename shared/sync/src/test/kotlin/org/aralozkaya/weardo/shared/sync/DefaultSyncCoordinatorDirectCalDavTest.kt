@@ -1436,6 +1436,28 @@ class DefaultSyncCoordinatorDirectCalDavTest {
         }
 
     @Test
+    fun pendingEditCannotBeAcceptedAsConflictOrSentUnderAnotherAccount() = runTest(testDispatcher) {
+        val server = serverRule.server
+        val collection = server.url("/dav/alice/tasks/").toString()
+        settingsRepository.updateSyncConfig {
+            it.copy(mode = SyncMode.DIRECT_CALDAV, serverUrl = server.url("/dav/").toString(),
+                username = "alice", password = "secret", selectedCollectionUrls = listOf(collection))
+        }
+        taskRepository.upsertLocalTask(TodoTask("local-edit", "uid", collection, "Keep me"))
+        val stale = coordinator.resolveConflictAcceptServer("local-edit")
+        assertThat(stale).isInstanceOf(SyncOutcome.Failure::class.java)
+        val switch = runCatching {
+            settingsRepository.updateSyncConfig {
+                it.copy(username = "bob", selectedCollectionUrls = listOf(server.url("/dav/bob/").toString()))
+            }
+        }
+        assertThat(switch.exceptionOrNull()).isInstanceOf(IllegalStateException::class.java)
+        assertThat(settingsRepository.getSyncConfig().username).isEqualTo("alice")
+        assertThat(taskRepository.getPendingOperations().single().taskId).isEqualTo("local-edit")
+        assertThat(server.requestCount).isEqualTo(0)
+    }
+
+    @Test
     fun directCalDav_deferredDeleteWithoutOriginalValidator_keepsConflictWithoutSendingDelete() =
         runTest(testDispatcher) {
             val server = serverRule.server

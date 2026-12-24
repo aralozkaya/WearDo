@@ -443,6 +443,7 @@ class CalDavClientTest {
         val httpsSameHost = "https://cal.example.com/dav/".toHttpUrl()
         val httpsOtherHost = "https://evil.example.com/dav/".toHttpUrl()
         assertThat(testClient.shouldSendAuth(httpLocal, httpsSameHost)).isTrue()
+        assertThat(testClient.shouldSendAuth(httpLocal, "https://cal.example.com:9443/dav/".toHttpUrl())).isFalse()
         assertThat(testClient.shouldSendAuth(httpLocal, httpsOtherHost)).isFalse()
         assertThat(testClient.shouldSendAuth(httpsSameHost, httpLocal)).isFalse()
     }

@@ -69,6 +69,9 @@ interface SettingsRepository {
     suspend fun updateAppSettings(transform: (AppSettings) -> AppSettings)
     fun observeDirectories(): Flow<List<CalDavDirectory>>
     suspend fun saveDirectories(directories: List<CalDavDirectory>)
+    suspend fun saveDirectoriesFor(config: SyncConfig, directories: List<CalDavDirectory>) {
+        if (getSyncConfig() == config) saveDirectories(directories)
+    }
 }
 
 class DataStoreSettingsRepository(
@@ -157,10 +160,16 @@ class DataStoreSettingsRepository(
                         serverUrl = normalized.serverUrl.takeIf { it.isNotBlank() },
                     )
                 }
-                val accountChanged = !current.serverUrl.equals(normalized.serverUrl, ignoreCase = true) ||
+                val accountChanged = current.serverUrl != normalized.serverUrl ||
                     current.username != normalized.username ||
                     (current.mode != normalized.mode &&
                         (current.mode == SyncMode.DIRECT_CALDAV || normalized.mode == SyncMode.DIRECT_CALDAV))
+                // Do not reassign queued work (including local creates) to a replacement account.
+                if (accountChanged && current.mode == SyncMode.DIRECT_CALDAV && current.serverUrl.isNotBlank()) {
+                    check(!directoryDao.hasPendingMutations()) {
+                        "Sync pending changes or resolve conflicts before switching CalDAV accounts."
+                    }
+                }
                 val credentialsChanged = targetCredentials != previousCredentials
 
                 if (credentialsChanged) {
@@ -289,7 +298,7 @@ class DataStoreSettingsRepository(
         val boundServerUrl = credentials?.serverUrl?.trim()?.takeIf { it.isNotEmpty() }
         val serverMatches = boundServerUrl == null ||
             prefsServerUrl.isBlank() ||
-            boundServerUrl.equals(prefsServerUrl.trim(), ignoreCase = true)
+            boundServerUrl == prefsServerUrl.trim()
         val userMatches = credentials == null ||
             prefsUsername.isBlank() ||
             credentials.username == prefsUsername
@@ -365,9 +374,19 @@ class DataStoreSettingsRepository(
             .distinctUntilChanged()
             .flowOn(ioDispatcher)
 
-    override suspend fun saveDirectories(directories: List<CalDavDirectory>) {
+    override suspend fun saveDirectories(directories: List<CalDavDirectory>) =
+        replaceDirectories(directories, null)
+
+    override suspend fun saveDirectoriesFor(config: SyncConfig, directories: List<CalDavDirectory>) =
+        replaceDirectories(directories, config)
+
+    private suspend fun replaceDirectories(directories: List<CalDavDirectory>, expected: SyncConfig?) {
         withContext(ioDispatcher) {
             writeMutex.withLock {
+                if (expected != null && decodeSyncConfig(
+                        preferencesDataStore.data.first(), credentialStore.getCredentials(),
+                    ) != expected
+                ) return@withLock
                 directoryDao.replaceAll(directories.map { it.toEntity() })
                 preferencesDataStore.updateDataWithMoveRetry { prefs ->
                     prefs.toMutablePreferences().apply {

@@ -513,7 +513,8 @@ class CalDavClient(
     internal fun shouldSendAuth(authorizedOrigin: HttpUrl, targetUrl: HttpUrl): Boolean {
         if (!authorizedOrigin.host.equals(targetUrl.host, ignoreCase = true)) return false
         val sameOrigin = authorizedOrigin.scheme == targetUrl.scheme && authorizedOrigin.port == targetUrl.port
-        val safeHttpsUpgrade = authorizedOrigin.scheme == "http" && targetUrl.isHttps
+        val safeHttpsUpgrade = authorizedOrigin.scheme == "http" && authorizedOrigin.port == 80 &&
+            targetUrl.isHttps && targetUrl.port == 443
         return sameOrigin || safeHttpsUpgrade
     }
 

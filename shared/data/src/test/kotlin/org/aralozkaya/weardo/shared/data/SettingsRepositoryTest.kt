@@ -639,6 +639,12 @@ class SettingsRepositoryTest {
             )
             assertThat(repository.observeDirectories().first()).hasSize(1)
 
+            val original = repository.getSyncConfig()
+            credentialStore.saveCredentials(
+                CalDavCredentials("alice", "replacement", serverUrl = "https://server-a.example.com/DAV"),
+            )
+            assertThat(repository.getSyncConfig().password).isEmpty()
+
             // Simulate a crash mid-switch where credentials belong to server-b while prefs still say server-a
             credentialStore.saveCredentials(
                 CalDavCredentials(
@@ -660,6 +666,10 @@ class SettingsRepositoryTest {
             }
             assertThat(repository.observeDirectories().first()).isEmpty()
             assertThat(repository.getSyncConfig().password).isEqualTo("pw-bob")
+            repository.saveDirectoriesFor(
+                original, listOf(CalDavDirectory("https://server-a.example.com/dav/", "Old", setOf("VTODO"), supportsVTodo = true)),
+            )
+            assertThat(repository.observeDirectories().first()).isEmpty()
         }
 
     @Test

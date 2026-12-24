@@ -1,6 +1,9 @@
 package org.aralozkaya.weardo.shared.sync
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.first
@@ -82,7 +85,7 @@ class DefaultSyncCoordinator(
             }
             when (config.mode) {
                 SyncMode.LOCAL_ONLY -> {
-                    if (trigger == SyncTrigger.COMPANION_RELAY) bestEffortRelaySnapshotAndConfig(config)
+                    if (trigger == SyncTrigger.COMPANION_RELAY) bestEffortRelaySnapshotAndConfig(config, setOf("local"))
                     SyncOutcome.Success(syncedCollections = 0, pulledTasks = 0, pushedMutations = 0)
                 }
                 SyncMode.DIRECT_CALDAV -> syncDirectCalDav(config)
@@ -140,6 +143,9 @@ class DefaultSyncCoordinator(
                         ?: targetCollections.firstOrNull()
                         ?: return@withLock syncNowInternal(SyncTrigger.LOCAL_MUTATION)
 
+                    if (collectionUrl !in targetCollections) {
+                        return@withLock SyncOutcome.Failure("The task collection is no longer selected.", retryable = false)
+                    }
                     try {
                         val latestServerTasks = calDavClient.fetchTasks(
                             collectionUrl = collectionUrl,
@@ -255,13 +261,11 @@ class DefaultSyncCoordinator(
             try {
                 val config = settingsRepository.getSyncConfig()
                 val task = taskRepository.getTask(taskId)
-                    ?: return@withLock syncNowInternal(SyncTrigger.MANUAL_PULL_TO_REFRESH)
-
+                if (task?.syncState != SyncState.CONFLICT) {
+                    return@withLock SyncOutcome.Failure("This conflict is no longer current.", retryable = false)
+                }
                 when (config.mode) {
-                    SyncMode.LOCAL_ONLY -> {
-                        taskRepository.markMutationSynced(task.id, newEtag = null)
-                        SyncOutcome.Success(syncedCollections = 0, pulledTasks = 0, pushedMutations = 0)
-                    }
+                    SyncMode.LOCAL_ONLY -> SyncOutcome.Failure("No server is configured.", retryable = false)
                     SyncMode.DIRECT_CALDAV -> resolveConflictAcceptServerDirectCalDav(config, task)
                     SyncMode.DAVX5_PROVIDER,
                     SyncMode.DAVX5_RELAY -> resolveConflictAcceptServerDavx5(config, task)
@@ -319,6 +323,9 @@ class DefaultSyncCoordinator(
             ?: targetCollections.firstOrNull()
             ?: return SyncOutcome.Success(syncedCollections = 0, pulledTasks = 0, pushedMutations = 0)
 
+        if (collectionUrl !in targetCollections) {
+            return SyncOutcome.Failure("The task collection is no longer selected.", retryable = false)
+        }
         val fetchResult = try {
             calDavClient.fetchTasks(
                 collectionUrl = collectionUrl,
@@ -344,18 +351,13 @@ class DefaultSyncCoordinator(
         val remoteMatch = fetchResult.tasks.firstOrNull {
             it.uid == task.uid && it.recurrenceId.orEmpty() == task.recurrenceId.orEmpty()
         }
-        val accepted = if (task.syncState == SyncState.CONFLICT) {
-            taskRepository.acceptServerConflictResolution(
-                taskId = task.id,
-                expectedUpdatedAt = expectedUpdatedAt,
-                expectedMutationSeqIds = expectedMutationSeqIds,
-                collectionId = collectionUrl,
-                remoteTask = remoteMatch,
-            )
-        } else {
-            taskRepository.markMutationSynced(task.id, newEtag = null, newCollectionId = collectionUrl)
-            true
-        }
+        val accepted = taskRepository.acceptServerConflictResolution(
+            taskId = task.id,
+            expectedUpdatedAt = expectedUpdatedAt,
+            expectedMutationSeqIds = expectedMutationSeqIds,
+            collectionId = collectionUrl,
+            remoteTask = remoteMatch,
+        )
         if (!accepted) {
             return SyncOutcome.Failure(
                 reason = "Task was modified locally while fetching the server version. Please retry.",
@@ -400,7 +402,7 @@ class DefaultSyncCoordinator(
             }
         }
 
-        bestEffortRelaySnapshotAndConfig(config)
+        bestEffortRelaySnapshotAndConfig(config, targetCollections.toSet() + collectionUrl)
         val syncedCollectionCount = (targetCollections + collectionUrl).distinct().size
         return SyncOutcome.Success(
             syncedCollections = syncedCollectionCount,
@@ -442,6 +444,9 @@ class DefaultSyncCoordinator(
             )
         }
 
+        if (task.collectionId != "local" && task.collectionId !in fetched.tasksByCollectionId) {
+            return SyncOutcome.Failure("The task list is unavailable.", retryable = true)
+        }
         val remoteEntry = if (task.collectionId != "local") {
             val collectionMatches = fetched.tasksByCollectionId[task.collectionId]
                 .orEmpty()
@@ -470,18 +475,13 @@ class DefaultSyncCoordinator(
             }
             crossCollectionMatches.singleOrNull()
         }
-        val accepted = if (task.syncState == SyncState.CONFLICT) {
-            taskRepository.acceptServerConflictResolution(
-                taskId = task.id,
-                expectedUpdatedAt = expectedUpdatedAt,
-                expectedMutationSeqIds = expectedMutationSeqIds,
-                collectionId = remoteEntry?.first ?: task.collectionId,
-                remoteTask = remoteEntry?.second,
-            )
-        } else {
-            taskRepository.markMutationSynced(task.id, newEtag = null)
-            true
-        }
+        val accepted = taskRepository.acceptServerConflictResolution(
+            taskId = task.id,
+            expectedUpdatedAt = expectedUpdatedAt,
+            expectedMutationSeqIds = expectedMutationSeqIds,
+            collectionId = remoteEntry?.first ?: task.collectionId,
+            remoteTask = remoteEntry?.second,
+        )
         if (!accepted) {
             return SyncOutcome.Failure(
                 reason = "Task was modified locally while fetching from DAVx5. Please retry.",
@@ -514,7 +514,7 @@ class DefaultSyncCoordinator(
                 deleteMissingSyncedTasks = true,
             )
         }
-        bestEffortRelaySnapshotAndConfig(config)
+        bestEffortRelaySnapshotAndConfig(config, fetched.tasksByCollectionId.keys)
         return SyncOutcome.Success(
             syncedCollections = fetched.tasksByCollectionId.size,
             pulledTasks = pulledCount,
@@ -566,7 +566,7 @@ class DefaultSyncCoordinator(
                     it.uid == task.uid &&
                     it.recurrenceId.orEmpty() == task.recurrenceId.orEmpty()
             }
-            val candidates = if (nonLocalMatches.isNotEmpty()) nonLocalMatches else localMatches
+            val candidates = nonLocalMatches + localMatches
             if (candidates.size > 1) {
                 return SyncOutcome.Failure(
                     reason = "Task matched multiple collections in relay snapshot; cannot accept server version unambiguously.",
@@ -580,18 +580,13 @@ class DefaultSyncCoordinator(
         ) {
             return SyncOutcome.Failure("Waiting for a complete companion snapshot.", retryable = true)
         }
-        val accepted = if (task.syncState == SyncState.CONFLICT) {
-            taskRepository.acceptServerConflictResolution(
-                taskId = task.id,
-                expectedUpdatedAt = expectedUpdatedAt,
-                expectedMutationSeqIds = expectedMutationSeqIds,
-                collectionId = remoteMatch?.collectionId?.takeIf { it.isNotBlank() } ?: task.collectionId,
-                remoteTask = remoteMatch,
-            )
-        } else {
-            taskRepository.markMutationSynced(task.id, newEtag = null)
-            true
-        }
+        val accepted = taskRepository.acceptServerConflictResolution(
+            taskId = task.id,
+            expectedUpdatedAt = expectedUpdatedAt,
+            expectedMutationSeqIds = expectedMutationSeqIds,
+            collectionId = remoteMatch?.collectionId?.takeIf { it.isNotBlank() } ?: task.collectionId,
+            remoteTask = remoteMatch,
+        )
         if (!accepted) {
             return SyncOutcome.Failure(
                 reason = "Task was modified locally while fetching relay snapshot. Please retry.",
@@ -671,7 +666,7 @@ class DefaultSyncCoordinator(
                     mutation.collectionId.startsWith("https://", ignoreCase = true)
                 val collectionUrl = if (isHttpCollection) {
                     val mutUrl = mutation.collectionId.toHttpUrlOrNull()
-                    if (mutUrl == null || !isSameOrigin(serverHttpUrl, mutUrl)) {
+                    if (mutUrl == null || !isSameOrigin(serverHttpUrl, mutUrl) || mutation.collectionId !in targetCollections) {
                         // Never push a queued mutation belonging to another server/account origin.
                         taskRepository.markMutationRetry(
                             mutation.seqId,
@@ -711,23 +706,31 @@ class DefaultSyncCoordinator(
                             )
                             val resolvedHref = resolveTaskUrlString(collectionUrl, taskForPush)
                             val normalizedNewEtag = newEtag.ifBlank { null }
-                            taskRepository.markMutationSynced(
-                                taskId = mutation.taskId,
-                                newEtag = normalizedNewEtag,
-                                newRemoteHref = resolvedHref,
-                                newCollectionId = collectionUrl,
-                                expectedMutationSeqId = mutation.seqId,
-                                expectedOperation = mutation.operation,
-                            )
-                            if (taskRepository.getTask(mutation.taskId) == null) {
-                                val tombstoneTask = taskForPush.copy(
-                                    collectionId = collectionUrl,
-                                    etag = normalizedNewEtag,
-                                    remoteHref = resolvedHref,
+                            val cancelledCreate = withContext(NonCancellable) {
+                                taskRepository.markMutationSynced(
+                                    taskId = mutation.taskId,
+                                    newEtag = normalizedNewEtag,
+                                    newRemoteHref = resolvedHref,
+                                    newCollectionId = collectionUrl,
+                                    expectedMutationSeqId = mutation.seqId,
+                                    expectedOperation = mutation.operation,
                                 )
-                                // Persist tombstone BEFORE awaiting remote cleanup so CancellationException
-                                // or process death cannot lose the pending delete.
-                                taskRepository.ensurePendingDeleteTombstone(tombstoneTask)
+                                if (taskRepository.getTask(mutation.taskId) == null) {
+                                    val tombstoneTask = taskForPush.copy(
+                                        collectionId = collectionUrl,
+                                        etag = normalizedNewEtag,
+                                        remoteHref = resolvedHref,
+                                    )
+                                    // Persist tombstone BEFORE awaiting remote cleanup so CancellationException
+                                    // or process death cannot lose the pending delete.
+                                    taskRepository.ensurePendingDeleteTombstone(tombstoneTask)
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            currentCoroutineContext().ensureActive()
+                            if (cancelledCreate) {
                                 val strongNewEtag = EtagUtils.normalizeStrongEtag(normalizedNewEtag)
                                 if (strongNewEtag == null) {
                                     // Server omitted ETag or returned a weak ETag on PUT: do NOT issue an unconditional DELETE.
@@ -900,7 +903,7 @@ class DefaultSyncCoordinator(
             }
 
             if (enableOutboundRelay) {
-                bestEffortRelaySnapshotAndConfig(config)
+                bestEffortRelaySnapshotAndConfig(config, targetCollections.toSet())
             }
 
             if (conflictCount > 0) {
@@ -950,7 +953,7 @@ class DefaultSyncCoordinator(
                 credentials = credentials,
                 authorizedOrigin = serverHttpUrl,
             )
-            settingsRepository.saveDirectories(discovered)
+            settingsRepository.saveDirectoriesFor(config, discovered)
             discovered.filter { it.supportsVTodo }.map { it.url }.distinct()
         } catch (ce: CancellationException) {
             throw ce
@@ -1008,23 +1011,31 @@ class DefaultSyncCoordinator(
                         if (upsertResult != null) {
                             val rowId = upsertResult.rowId
                             val resolvedCollectionId = upsertResult.collectionId
-                            taskRepository.markMutationSynced(
-                                taskId = mutation.taskId,
-                                newEtag = payload.etag,
-                                newRemoteHref = "${DmfsTasksContract.TASKS_URI}/$rowId",
-                                newCollectionId = resolvedCollectionId,
-                                expectedMutationSeqId = mutation.seqId,
-                                expectedOperation = mutation.operation,
-                            )
-                            if (taskRepository.getTask(mutation.taskId) == null) {
-                                unresolvedPushedUids.remove(mutation.taskId)
-                                val tombstoneTask = payload.copy(
-                                    collectionId = resolvedCollectionId,
-                                    remoteHref = "${DmfsTasksContract.TASKS_URI}/$rowId",
+                            val cancelledCreate = withContext(NonCancellable) {
+                                taskRepository.markMutationSynced(
+                                    taskId = mutation.taskId,
+                                    newEtag = payload.etag,
+                                    newRemoteHref = "${DmfsTasksContract.TASKS_URI}/$rowId",
+                                    newCollectionId = resolvedCollectionId,
+                                    expectedMutationSeqId = mutation.seqId,
+                                    expectedOperation = mutation.operation,
                                 )
-                                // Persist tombstone BEFORE awaiting cleanup delete so CancellationException
-                                // cannot drop the pending delete.
-                                taskRepository.ensurePendingDeleteTombstone(tombstoneTask)
+                                if (taskRepository.getTask(mutation.taskId) == null) {
+                                    unresolvedPushedUids.remove(mutation.taskId)
+                                    val tombstoneTask = payload.copy(
+                                        collectionId = resolvedCollectionId,
+                                        remoteHref = "${DmfsTasksContract.TASKS_URI}/$rowId",
+                                    )
+                                    // Persist tombstone BEFORE awaiting cleanup delete so CancellationException
+                                    // cannot drop the pending delete.
+                                    taskRepository.ensurePendingDeleteTombstone(tombstoneTask)
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            currentCoroutineContext().ensureActive()
+                            if (cancelledCreate) {
                                 try {
                                     when (bridge.deleteTaskResult(mutation.taskUid, resolvedCollectionId)) {
                                         DmfsDeleteResult.DELETED,
@@ -1164,7 +1175,7 @@ class DefaultSyncCoordinator(
             )
         }
 
-        bestEffortRelaySnapshotAndConfig(config)
+        bestEffortRelaySnapshotAndConfig(config, fetched.tasksByCollectionId.keys)
 
         return SyncOutcome.Success(
             syncedCollections = fetched.tasksByCollectionId.size,
@@ -1435,7 +1446,7 @@ class DefaultSyncCoordinator(
         }
     }
 
-    private suspend fun bestEffortRelaySnapshotAndConfig(config: SyncConfig) {
+    private suspend fun bestEffortRelaySnapshotAndConfig(config: SyncConfig, complete: Set<String>) {
         if (!enableOutboundRelay || !config.relayFallbackEnabled) return
         val dataLayer = wearDataLayerClient ?: return
         runCatching {
@@ -1444,13 +1455,9 @@ class DefaultSyncCoordinator(
             }
             val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
             val localOnly = config.mode == SyncMode.LOCAL_ONLY
-            val tasks = allTasks.filter { (it.collectionId.ifBlank { "local" } == "local") == localOnly }
+            val tasks = allTasks.filter { it.collectionId.ifBlank { "local" } in complete }
             val directories = if (localOnly) emptyList() else settingsRepository.observeDirectories().first()
-            val complete = if (localOnly) {
-                setOf("local")
-            } else {
-                (tasks.map { it.collectionId } + directories.map { it.url }).toSet() - "local"
-            }
+                .filter { it.url in complete }
             val published = dataLayer.publishTasksSnapshot(tasks, directories, complete)
             if (!published) {
                 Log.w("DefaultSyncCoordinator", "Failed publishing tasks snapshot to Wear Data Layer.")
