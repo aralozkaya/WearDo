@@ -65,6 +65,10 @@ class CompanionDataLayerSyncHandler(
                     val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
                     val allowCrossCollectionFallback =
                         mutation.collectionId.isBlank() || mutation.collectionId == "local"
+                    // A watch-local ID may have been migrated on the phone. Never guess between lists.
+                    if (allowCrossCollectionFallback && mutation.taskUid.isNotBlank() &&
+                        allTasks.count { it.uid == mutation.taskUid } > 1
+                    ) return@withLock false
                     val existing = taskRepository.getTask(mutation.taskId)
                         ?.takeIf {
                             (allowCrossCollectionFallback || it.collectionId == mutation.collectionId) &&
