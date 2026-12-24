@@ -1,6 +1,8 @@
 package org.aralozkaya.weardo.shared.sync
 
 import android.content.ContentProvider
+import android.content.ContentProviderOperation
+import android.content.ContentProviderResult
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
@@ -625,6 +627,32 @@ class DmfsTasksBridgeAndDavx5Test {
     }
 
     @Test
+    fun syncCreates499CategoriesAndEditsThemWithoutYieldingBetweenWrites() = runTest(testDispatcher) {
+        val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+            .create(DmfsTasksContract.AUTHORITY).get()
+        provider.insertTaskList("Other")
+        val collection = ContentResolverDmfsTasksBridge.collectionIdForList(provider.insertTaskList("Large"))
+        settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+        val categories = (1..499).map { "category-$it" }
+        val task = TodoTask("boundary", "boundary", collection, "Original", categories = categories)
+        taskRepository.upsertLocalTask(task)
+        assertThat(coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)).isInstanceOf(SyncOutcome.Success::class.java)
+        assertThat(provider.lastBatchWrites).isEqualTo(500)
+        assertThat(taskRepository.getPendingOperations()).isEmpty()
+        val saved = checkNotNull(taskRepository.getTask(task.id))
+        assertThat(saved.categories).containsExactlyElementsIn(categories)
+        assertThat(saved.remoteHref).isEqualTo("${DmfsTasksContract.TASKS_URI}/${provider.allTaskRows().single()["_id"]}")
+        val changed = categories.drop(1) + "replacement"
+        taskRepository.upsertLocalTask(saved.copy(summary = "Edited", categories = changed))
+        assertThat(coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)).isInstanceOf(SyncOutcome.Success::class.java)
+        assertThat(provider.lastBatchWrites).isLessThan(10)
+        assertThat(taskRepository.getPendingOperations()).isEmpty()
+        val stored = bridge.fetchAllTasks().tasksByCollectionId.getValue(collection).single()
+        assertThat(stored.summary).isEqualTo("Edited")
+        assertThat(stored.categories).containsExactlyElementsIn(changed)
+    }
+
+    @Test
     fun largeUpdatesCompactDeletesAndOversizedWritesLeaveProviderIntact() = runTest(testDispatcher) {
         val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
             .create(DmfsTasksContract.AUTHORITY).get()
@@ -636,7 +664,7 @@ class DmfsTasksBridgeAndDavx5Test {
         bridge.upsertTask(updated)
         assertThat(bridge.fetchAllTasks().tasksByCollectionId.getValue(collection).single().categories)
             .containsExactlyElementsIn(updated.categories)
-        val oversized = task.copy(id = "oversized", uid = "oversized", categories = (1..499).map { "item-$it" })
+        val oversized = task.copy(id = "oversized", uid = "oversized", categories = (1..500).map { "item-$it" })
         taskRepository.upsertLocalTask(oversized)
         val failure = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION) as SyncOutcome.Failure
         assertThat(failure.retryable).isFalse()
@@ -982,6 +1010,24 @@ class DmfsTasksBridgeAndDavx5Test {
         fun allPropertyRows(): List<Map<String, Any?>> = props.map { it.toMap() }
         fun allAlarmRows(): List<Map<String, Any?>> = alarms.map { it.toMap() }
 
+        var lastBatchWrites = 0
+            private set
+
+        override fun applyBatch(operations: ArrayList<ContentProviderOperation>): Array<ContentProviderResult> {
+            var sinceYield = 0
+            var writes = 0
+            for ((index, operation) in operations.withIndex()) {
+                check(++sinceYield < 500) { "OpenTasks operation limit reached" }
+                if (index > 0 && operation.isYieldAllowed) {
+                    check(writes == 0) { "A contended yield would commit partial task data" }
+                    sinceYield = 0
+                }
+                if (!operation.isAssertQuery) writes++
+            }
+            lastBatchWrites = writes
+            return super.applyBatch(operations)
+        }
+
         override fun onCreate(): Boolean = true
 
         override fun query(
@@ -997,7 +1043,8 @@ class DmfsTasksBridgeAndDavx5Test {
             }
             val (table, id) = resolve(uri) ?: return null
             val idKey = if (table === props) DmfsTasksContract.Properties.ID else "_id"
-            val rows = if (id == null) table else table.filter { it[idKey] == id }
+            val selectedId = if (table === lists && selection == "_id = ?") selectionArgs?.single()?.toLong() else id
+            val rows = if (selectedId == null) table else table.filter { it[idKey] == selectedId }
             val cols = projection?.toList()
                 ?: rows.flatMap { it.keys }.distinct().ifEmpty { listOf(idKey) }
             val cursor = MatrixCursor(cols.toTypedArray())
