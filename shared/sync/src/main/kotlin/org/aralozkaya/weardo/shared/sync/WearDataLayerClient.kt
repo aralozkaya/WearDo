@@ -76,6 +76,7 @@ data class WearTasksSnapshotPayload(
     // Legacy snapshots do not establish which collections are complete.
     val completeCollectionIds: Set<String> = emptySet(),
     val requestId: String? = null,
+    val fullDavx5Inventory: Boolean = false,
 )
 
 @Serializable
@@ -87,6 +88,7 @@ data class WearTaskMutationPayload(
     val task: TodoTask? = null,
     val expectedEtag: String? = null,
     val createdAtEpochMs: Long,
+    val mutationSeqId: Long? = null,
 )
 
 data class WearNodeInfo(
@@ -105,6 +107,7 @@ interface WearDataLayerClient {
     suspend fun publishTasksSnapshot(
         tasks: List<TodoTask>, directories: List<CalDavDirectory>, completeCollectionIds: Set<String>,
         requestId: String? = null,
+        fullDavx5Inventory: Boolean = false,
     ): Boolean
     suspend fun readLatestTasksSnapshot(nodeId: String): WearTasksSnapshotPayload?
     suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int
@@ -193,6 +196,7 @@ class PlayServicesWearDataLayerClient(
         directories: List<CalDavDirectory>,
         completeCollectionIds: Set<String>,
         requestId: String?,
+        fullDavx5Inventory: Boolean,
     ): Boolean = withContext(ioDispatcher) {
         runSafeDataLayer(defaultValue = false) {
             val now = System.currentTimeMillis()
@@ -202,6 +206,7 @@ class PlayServicesWearDataLayerClient(
                 generatedAtEpochMs = now,
                 completeCollectionIds = completeCollectionIds,
                 requestId = requestId,
+                fullDavx5Inventory = fullDavx5Inventory,
             )
             val jsonString = WearDataLayerCodec.encodeTasksSnapshot(payload)
             putJsonDataItem(WearDataLayerContract.PATH_TASKS_SNAPSHOT, jsonString, now)

@@ -31,6 +31,7 @@ fun TaskWithReminders.toDomain(): TodoTask = TodoTask(
     dtStamp = task.dtStamp,
     recurrenceId = task.recurrenceId.takeIf { it.isNotEmpty() },
     temporalMetadata = task.temporalMetadata,
+    pendingAlarmRestore = task.pendingAlarmRestore,
 )
 
 fun ReminderEntity.toDomain(): TaskReminder = TaskReminder(
@@ -71,6 +72,7 @@ fun TodoTask.toEntity(): TaskEntity = TaskEntity(
     dtStamp = dtStamp,
     recurrenceId = recurrenceId.orEmpty(),
     temporalMetadata = temporalMetadata,
+    pendingAlarmRestore = pendingAlarmRestore,
 )
 
 fun TaskReminder.toEntity(taskId: String): ReminderEntity = ReminderEntity(

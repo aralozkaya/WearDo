@@ -151,4 +151,6 @@ data class TodoTask(
     val dtStamp: Instant? = null,
     val recurrenceId: String? = null,
     val temporalMetadata: Map<String, String> = emptyMap(),
+    // Device-local recovery state, never exported to CalDAV or the Wear Data Layer.
+    @kotlinx.serialization.Transient val pendingAlarmRestore: Boolean = false,
 )
