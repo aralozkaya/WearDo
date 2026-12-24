@@ -401,6 +401,29 @@ END:VCALENDAR</C:calendar-data>
     }
 
     @Test
+    fun queuedWatchSnapshotCannotCrossAccountSwitch(): Unit = runBlocking {
+        container.settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.COMPANION_RELAY, username = "alice") }
+        val handler = WatchDataLayerSyncHandler(
+            taskRepository = container.taskRepository,
+            settingsRepository = container.settingsRepository,
+            syncCoordinator = container.syncCoordinator,
+            reminderScheduler = container.reminderScheduler,
+            widgetRefresher = container.recordingWidgetRefresher,
+            runWithSyncLock = { block ->
+                container.settingsRepository.updateSyncConfig { it.copy(username = "bob") }
+                block()
+            },
+        )
+        val payload = WearTasksSnapshotPayload(
+            tasks = listOf(TodoTask("previous", "previous", "dmfs:1", "Alice")),
+            generatedAtEpochMs = 1L,
+        )
+        val result = runCatching { handler.onTasksSnapshotReceived(WearDataLayerCodec.encodeTasksSnapshot(payload)) }
+        assertThat(result.exceptionOrNull()).isInstanceOf(IllegalStateException::class.java)
+        assertThat(container.taskRepository.getTask("previous")).isNull()
+    }
+
+    @Test
     fun dataLayerSyncHandler_normalizesDavx5ConfigToCompanionRelay_andIngestsTasksSnapshot(): Unit = runBlocking {
         val davx5Config = WearSyncConfigPayload(
             mode = SyncMode.DAVX5_PROVIDER,

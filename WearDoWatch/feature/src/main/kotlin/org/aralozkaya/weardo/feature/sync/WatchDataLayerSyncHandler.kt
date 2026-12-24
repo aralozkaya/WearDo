@@ -71,14 +71,19 @@ class WatchDataLayerSyncHandler(
         return normalized
     }
 
+    // Bind the snapshot before waiting for another sync to finish. A switch during the wait
+    // invalidates the old account's reads and writes.
+    private suspend fun applyForCurrentAccount(block: suspend () -> Unit) =
+        settingsRepository.withAccountScope { runWithSyncLock(block) }
+
     suspend fun onTasksSnapshotReceived(rawJson: String, sourceNodeId: String? = null): Int {
         val snapshot = runCatching { WearDataLayerCodec.decodeTasksSnapshot(rawJson) }.getOrNull()
             ?: return 0
 
         // Only the requesting coordinator can validate a reply against the selected node and request.
         if (snapshot.requestId != null) return 0
-        runWithSyncLock {
-            if (snapshot.generatedAtEpochMs <= (lastSnapshotByNode[sourceNodeId] ?: Long.MIN_VALUE)) return@runWithSyncLock
+        applyForCurrentAccount {
+            if (snapshot.generatedAtEpochMs <= (lastSnapshotByNode[sourceNodeId] ?: Long.MIN_VALUE)) return@applyForCurrentAccount
             val config = settingsRepository.getSyncConfig()
             if (config.mode == SyncMode.COMPANION_RELAY && snapshot.directories.isNotEmpty()) {
                 settingsRepository.saveDirectoriesFor(config, snapshot.directories)
