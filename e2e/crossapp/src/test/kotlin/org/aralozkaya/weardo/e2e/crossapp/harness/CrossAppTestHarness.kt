@@ -428,6 +428,7 @@ class CrossAppTestHarness(
      */
     fun enableDataLayerRelayBridge() {
         relayListener?.let { dataLayer.removeMessageListener(it) }
+        dataLayer.deleteReceiver = phoneContainer.dataLayerSyncHandler::onTaskMutationReceived
         val inRelaySync = AtomicBoolean(false)
         val listener: (FakeWearDataLayerHarness.TransmittedPayload) -> Unit = { packet ->
             val rawJson = packet.payload.toString(StandardCharsets.UTF_8)

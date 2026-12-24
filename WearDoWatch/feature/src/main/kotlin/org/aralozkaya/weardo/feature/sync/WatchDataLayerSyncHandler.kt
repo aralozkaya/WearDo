@@ -77,8 +77,9 @@ class WatchDataLayerSyncHandler(
 
         runWithSyncLock {
             if (snapshot.generatedAtEpochMs <= lastSnapshotEpochMs) return@runWithSyncLock
-            if (snapshot.directories.isNotEmpty()) {
-                settingsRepository.saveDirectories(snapshot.directories)
+            val config = settingsRepository.getSyncConfig()
+            if (config.mode == SyncMode.COMPANION_RELAY && snapshot.directories.isNotEmpty()) {
+                settingsRepository.saveDirectoriesFor(config, snapshot.directories)
             }
 
             val existingBeforeCoalesce = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
