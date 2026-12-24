@@ -258,6 +258,7 @@ class CompanionDataLayerSyncTest {
             dmfsCoordinator.syncRelayRequest(WearSyncRequestPayload(SyncTrigger.COMPANION_RELAY, 1L, requestId = "conflict"))
             val reply = customContainer.fakeWearDataLayerClient.publishedSnapshots.last()
             assertThat(reply.requestId).isEqualTo("conflict")
+            assertThat(reply.fullDavx5Inventory).isTrue()
             assertThat(reply.completeCollectionIds).containsExactly(dmfsCollection)
             assertThat(reply.tasks.single().summary).isEqualTo("Provider")
             assertThat(customContainer.taskRepository.getTask(remote.id)?.summary).isEqualTo("Uncommitted")
