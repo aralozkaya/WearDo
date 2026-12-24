@@ -248,6 +248,19 @@ class CompanionDataLayerSyncTest {
             val phoneRemaining = customContainer.taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
             assertThat(phoneRemaining).isEmpty()
             assertThat(customContainer.fakeWearDataLayerClient.publishedSnapshots.lastOrNull()?.tasks).isEmpty()
+
+            // A complete relay response must represent the provider even when Room has a conflicting edit.
+            val remote = watchTask.copy(collectionId = dmfsCollection, summary = "Provider", syncState = SyncState.SYNCED)
+            dmfsTasks[remote.uid] = remote
+            customContainer.taskRepository.applyRemoteSyncResult(dmfsCollection, listOf(remote))
+            customContainer.taskRepository.upsertLocalTask(remote.copy(summary = "Uncommitted"))
+            customContainer.taskRepository.markMutationConflict(remote.id, "conflict")
+            dmfsCoordinator.syncRelayRequest(WearSyncRequestPayload(SyncTrigger.COMPANION_RELAY, 1L, requestId = "conflict"))
+            val reply = customContainer.fakeWearDataLayerClient.publishedSnapshots.last()
+            assertThat(reply.requestId).isEqualTo("conflict")
+            assertThat(reply.completeCollectionIds).containsExactly(dmfsCollection)
+            assertThat(reply.tasks.single().summary).isEqualTo("Provider")
+            assertThat(customContainer.taskRepository.getTask(remote.id)?.summary).isEqualTo("Uncommitted")
         } finally {
             WearDoReminderRuntime.containerProvider = null
             customContainer.close()

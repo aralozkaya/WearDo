@@ -43,7 +43,7 @@ data class SyncSetupUiState(
     val discoveredDirectories: List<CalDavDirectory> = emptyList(),
     val selectedCollectionUrls: Set<String> = emptySet(),
     val periodicIntervalMinutes: Int = 30,
-    val relayFallbackEnabled: Boolean = true,
+    val relayFallbackEnabled: Boolean = false,
     val dmfsAvailability: DmfsAvailability? = null,
     val dmfsTaskLists: List<DmfsTaskList> = emptyList(),
     val isDiscovering: Boolean = false,
@@ -486,8 +486,11 @@ class SyncSetupViewModel(
                         if (newConfig.mode == SyncMode.DIRECT_CALDAV || newConfig.mode == SyncMode.LOCAL_ONLY ||
                             !newConfig.relayFallbackEnabled
                         ) {
-                            wearDataLayerClient.clearSyncConfig()
-                            wearDataLayerClient.clearTasksSnapshot()
+                            val configCleared = wearDataLayerClient.clearSyncConfig()
+                            val tasksCleared = wearDataLayerClient.clearTasksSnapshot()
+                            if (!configCleared || !tasksCleared) {
+                                pendingError = "Could not confirm removal of previously shared watch data."
+                            }
                         }
                         if (newConfig.mode == SyncMode.LOCAL_ONLY) {
                             syncCoordinator.cancelPeriodicSync()

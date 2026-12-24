@@ -385,9 +385,9 @@ fun SyncSetupScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Watch Relay Fallback", style = MaterialTheme.typography.bodyLarge)
+                            Text("Automatic watch sharing", style = MaterialTheme.typography.bodyLarge)
                             Text(
-                                "Relay tasks & config to WearDoWatch via Wearable Data Layer when watch lacks direct network.",
+                                "Share tasks and sync settings with paired watches in offline or DAVx⁵ mode. Turning this off cannot remove copies already received.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
