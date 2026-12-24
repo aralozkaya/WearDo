@@ -33,7 +33,7 @@ import org.aralozkaya.weardocompanion.feature.alerts.BootCompletedReceiver
 import org.aralozkaya.weardocompanion.feature.alerts.ReminderActionReceiver
 import org.aralozkaya.weardocompanion.feature.alerts.ReminderAlarmReceiver
 import org.aralozkaya.weardocompanion.feature.alerts.ReminderNotificationPoster
-import org.aralozkaya.weardocompanion.feature.ui.WearDoCompanionApp
+import org.aralozkaya.weardo.e2e.mobile.CompanionActivityHost
 import org.aralozkaya.weardocompanion.feature.ui.WearDoTestTags
 import org.junit.Before
 import org.junit.Rule
@@ -120,7 +120,7 @@ class T4_05PermissionDeniedAndBootRecoveryTest {
         val watchNotifBannerMatcher = hasTestTag(WearDoWatchTestTags.WATCH_SETTING_NOTIFICATION_PERMISSION) or
             hasText("Notifications off", substring = true, ignoreCase = true)
         harness.renderPhoneUi(composeRule) {
-            WearDoCompanionApp(container = harness.phoneContainer, autoCheckWatchInstallOnStart = false)
+            CompanionActivityHost(harness.phoneContainer)
         }
         val phoneListHasNotifBanner = composeRule.onAllNodes(phoneNotifBannerMatcher).fetchSemanticsNodes().isNotEmpty()
         composeRule.onNodeWithTag(WearDoTestTags.BTN_OPEN_SETTINGS).performClick()

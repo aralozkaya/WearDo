@@ -34,6 +34,8 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
@@ -64,7 +66,7 @@ import org.aralozkaya.weardo.shared.model.SyncMode
 import org.aralozkaya.weardo.shared.model.SyncState
 import org.aralozkaya.weardo.shared.model.TaskFilter
 import org.aralozkaya.weardo.shared.model.TaskStatus
-import org.aralozkaya.weardocompanion.feature.ui.WearDoCompanionApp
+import org.aralozkaya.weardo.e2e.mobile.CompanionActivityHost
 import org.aralozkaya.weardocompanion.feature.ui.WearDoTestTags
 import org.junit.Before
 import org.junit.Rule
@@ -135,7 +137,7 @@ class T4_01FullNextcloudLifecycleTest {
         // 1. Phone discovers VTODO directory via SyncSetupScreen, creates urgent task via TaskEditorScreen, syncs without transferring credentials
         harness.renderPhoneUi(composeRule) {
             CompositionLocalProvider(LocalActivityResultRegistryOwner provides fakeRegistryOwner) {
-                WearDoCompanionApp(container = harness.phoneContainer, autoCheckWatchInstallOnStart = false)
+                CompanionActivityHost(harness.phoneContainer)
             }
         }
         composeRule.onNodeWithTag(WearDoTestTags.BTN_OPEN_SETUP).performClick()
@@ -158,7 +160,7 @@ class T4_01FullNextcloudLifecycleTest {
         composeRule.onNodeWithTag(WearDoTestTags.directoryCheckbox(mixedUrl)).performScrollTo().performClick()
         composeRule.onNodeWithTag(WearDoTestTags.directoryCheckbox(sharedEmptyUrl)).performScrollTo().performClick()
 
-        composeRule.onNodeWithTag(WearDoTestTags.BTN_SAVE_AND_SYNC).performScrollTo().performClick()
+        composeRule.onNodeWithTag(WearDoTestTags.BTN_SAVE_AND_SYNC).performScrollTo().performSemanticsAction(SemanticsActions.OnClick)
         composeRule.waitUntil(5_000) {
             runBlocking {
                 harness.phoneContainer.settingsRepository.getSyncConfig().mode == SyncMode.DIRECT_CALDAV
@@ -337,7 +339,7 @@ class T4_01FullNextcloudLifecycleTest {
         // 6. Phone pulls & exports .ics via WearDoCompanionApp UI preserving STATUS:COMPLETED, COMPLETED, PRIORITY:1, VALARM, UID
         harness.renderPhoneUi(composeRule) {
             CompositionLocalProvider(LocalActivityResultRegistryOwner provides fakeRegistryOwner) {
-                WearDoCompanionApp(container = harness.phoneContainer, autoCheckWatchInstallOnStart = false)
+                CompanionActivityHost(harness.phoneContainer)
             }
         }
         composeRule.onNodeWithTag(WearDoTestTags.TASK_LIST_PULL_REFRESH).performTouchInput {
@@ -354,7 +356,7 @@ class T4_01FullNextcloudLifecycleTest {
         composeRule.waitUntil(5_000) {
             composeRule.onAllNodesWithTag(WearDoTestTags.SETTINGS_SCREEN).fetchSemanticsNodes().isNotEmpty()
         }
-        composeRule.onNodeWithTag(WearDoTestTags.BTN_SETTINGS_EXPORT_ICS).performScrollTo().performClick()
+        composeRule.onNodeWithTag(WearDoTestTags.BTN_SETTINGS_EXPORT_ICS).performScrollTo().performSemanticsAction(SemanticsActions.OnClick)
         composeRule.waitUntil(5_000) {
             safProvider.readDocumentText("t4_01_export.ics").isNotBlank()
         }

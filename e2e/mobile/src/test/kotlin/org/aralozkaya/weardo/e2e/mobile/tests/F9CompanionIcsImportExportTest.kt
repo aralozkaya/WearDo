@@ -19,6 +19,8 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.performTextReplacement
 import androidx.core.app.ActivityOptionsCompat
 import com.google.common.truth.Truth.assertThat
@@ -36,7 +38,7 @@ import org.aralozkaya.weardo.shared.sync.SyncOutcome
 import org.aralozkaya.weardo.shared.sync.SyncTrigger
 import org.aralozkaya.weardocompanion.feature.ics.IcsExportResult
 import org.aralozkaya.weardocompanion.feature.ics.IcsImportResult
-import org.aralozkaya.weardocompanion.feature.ui.WearDoCompanionApp
+import org.aralozkaya.weardo.e2e.mobile.CompanionActivityHost
 import org.aralozkaya.weardocompanion.feature.ui.WearDoTestTags
 import org.junit.Before
 import org.junit.Rule
@@ -374,7 +376,7 @@ class F9CompanionIcsImportExportTest {
 
         composeRule.setContent {
             CompositionLocalProvider(LocalActivityResultRegistryOwner provides fakeRegistryOwner) {
-                WearDoCompanionApp(container = host.container, autoCheckWatchInstallOnStart = false)
+                CompanionActivityHost(host.container)
             }
         }
 
@@ -414,7 +416,7 @@ class F9CompanionIcsImportExportTest {
         composeRule.waitUntil(5_000) {
             composeRule.onAllNodesWithTag(WearDoTestTags.SETTINGS_SCREEN).fetchSemanticsNodes().isNotEmpty()
         }
-        composeRule.onNodeWithTag(WearDoTestTags.BTN_SETTINGS_EXPORT_ICS).performScrollTo().performClick()
+        composeRule.onNodeWithTag(WearDoTestTags.BTN_SETTINGS_EXPORT_ICS).performScrollTo().performSemanticsAction(SemanticsActions.OnClick)
 
         composeRule.waitUntil(5_000) {
             safProvider.readDocumentBytes("ui_export.ics").isNotEmpty()

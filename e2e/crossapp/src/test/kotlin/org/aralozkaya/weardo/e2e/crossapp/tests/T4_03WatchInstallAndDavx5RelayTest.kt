@@ -26,7 +26,7 @@ import org.aralozkaya.weardo.shared.model.TaskFilter
 import org.aralozkaya.weardo.shared.sync.DmfsTasksContract
 import org.aralozkaya.weardo.shared.sync.SyncOutcome
 import org.aralozkaya.weardo.shared.sync.SyncTrigger
-import org.aralozkaya.weardocompanion.feature.ui.WearDoCompanionApp
+import org.aralozkaya.weardo.e2e.mobile.CompanionActivityHost
 import org.aralozkaya.weardocompanion.feature.ui.WearDoTestTags
 import org.aralozkaya.weardocompanion.feature.watchinstall.WatchInstallState
 import org.junit.Rule
@@ -55,7 +55,7 @@ class T4_03WatchInstallAndDavx5RelayTest {
         harness.enableDataLayerRelayBridge()
 
         harness.renderPhoneUi(composeRule) {
-            WearDoCompanionApp(container = harness.phoneContainer, autoCheckWatchInstallOnStart = false)
+            CompanionActivityHost(harness.phoneContainer)
         }
         composeRule.onNodeWithTag(WearDoTestTags.BTN_OPEN_SETTINGS).performClick()
         composeRule.onNodeWithTag(WearDoTestTags.BTN_CHECK_WATCH_INSTALL).performScrollTo().performClick()

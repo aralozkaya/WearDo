@@ -659,7 +659,7 @@ class F7SyncEngineAndDataLayerTest {
         )
         assertThat(client.pushSyncConfig(config)).isTrue()
         val received = client.readLatestSyncConfig()
-        assertThat(received).isEqualTo(config)
+        assertThat(received).isEqualTo(config.copy(password = ""))
     }
 
     @Test

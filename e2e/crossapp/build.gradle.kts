@@ -66,6 +66,7 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.test.manifest)
 
     testImplementation(project(":e2e:core"))
+    testImplementation(project(":e2e:mobile"))
     testImplementation(libs.androidx.compose.ui)
     testImplementation(libs.androidx.activity.compose)
     testImplementation(libs.androidx.compose.ui.test.junit4)

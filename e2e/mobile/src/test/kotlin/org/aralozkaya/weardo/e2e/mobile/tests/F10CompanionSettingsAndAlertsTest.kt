@@ -52,7 +52,7 @@ import org.aralozkaya.weardocompanion.feature.alerts.PhoneReminderScheduler
 import org.aralozkaya.weardocompanion.feature.alerts.ReminderActionReceiver
 import org.aralozkaya.weardocompanion.feature.alerts.ReminderAlarmReceiver
 import org.aralozkaya.weardocompanion.feature.alerts.ReminderNotificationPoster
-import org.aralozkaya.weardocompanion.feature.ui.WearDoCompanionApp
+import org.aralozkaya.weardo.e2e.mobile.CompanionActivityHost
 import org.aralozkaya.weardocompanion.feature.ui.WearDoTestTags
 import org.aralozkaya.weardocompanion.feature.ui.settings.SettingsViewModel
 import org.junit.Before
@@ -91,7 +91,7 @@ class F10CompanionSettingsAndAlertsTest {
     @Test
     fun t1_f10_01_rendersAllSevenPhoneSettingsControlsWithoutRequiringSyncSetup() {
         composeRule.setContent {
-            WearDoCompanionApp(container = host.container, autoCheckWatchInstallOnStart = false)
+            CompanionActivityHost(host.container)
         }
 
         composeRule.onNodeWithTag(WearDoTestTags.BTN_OPEN_SETTINGS).performClick()
@@ -131,7 +131,7 @@ class F10CompanionSettingsAndAlertsTest {
         }
 
         composeRule.setContent {
-            WearDoCompanionApp(container = host.container, autoCheckWatchInstallOnStart = false)
+            CompanionActivityHost(host.container)
         }
 
         composeRule.onNodeWithTag(WearDoTestTags.BTN_OPEN_SETTINGS).performClick()
@@ -163,7 +163,7 @@ class F10CompanionSettingsAndAlertsTest {
     @Test
     fun t1_f10_03_defaultPriorityAndReminderPrefillNewTaskEditor() {
         composeRule.setContent {
-            WearDoCompanionApp(container = host.container, autoCheckWatchInstallOnStart = false)
+            CompanionActivityHost(host.container)
         }
 
         composeRule.onNodeWithTag(WearDoTestTags.BTN_OPEN_SETTINGS).performClick()
@@ -323,7 +323,7 @@ class F10CompanionSettingsAndAlertsTest {
         assertThat(shadowOf(notifManager).allNotifications).isEmpty()
 
         composeRule.setContent {
-            WearDoCompanionApp(container = host.container, autoCheckWatchInstallOnStart = false)
+            CompanionActivityHost(host.container)
         }
         composeRule.onNodeWithTag(WearDoTestTags.TASK_LIST_SCREEN).assertIsDisplayed()
 
@@ -411,7 +411,7 @@ class F10CompanionSettingsAndAlertsTest {
 
         // Verify UI / Editor opens cleanly without crashing for large reminder offset
         composeRule.setContent {
-            WearDoCompanionApp(container = host.container, autoCheckWatchInstallOnStart = false)
+            CompanionActivityHost(host.container)
         }
         composeRule.onNodeWithTag(WearDoTestTags.FAB_CREATE_TASK).performClick()
         composeRule.onNodeWithTag(WearDoTestTags.EDITOR_SCREEN).assertIsDisplayed()
@@ -464,7 +464,7 @@ class F10CompanionSettingsAndAlertsTest {
     @Config(sdk = [31, 37])
     fun t2_f10_05_toggleDynamicColorAndThemeModeAcrossApi31And37WithoutCrash() {
         composeRule.setContent {
-            WearDoCompanionApp(container = host.container, autoCheckWatchInstallOnStart = false)
+            CompanionActivityHost(host.container)
         }
 
         composeRule.onNodeWithTag(WearDoTestTags.BTN_OPEN_SETTINGS).performClick()
@@ -511,7 +511,7 @@ class F10CompanionSettingsAndAlertsTest {
         val firedIntents = shadowAlarm.scheduledAlarms.map { shadowOf(it.operation).savedIntent }
 
         composeRule.setContent {
-            WearDoCompanionApp(container = host.container, autoCheckWatchInstallOnStart = false)
+            CompanionActivityHost(host.container)
         }
         composeRule.waitUntil(5_000) {
             composeRule.onAllNodesWithTag(WearDoTestTags.TASK_LIST_EMPTY).fetchSemanticsNodes().isEmpty()
@@ -555,7 +555,7 @@ class F10CompanionSettingsAndAlertsTest {
     @Test
     fun t3_17_settingsDefaultsPrefillEditorSchedule45mAlarmAndHideOnCompletion() {
         composeRule.setContent {
-            WearDoCompanionApp(container = host.container, autoCheckWatchInstallOnStart = false)
+            CompanionActivityHost(host.container)
         }
 
         // Drive SettingsScreen UI controls
@@ -655,7 +655,7 @@ class F10CompanionSettingsAndAlertsTest {
         assertThat(throwableEvent.message).isEqualTo("Sync failed. (IllegalStateException: ro; Socket reset by peer)")
 
         composeRule.setContent {
-            WearDoCompanionApp(container = host.container, autoCheckWatchInstallOnStart = false)
+            CompanionActivityHost(host.container)
         }
 
         composeRule.waitUntil(5_000) {
