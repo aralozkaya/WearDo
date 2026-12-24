@@ -356,6 +356,14 @@ fun OnboardingScreen(
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Checkbox(
+                                                checked = uiState.relayFallbackEnabled,
+                                                onCheckedChange = viewModel::updateRelayFallbackEnabled,
+                                                modifier = Modifier.testTag(WearDoTestTags.SWITCH_RELAY_FALLBACK),
+                                            )
+                                            Text("Automatically share tasks and sync settings with paired watches")
+                                        }
                                         val availabilityText = when (uiState.dmfsAvailability) {
                                             DmfsAvailability.Available ->
                                                 "Task provider ready (${uiState.dmfsTaskLists.size} task list(s))."
