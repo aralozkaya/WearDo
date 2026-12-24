@@ -85,6 +85,9 @@ interface TaskDao {
 
 @Dao
 interface DirectoryDao {
+    @Query("SELECT EXISTS(SELECT 1 FROM pending_mutations)")
+    suspend fun hasPendingMutations(): Boolean
+
     @Query("SELECT * FROM caldav_directories ORDER BY displayName ASC")
     fun observeDirectories(): Flow<List<CalDavDirectoryEntity>>
 

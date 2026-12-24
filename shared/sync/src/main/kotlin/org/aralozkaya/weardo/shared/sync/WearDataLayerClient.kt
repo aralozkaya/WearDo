@@ -102,6 +102,7 @@ interface WearDataLayerClient {
     suspend fun publishTasksSnapshot(tasks: List<TodoTask>, directories: List<CalDavDirectory>, completeCollectionIds: Set<String>): Boolean
     suspend fun readLatestTasksSnapshot(nodeId: String): WearTasksSnapshotPayload?
     suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int
+    /** A DELETE succeeds only after the selected peer confirms processing this exact mutation. */
     suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int
 }
 
@@ -213,7 +214,14 @@ class PlayServicesWearDataLayerClient(
     override suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int = withContext(ioDispatcher) {
         runSafeDataLayer(defaultValue = 0) {
             val bytes = WearDataLayerCodec.encodeTaskMutation(mutation).toByteArray(StandardCharsets.UTF_8)
-            sendMessage(nodeId, WearDataLayerContract.PATH_TASK_MUTATION, bytes)
+            if (mutation.operation == "DELETE") {
+                // A delivered message is not a commit receipt. Older peers fail closed.
+                val receipt = Wearable.getMessageClient(appContext)
+                    .sendRequest(nodeId, WearDataLayerContract.PATH_TASK_MUTATION, bytes).await()
+                if (bytes.contentEquals(receipt)) 1 else 0
+            } else {
+                sendMessage(nodeId, WearDataLayerContract.PATH_TASK_MUTATION, bytes)
+            }
         }
     }
 

@@ -285,7 +285,13 @@ class SyncSetupViewModel(
                             principalOrHomeUrl = url,
                             credentials = CalDavCredentials(state.username, state.password),
                         )
-                        settingsRepository.saveDirectories(discovered)
+                        settingsRepository.saveDirectoriesFor(
+                            settingsRepository.getSyncConfig().copy(
+                                mode = SyncMode.DIRECT_CALDAV, serverUrl = url,
+                                username = state.username, password = state.password,
+                            ),
+                            discovered,
+                        )
                         discoveredResult = discovered
                         pendingStatus = if (discovered.isEmpty()) {
                             "No VTODO-capable directories found on server."
@@ -477,6 +483,11 @@ class SyncSetupViewModel(
                             runCatching { reminderScheduler?.syncSchedules(emptyList()) }
                         }
 
+                        if (newConfig.mode == SyncMode.DIRECT_CALDAV || newConfig.mode == SyncMode.LOCAL_ONLY ||
+                            !newConfig.relayFallbackEnabled
+                        ) {
+                            wearDataLayerClient.clearSyncConfig()
+                        }
                         if (newConfig.mode == SyncMode.LOCAL_ONLY) {
                             syncCoordinator.cancelPeriodicSync()
                             pendingStatus = "Saved offline-only mode. Periodic sync disabled."
@@ -595,8 +606,8 @@ class SyncSetupViewModel(
                         val localOnly = config.mode == SyncMode.LOCAL_ONLY
                         val scopedTasks = tasks.filter { (it.collectionId == "local") == localOnly }
                         val dirs = if (localOnly) emptyList() else settingsRepository.observeDirectories().first()
-                        val complete = if (localOnly) setOf("local") else
-                            (dirs.map { it.url } + scopedTasks.map { it.collectionId }).toSet() - "local"
+                        // Manual publication reads the cache, not an authoritative server response.
+                        val complete = if (localOnly) setOf("local") else emptySet()
                         val pushedSnapshot = wearDataLayerClient.publishTasksSnapshot(scopedTasks, dirs, complete)
                         if (pushedConfig) {
                             pendingStatus = if (pushedSnapshot) {

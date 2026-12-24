@@ -1,5 +1,8 @@
 package org.aralozkaya.weardocompanion.feature.sync
 
+import com.google.android.gms.tasks.Task
+import com.google.android.gms.tasks.TaskCompletionSource
+import com.google.android.gms.tasks.Tasks
 import com.google.android.gms.wearable.DataEvent
 import com.google.android.gms.wearable.DataEventBuffer
 import com.google.android.gms.wearable.DataMapItem
@@ -43,6 +46,20 @@ class CompanionWearableListenerService : WearableListenerService() {
         }
     }
 
+    override fun onRequest(nodeId: String, path: String, request: ByteArray): Task<ByteArray> {
+        if (path != WearDataLayerContract.PATH_TASK_MUTATION) return Tasks.forResult(byteArrayOf())
+        val container = WearDoReminderRuntime.resolve(applicationContext) ?: return Tasks.forResult(byteArrayOf())
+        val result = TaskCompletionSource<ByteArray>()
+        // Keep RPCs in the same FIFO as creates and sync requests. Echo only after Room commits.
+        enqueueWork(container) {
+            val committed = container.dataLayerSyncHandler.onTaskMutationReceived(request.toString(StandardCharsets.UTF_8))
+            result.trySetResult(if (committed) request else byteArrayOf())
+        }.invokeOnCompletion { failure ->
+            if (failure != null) result.trySetException(IllegalStateException("Relay mutation failed", failure))
+        }
+        return result.task
+    }
+
     override fun onMessageReceived(messageEvent: MessageEvent) {
         val path = messageEvent.path
         if (path != WearDataLayerContract.PATH_TASK_MUTATION &&
@@ -62,7 +79,7 @@ class CompanionWearableListenerService : WearableListenerService() {
     private fun enqueueWork(
         container: WearDoAppContainer,
         block: suspend () -> Unit,
-    ) {
+    ): Job {
         val job = synchronized(queueLock) {
             val previous = lastJob
             val created = container.receiverScope.launch(
@@ -76,6 +93,7 @@ class CompanionWearableListenerService : WearableListenerService() {
             created
         }
         job.start()
+        return job
     }
 
     private suspend fun dispatch(

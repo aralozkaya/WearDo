@@ -15,6 +15,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
@@ -434,6 +435,34 @@ class DmfsTasksBridgeAndDavx5Test {
             )
             assertThat(remaining.none { it.collectionId == col2 || it.collectionId == col3 }).isTrue()
         }
+
+    @Test
+    fun cancellationAfterProviderWritePersistsCleanupBeforeRethrowing() = runTest(testDispatcher) {
+        val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+            .create(DmfsTasksContract.AUTHORITY).get()
+        val collection = ContentResolverDmfsTasksBridge.collectionIdForList(provider.insertTaskList("Tasks"))
+        settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+        val created = taskRepository.upsertLocalTask(TodoTask("cancel", "cancel", collection, "Temporary"))
+        val racing = object : DmfsTasksBridge by bridge {
+            override suspend fun upsertTaskWithCollection(task: TodoTask): DmfsUpsertResult? {
+                val result = bridge.upsertTaskWithCollection(task)
+                taskRepository.deleteLocalTask(task.id)
+                kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]!!.cancel()
+                return result
+            }
+        }
+        val sync = DefaultSyncCoordinator(
+            taskRepository, settingsRepository, CalDavClient(ioDispatcher = testDispatcher),
+            dmfsTasksBridge = racing, ioDispatcher = testDispatcher,
+        )
+        val attempt = launch { sync.syncNow(SyncTrigger.LOCAL_MUTATION) }
+        attempt.join()
+        assertThat(attempt.isCancelled).isTrue()
+        assertThat(taskRepository.getTask(created.id)?.syncState).isEqualTo(SyncState.PENDING_DELETE)
+        assertThat(taskRepository.getPendingOperations().single().operation).isEqualTo(MutationOperation.DELETE)
+        coordinator.syncNow(SyncTrigger.PERIODIC)
+        assertThat(provider.allTaskRows()).isEmpty()
+    }
 
     @Test
     fun syncDavx5Provider_pendingCreateDeletedDuringInFlightUpsert_deletesFromProviderBeforeFetch() =

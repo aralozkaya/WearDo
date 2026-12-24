@@ -142,7 +142,7 @@ class SyncSetupAndSettingsViewModelTest {
     }
 
     @Test
-    fun setup_discoversOnlyVTodoDirectories_clampsIntervalTo15_andPushesConfigToWatch() = runBlocking {
+    fun setup_discoversOnlyVTodoDirectories_clampsIntervalTo15_withoutPublishingDirectCredentials() = runBlocking {
         val server = serverRule.server
         val baseUrl = server.url("/dav/").toString()
 
@@ -478,7 +478,7 @@ class SyncSetupAndSettingsViewModelTest {
             val cancelNextSaveDirectories = CompletableDeferred<Boolean>()
             cancelNextSaveDirectories.complete(true)
             val cancellingRepo = object : SettingsRepository by container.settingsRepository {
-                override suspend fun saveDirectories(directories: List<CalDavDirectory>) {
+                override suspend fun saveDirectoriesFor(config: SyncConfig, directories: List<CalDavDirectory>) {
                     throw CancellationException("Cancelled during directory save")
                 }
             }
@@ -625,7 +625,7 @@ class SyncSetupAndSettingsViewModelTest {
                 storedConfig = transform(storedConfig)
             }
             override fun observeDirectories() = flowOf(emptyList<CalDavDirectory>())
-            override suspend fun saveDirectories(directories: List<CalDavDirectory>) = Unit
+            override suspend fun saveDirectoriesFor(config: SyncConfig, directories: List<CalDavDirectory>) = Unit
         }
         val fastTaskRepo = object : TaskRepository by container.taskRepository {
             override fun observeTasks(filter: org.aralozkaya.weardo.shared.model.TaskFilter) = flowOf(emptyList<TodoTask>())
