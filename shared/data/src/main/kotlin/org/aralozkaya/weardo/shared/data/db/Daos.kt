@@ -88,6 +88,9 @@ interface DirectoryDao {
     @Query("SELECT EXISTS(SELECT 1 FROM pending_mutations)")
     suspend fun hasPendingMutations(): Boolean
 
+    @Query("DELETE FROM tasks WHERE syncState = 'SYNCED' AND (collectionId LIKE 'https://%' OR collectionId LIKE 'http://%')")
+    suspend fun clearSyncedCalDavCache()
+
     @Query("SELECT * FROM caldav_directories ORDER BY displayName ASC")
     fun observeDirectories(): Flow<List<CalDavDirectoryEntity>>
 

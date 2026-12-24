@@ -354,7 +354,7 @@ class RoomTaskRepository(
     }
 
     override suspend fun getPendingOperations(): List<PendingMutation> = withContext(ioDispatcher) {
-        outboxDao.getAllOrdered().map { entity ->
+        accountWrites.read { outboxDao.getAllOrdered() }.map { entity ->
             PendingMutation(
                 seqId = entity.seqId,
                 taskId = entity.taskId,
@@ -845,7 +845,6 @@ class RoomTaskRepository(
             } else {
                 emptyMap()
             }
-            val protectedTombstoneKeys = HashSet<Pair<String, String>>()
             val remoteKeys = HashSet<Pair<String, String>>(remoteTasks.size)
 
             for (remote in remoteTasks) {
@@ -854,39 +853,8 @@ class RoomTaskRepository(
                 remoteKeys.add(key)
 
                 val local = localByKey[key]
-                if (local == null) {
-                    if (key in protectedTombstoneKeys) {
-                        continue
-                    }
-                    val localTombstone = localTombstonesByKey[key]
-                    if (localTombstone != null) {
-                        protectedTombstoneKeys.add(key)
-                        val normalizedEtag = EtagUtils.normalizeEtag(remote.etag) ?: localTombstone.task.etag
-                        val resolvedHref = remote.remoteHref ?: localTombstone.task.remoteHref
-                        val migrated = updateTaskMetadataPreservingReminders(
-                            existing = localTombstone,
-                            targetCollectionId = collectionId,
-                            syncState = SyncState.PENDING_DELETE,
-                            etag = normalizedEtag,
-                            remoteHref = resolvedHref,
-                            updatedAt = localTombstone.task.updatedAt,
-                        )
-                        if (migrated) {
-                            for (mutation in pendingByTaskId[localTombstone.task.id].orEmpty()) {
-                                if (mutation.operation == MutationOperation.DELETE) {
-                                    outboxDao.upsert(
-                                        mutation.copy(
-                                            collectionId = collectionId,
-                                            expectedEtag = normalizedEtag,
-                                            remoteHref = resolvedHref,
-                                        ),
-                                    )
-                                }
-                            }
-                        }
-                        continue
-                    }
-                }
+                // A matching UID does not establish which remote resource a local delete targeted.
+                if (local == null && key in localTombstonesByKey) continue
                 val hasPending = local != null && (
                     local.task.syncState != SyncState.SYNCED ||
                         !pendingByTaskId[local.task.id].isNullOrEmpty()

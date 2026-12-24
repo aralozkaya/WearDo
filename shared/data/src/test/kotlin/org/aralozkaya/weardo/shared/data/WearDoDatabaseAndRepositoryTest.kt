@@ -770,12 +770,13 @@ class WearDoDatabaseAndRepositoryTest {
             assertThat(repository.observeTasks(TaskFilter(includeCompleted = true)).first()).isEmpty()
             val migratedTomb = repository.getTask("local-tomb-1")!!
             assertThat(migratedTomb.syncState).isEqualTo(SyncState.PENDING_DELETE)
-            assertThat(migratedTomb.collectionId).isEqualTo(remoteCol)
-            assertThat(migratedTomb.etag).isEqualTo("\"etag-remote-1\"")
+            assertThat(migratedTomb.collectionId).isEqualTo("local")
+            assertThat(migratedTomb.etag).isNull()
             val deleteOp = repository.getPendingOperations().single()
             assertThat(deleteOp.operation).isEqualTo(MutationOperation.DELETE)
-            assertThat(deleteOp.collectionId).isEqualTo(remoteCol)
-            assertThat(deleteOp.expectedEtag).isEqualTo("\"etag-remote-1\"")
+            assertThat(deleteOp.collectionId).isEqualTo("local")
+            assertThat(deleteOp.remoteHref).isNull()
+            assertThat(deleteOp.expectedEtag).isNull()
         }
 
     @Test

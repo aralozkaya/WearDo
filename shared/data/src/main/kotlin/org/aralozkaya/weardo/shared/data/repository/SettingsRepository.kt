@@ -18,6 +18,9 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -49,8 +52,25 @@ internal class AccountWrites private constructor() {
     val mutex = Mutex()
     @Volatile var generation = 0L
 
+    // Keep the original owner across dispatcher changes, network suspension and Room transactions.
+    private class Owner(val gate: AccountWrites, val generation: Long) :
+        AbstractCoroutineContextElement(Key) {
+        companion object Key : CoroutineContext.Key<Owner>
+    }
+
+    suspend fun <T> scoped(block: suspend () -> T): T {
+        val owner = mutex.withLock { Owner(this, generation) }
+        return withContext(owner) { block() }
+    }
+
+    suspend fun <T> read(block: suspend () -> T): T {
+        // Unscoped observers should see the committed account even when queued during a switch.
+        val owner = coroutineContext[Owner]
+        return if (owner?.gate === this) write(block) else mutex.withLock { block() }
+    }
+
     suspend fun <T> write(block: suspend () -> T): T {
-        val expected = generation
+        val expected = coroutineContext[Owner]?.takeIf { it.gate === this }?.generation ?: generation
         return mutex.withLock {
             check(expected == generation) { "Sync account changed. Please retry the task change." }
             block()
@@ -82,6 +102,7 @@ class InMemoryCredentialStore(initial: CalDavCredentials? = null) : CredentialSt
 }
 
 interface SettingsRepository {
+    suspend fun <T> withAccountScope(block: suspend () -> T): T = block()
     fun observeSyncConfig(): Flow<SyncConfig>
     suspend fun getSyncConfig(): SyncConfig
     suspend fun updateSyncConfig(transform: (SyncConfig) -> SyncConfig)
@@ -154,8 +175,10 @@ class DataStoreSettingsRepository(
         readConsistentSyncConfig()
     }
 
+    override suspend fun <T> withAccountScope(block: suspend () -> T): T = accountWrites.scoped(block)
+
     private suspend fun readConsistentSyncConfig(): SyncConfig =
-        writeMutex.withLock {
+        accountWrites.read {
             decodeSyncConfig(
                 prefs = preferencesDataStore.data.first(),
                 credentials = credentialStore.getCredentials(),
@@ -193,6 +216,8 @@ class DataStoreSettingsRepository(
                     check(!directoryDao.hasPendingMutations()) {
                         "Sync pending changes or resolve conflicts before switching CalDAV accounts."
                     }
+                    // Discard only replaceable server cache before exposing the next account.
+                    directoryDao.clearSyncedCalDavCache()
                 }
                 val credentialsChanged = targetCredentials != previousCredentials
 
@@ -216,7 +241,7 @@ class DataStoreSettingsRepository(
                             }
                         }
                     }
-                    if (accountChanged) accountWrites.generation++
+                    if (accountChanged || current.mode != normalized.mode) accountWrites.generation++
                 } catch (t: Throwable) {
                     if (credentialsChanged) {
                         withContext(NonCancellable) {
@@ -332,7 +357,7 @@ class DataStoreSettingsRepository(
             selectedCollectionUrls = prefs[Keys.selectedCollections]?.toList()?.sorted() ?: emptyList(),
             periodicIntervalMinutes = (prefs[Keys.periodicIntervalMinutes] ?: 30).coerceAtLeast(15),
             periodicSyncEnabled = prefs[Keys.periodicSyncEnabled] ?: true,
-            relayFallbackEnabled = prefs[Keys.relayFallbackEnabled] ?: true,
+            relayFallbackEnabled = prefs[Keys.relayFallbackEnabled] ?: false,
         )
     }
 
@@ -402,11 +427,11 @@ class DataStoreSettingsRepository(
 
     private suspend fun replaceDirectories(directories: List<CalDavDirectory>, expected: SyncConfig?) {
         withContext(ioDispatcher) {
-            writeMutex.withLock {
+            accountWrites.write {
                 if (expected != null && decodeSyncConfig(
                         preferencesDataStore.data.first(), credentialStore.getCredentials(),
                     ) != expected
-                ) return@withLock
+                ) return@write
                 directoryDao.replaceAll(directories.map { it.toEntity() })
                 preferencesDataStore.updateDataWithMoveRetry { prefs ->
                     prefs.toMutablePreferences().apply {
