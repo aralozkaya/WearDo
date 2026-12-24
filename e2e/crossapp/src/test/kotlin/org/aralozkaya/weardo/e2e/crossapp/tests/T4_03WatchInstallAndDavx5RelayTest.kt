@@ -49,8 +49,7 @@ class T4_03WatchInstallAndDavx5RelayTest {
     @get:Rule
     val composeRule = createEmptyComposeRule()
 
-    @Test
-    fun cancelledWatchCreateDrainsAfterPhoneReceiptAndFullDavx5Response(): Unit = runBlocking {
+    private suspend fun setUpDavx5Relay() {
         harness.dataLayer.addNode("phone", "Phone", watchAppInstalled = true)
         harness.enableDataLayerRelayBridge()
         harness.dmfsProvider.seedTaskList(name = "Tasks")
@@ -58,6 +57,34 @@ class T4_03WatchInstallAndDavx5RelayTest {
             SyncConfig(mode = SyncMode.DAVX5_PROVIDER, relayFallbackEnabled = true)
         }
         harness.watchContainer.settingsRepository.updateSyncConfig { SyncConfig(mode = SyncMode.COMPANION_RELAY) }
+    }
+
+    @Test
+    fun watchCreateAndEditAtDavx5BatchLimit(): Unit = runBlocking {
+        setUpDavx5Relay()
+        val watch = harness.watchContainer
+        val phone = harness.phoneContainer
+        val categories = (1..499).map { "tag-$it" }
+        val task = TodoTask("large", "large", "local", "Large task", categories = categories)
+        suspend fun syncAndCheck(edit: TodoTask) {
+            watch.taskRepository.upsertLocalTask(edit)
+            assertThat(watch.syncCoordinator.syncNow(SyncTrigger.COMPANION_RELAY))
+                .isInstanceOf(SyncOutcome.Success::class.java)
+            for (repo in listOf(watch.taskRepository, phone.taskRepository)) {
+                assertThat(repo.getPendingOperations()).isEmpty()
+                val saved = repo.observeTasks(TaskFilter(includeCompleted = true)).first().single()
+                assertThat(saved.categories).containsExactlyElementsIn(edit.categories)
+            }
+            assertThat(harness.dmfsProvider.allProperties()).hasSize(499)
+        }
+        syncAndCheck(task)
+        val stored = checkNotNull(watch.taskRepository.getTask(task.id))
+        syncAndCheck(stored.copy(categories = listOf("replacement") + categories.drop(1)))
+    }
+
+    @Test
+    fun cancelledWatchCreateDrainsAfterPhoneReceiptAndFullDavx5Response(): Unit = runBlocking {
+        setUpDavx5Relay()
         val repo = harness.watchContainer.taskRepository
         repo.ensurePendingDeleteTombstone(TodoTask("cancelled", "uid-cancelled", "local", "Cancelled create"))
         repo.applyRemoteSyncResult("dmfs:999", listOf(TodoTask("old", "old", "dmfs:999", "Withdrawn")))
