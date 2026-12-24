@@ -47,7 +47,7 @@ data class SyncConfig(
     val selectedCollectionUrls: List<String> = emptyList(),
     val periodicIntervalMinutes: Int = 30,
     val periodicSyncEnabled: Boolean = true,
-    val relayFallbackEnabled: Boolean = true,
+    val relayFallbackEnabled: Boolean = false,
 )
 
 @Serializable

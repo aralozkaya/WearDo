@@ -625,6 +625,44 @@ class DmfsTasksBridgeAndDavx5Test {
     }
 
     @Test
+    fun inactiveAlarmSurvivesAcceptServerAndExternalReopenButNotExplicitRemoval() = runTest(testDispatcher) {
+        val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+            .create(DmfsTasksContract.AUTHORITY).get()
+        val collection = ContentResolverDmfsTasksBridge.collectionIdForList(provider.insertTaskList("Reopen"))
+        settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+        val trigger = Instant.parse("2030-01-01T10:00:00Z")
+        val task = TodoTask(
+            id = "inactive", uid = "inactive", collectionId = collection, summary = "Original",
+            status = TaskStatus.COMPLETED, completedAt = Instant.parse("2026-01-01T10:00:00Z"),
+            reminders = listOf(TaskReminder(
+                id = "absolute", offsetMinutes = 0, relation = ReminderRelation.START,
+                action = ReminderAction.AUDIO, triggerAt = trigger,
+            )),
+        )
+        taskRepository.upsertLocalTask(task)
+        assertThat(coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)).isInstanceOf(SyncOutcome.Success::class.java)
+        taskRepository.upsertLocalTask(task.copy(summary = "Edited"))
+        taskRepository.markMutationConflict(task.id, "conflict")
+        assertThat(coordinator.resolveConflictAcceptServer(task.id)).isInstanceOf(SyncOutcome.Success::class.java)
+        assertThat(taskRepository.getTask(task.id)?.summary).isEqualTo("Original")
+        assertThat(taskRepository.getTask(task.id)?.reminders?.single()?.triggerAt).isEqualTo(trigger)
+        assertThat(provider.allAlarmRows()).isEmpty()
+
+        provider.update(DmfsTasksContract.TASKS_URI, ContentValues().apply {
+            put(DmfsTasksContract.Tasks.STATUS, DmfsTasksContract.STATUS_NEEDS_ACTION)
+            putNull(DmfsTasksContract.Tasks.COMPLETED)
+        }, null, null)
+        repeat(2) {
+            assertThat(coordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(taskRepository.getTask(task.id)?.reminders?.single()?.triggerAt).isEqualTo(trigger)
+            assertThat(provider.allAlarmRows()).hasSize(1)
+        }
+        provider.delete(DmfsTasksContract.ALARMS_URI, null, null)
+        assertThat(coordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Success::class.java)
+        assertThat(taskRepository.getTask(task.id)?.reminders).isEmpty()
+    }
+
+    @Test
     fun unreadableAlarmTable_preservesSyncedAbsoluteRemindersAndKeepsEditsPending() = runTest(testDispatcher) {
         val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
             .create(DmfsTasksContract.AUTHORITY).get()

@@ -55,6 +55,9 @@ class DefaultSyncCoordinator(
         block()
     }
 
+    private suspend fun withSyncAccount(block: suspend () -> SyncOutcome): SyncOutcome =
+        syncMutex.withLock { settingsRepository.withAccountScope(block) }
+
     override suspend fun syncNow(trigger: SyncTrigger): SyncOutcome =
         runSync(trigger, null)
 
@@ -62,7 +65,7 @@ class DefaultSyncCoordinator(
         runSync(SyncTrigger.COMPANION_RELAY, request.requestId)
 
     private suspend fun runSync(trigger: SyncTrigger, requestId: String?): SyncOutcome = withContext(ioDispatcher) {
-        val outcome = syncMutex.withLock {
+        val outcome = withSyncAccount {
             syncNowInternal(trigger, requestId)
         }
         invokePostSyncHook(trigger, outcome)
@@ -90,7 +93,7 @@ class DefaultSyncCoordinator(
             }
             when (config.mode) {
                 SyncMode.LOCAL_ONLY -> {
-                    if (trigger == SyncTrigger.COMPANION_RELAY) bestEffortRelaySnapshotAndConfig(config, setOf("local"), requestId)
+                    if (trigger == SyncTrigger.COMPANION_RELAY) bestEffortRelaySnapshotAndConfig(config, null, requestId)
                     SyncOutcome.Success(syncedCollections = 0, pulledTasks = 0, pushedMutations = 0)
                 }
                 SyncMode.DIRECT_CALDAV -> syncDirectCalDav(config)
@@ -106,11 +109,11 @@ class DefaultSyncCoordinator(
     }
 
     override suspend fun resolveConflictKeepLocal(taskId: String): SyncOutcome = withContext(ioDispatcher) {
-        val outcome = syncMutex.withLock {
+        val outcome = withSyncAccount {
             try {
                 val config = settingsRepository.getSyncConfig()
                 val task = taskRepository.getTask(taskId)
-                    ?: return@withLock syncNowInternal(SyncTrigger.LOCAL_MUTATION)
+                    ?: return@withSyncAccount syncNowInternal(SyncTrigger.LOCAL_MUTATION)
                 val pendingForTask = taskRepository.getPendingOperations().filter { it.taskId == taskId }
                 val pendingDelete = pendingForTask.lastOrNull { it.operation == MutationOperation.DELETE }
                 val isDeleteConflict = task.syncState == SyncState.PENDING_DELETE || pendingDelete != null
@@ -118,7 +121,7 @@ class DefaultSyncCoordinator(
                 if (config.mode == SyncMode.DIRECT_CALDAV) {
                     val serverUrl = config.serverUrl.trim()
                     if (serverUrl.isEmpty()) {
-                        return@withLock SyncOutcome.Failure(
+                        return@withSyncAccount SyncOutcome.Failure(
                             reason = "CalDAV server URL is not configured.",
                             retryable = false,
                         )
@@ -130,26 +133,26 @@ class DefaultSyncCoordinator(
                     } catch (ex: CancellationException) {
                         throw ex
                     } catch (auth: CalDavAuthException) {
-                        return@withLock failureFromException(auth, "Authentication failed.", retryable = false)
+                        return@withSyncAccount failureFromException(auth, "Authentication failed.", retryable = false)
                     } catch (sec: CalDavSecurityException) {
-                        return@withLock failureFromException(sec, "Insecure CalDAV configuration.", retryable = false)
+                        return@withSyncAccount failureFromException(sec, "Insecure CalDAV configuration.", retryable = false)
                     } catch (parse: IcsParseException) {
-                        return@withLock failureFromException(parse, "Malformed iCalendar response.", retryable = false)
+                        return@withSyncAccount failureFromException(parse, "Malformed iCalendar response.", retryable = false)
                     } catch (parse: CalDavParseException) {
-                        return@withLock failureFromException(parse, "Malformed CalDAV response.", retryable = false)
+                        return@withSyncAccount failureFromException(parse, "Malformed CalDAV response.", retryable = false)
                     } catch (ex: CalDavException) {
-                        return@withLock failureFromException(ex, "CalDAV discovery failed.", retryable = true)
+                        return@withSyncAccount failureFromException(ex, "CalDAV discovery failed.", retryable = true)
                     } catch (ex: Exception) {
-                        return@withLock failureFromException(ex, "CalDAV discovery failed.", retryable = true)
+                        return@withSyncAccount failureFromException(ex, "CalDAV discovery failed.", retryable = true)
                     }
 
                     val collectionUrl = task.collectionId
                         .takeIf { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
                         ?: targetCollections.firstOrNull()
-                        ?: return@withLock syncNowInternal(SyncTrigger.LOCAL_MUTATION)
+                        ?: return@withSyncAccount syncNowInternal(SyncTrigger.LOCAL_MUTATION)
 
                     if (collectionUrl !in targetCollections) {
-                        return@withLock SyncOutcome.Failure("The task collection is no longer selected.", retryable = false)
+                        return@withSyncAccount SyncOutcome.Failure("The task collection is no longer selected.", retryable = false)
                     }
                     try {
                         val latestServerTasks = calDavClient.fetchTasks(
@@ -170,7 +173,7 @@ class DefaultSyncCoordinator(
                                     task = task.copy(remoteHref = candidateHref),
                                 )
                                 val latestEtag = EtagUtils.normalizeStrongEtag(serverMatch.etag)
-                                    ?: return@withLock SyncOutcome.Failure(
+                                    ?: return@withSyncAccount SyncOutcome.Failure(
                                         reason = "Cannot delete without a strong ETag for the current server task.",
                                         retryable = false,
                                     )
@@ -262,12 +265,12 @@ class DefaultSyncCoordinator(
     }
 
     override suspend fun resolveConflictAcceptServer(taskId: String): SyncOutcome = withContext(ioDispatcher) {
-        val outcome = syncMutex.withLock {
+        val outcome = withSyncAccount {
             try {
                 val config = settingsRepository.getSyncConfig()
                 val task = taskRepository.getTask(taskId)
                 if (task?.syncState != SyncState.CONFLICT) {
-                    return@withLock SyncOutcome.Failure("This conflict is no longer current.", retryable = false)
+                    return@withSyncAccount SyncOutcome.Failure("This conflict is no longer current.", retryable = false)
                 }
                 when (config.mode) {
                     SyncMode.LOCAL_ONLY -> SyncOutcome.Failure("No server is configured.", retryable = false)
@@ -375,42 +378,10 @@ class DefaultSyncCoordinator(
             deleteMissingSyncedTasks = true,
         )
 
-        var pulledTasks = fetchResult.tasks.size
-        for (otherCollectionUrl in targetCollections) {
-            if (otherCollectionUrl == collectionUrl) continue
-            try {
-                val otherFetch = calDavClient.fetchTasks(
-                    collectionUrl = otherCollectionUrl,
-                    credentials = credentials,
-                    authorizedOrigin = serverHttpUrl,
-                )
-                taskRepository.applyRemoteSyncResult(
-                    collectionId = otherCollectionUrl,
-                    remoteTasks = otherFetch.tasks,
-                    deleteMissingSyncedTasks = true,
-                )
-                pulledTasks += otherFetch.tasks.size
-            } catch (ex: CancellationException) {
-                throw ex
-            } catch (auth: CalDavAuthException) {
-                return failureFromException(auth, "Authentication failed while fetching tasks.", retryable = false)
-            } catch (sec: CalDavSecurityException) {
-                return failureFromException(sec, "Insecure CalDAV request rejected.", retryable = false)
-            } catch (parse: IcsParseException) {
-                return failureFromException(parse, "Malformed iCalendar response while fetching tasks.", retryable = false)
-            } catch (parse: CalDavParseException) {
-                return failureFromException(parse, "Malformed CalDAV response while fetching tasks.", retryable = false)
-            } catch (ex: CalDavException) {
-                return failureFromException(ex, "Failed fetching tasks from $otherCollectionUrl.", retryable = true)
-            } catch (ex: Exception) {
-                return failureFromException(ex, "Failed fetching tasks from $otherCollectionUrl.", retryable = true)
-            }
-        }
-
-        val syncedCollectionCount = (targetCollections + collectionUrl).distinct().size
+        // Accept Server resolves this collection. Refresh unrelated lists during the next sync.
         return SyncOutcome.Success(
-            syncedCollections = syncedCollectionCount,
-            pulledTasks = pulledTasks,
+            syncedCollections = 1,
+            pulledTasks = fetchResult.tasks.size,
             pushedMutations = 0,
         )
     }
@@ -440,7 +411,7 @@ class DefaultSyncCoordinator(
             .map { it.seqId }
             .toSet()
         val fetched = try {
-            bridge.fetchAllTasks()
+            fetchProviderTasks(bridge)
         } catch (_: SecurityException) {
             return SyncOutcome.Failure(
                 reason = "Permission denied reading from org.dmfs.tasks provider.",
@@ -521,7 +492,7 @@ class DefaultSyncCoordinator(
                 deleteMissingSyncedTasks = true,
             )
         }
-        bestEffortRelaySnapshotAndConfig(config, fetched.tasksByCollectionId.keys)
+        bestEffortRelaySnapshotAndConfig(config, fetched.tasksByCollectionId)
         return SyncOutcome.Success(
             syncedCollections = fetched.tasksByCollectionId.size,
             pulledTasks = pulledCount,
@@ -1175,7 +1146,7 @@ class DefaultSyncCoordinator(
             )
         }
 
-        bestEffortRelaySnapshotAndConfig(config, fetched.tasksByCollectionId.keys, requestId)
+        bestEffortRelaySnapshotAndConfig(config, fetched.tasksByCollectionId, requestId)
 
         return SyncOutcome.Success(
             syncedCollections = fetched.tasksByCollectionId.size,
@@ -1187,17 +1158,23 @@ class DefaultSyncCoordinator(
     private suspend fun fetchProviderTasks(bridge: DmfsTasksBridge): DmfsFetchResult {
         val fetched = bridge.fetchAllTasks()
         // Inactive tasks have no scheduled alarm rows. Preserve their reminders for reopening.
-        if (fetched.alarmsReadable && fetched.tasksByCollectionId.values.all { tasks ->
-                tasks.all(ReminderTriggerCalculator::isTaskEligibleForReminders)
-            }) return fetched
         val cached = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
             .associateBy { Triple(it.collectionId, it.uid, it.recurrenceId.orEmpty()) }
         return fetched.copy(tasksByCollectionId = fetched.tasksByCollectionId.mapValues { (collection, tasks) ->
             tasks.map { task ->
-                if (fetched.alarmsReadable && ReminderTriggerCalculator.isTaskEligibleForReminders(task)) return@map task
-                val existing = cached[Triple(collection, task.uid, task.recurrenceId.orEmpty())]
-                val absolute = existing?.reminders.orEmpty().filter { it.triggerAt != null }
-                task.copy(reminders = task.reminders + absolute.filterNot { it in task.reminders })
+                val existing = cached[Triple(collection, task.uid, task.recurrenceId.orEmpty())] ?: return@map task
+                val active = ReminderTriggerCalculator.isTaskEligibleForReminders(task)
+                if (fetched.alarmsReadable && active && ReminderTriggerCalculator.isTaskEligibleForReminders(existing)) {
+                    return@map task
+                }
+                val missing = existing.reminders.filter { cachedReminder ->
+                    cachedReminder.triggerAt != null && task.reminders.none { it.triggerAt == cachedReminder.triggerAt }
+                }
+                if (missing.isEmpty()) return@map task
+                if (active && fetched.alarmsReadable && existing.syncState == SyncState.SYNCED) {
+                    bridge.restoreReopenedAlarms(task, missing)
+                }
+                task.copy(reminders = task.reminders + missing)
             }
         })
     }
@@ -1436,17 +1413,23 @@ class DefaultSyncCoordinator(
         }
     }
 
-    private suspend fun bestEffortRelaySnapshotAndConfig(config: SyncConfig, complete: Set<String>, requestId: String? = null) {
+    private suspend fun bestEffortRelaySnapshotAndConfig(
+        config: SyncConfig,
+        providerTasks: Map<String, List<TodoTask>>?,
+        requestId: String? = null,
+    ) {
         if (!enableOutboundRelay || !config.relayFallbackEnabled) return
         val dataLayer = wearDataLayerClient ?: return
         runCatching {
             if (config.mode == SyncMode.DAVX5_PROVIDER || config.mode == SyncMode.DAVX5_RELAY) {
                 dataLayer.pushSyncConfig(config.copy(password = ""))
             }
-            val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
-            val localOnly = config.mode == SyncMode.LOCAL_ONLY
-            val tasks = allTasks.filter { it.collectionId.ifBlank { "local" } in complete }
-            val directories = if (localOnly) emptyList() else settingsRepository.observeDirectories().first()
+            // Publish coverage and content from one provider read. Room can contain pending edits and deletes.
+            val complete = providerTasks?.keys ?: setOf("local")
+            val tasks = providerTasks?.values?.flatten()
+                ?: taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+                    .filter { it.collectionId.ifBlank { "local" } == "local" }
+            val directories = if (providerTasks == null) emptyList() else settingsRepository.observeDirectories().first()
                 .filter { it.url in complete }
             val published = dataLayer.publishTasksSnapshot(tasks, directories, complete, requestId)
             if (!published) {

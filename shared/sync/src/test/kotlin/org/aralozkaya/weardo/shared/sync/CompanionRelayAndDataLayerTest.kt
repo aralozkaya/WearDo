@@ -934,16 +934,19 @@ class CompanionRelayAndDataLayerTest {
             // Must NOT prematurely clear "local" tombstone or resurrect under remoteCollection!
             assertThat(taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()).isEmpty()
             assertThat(taskRepository.getTask("w-relay-stale")?.syncState).isEqualTo(SyncState.PENDING_DELETE)
-            assertThat(taskRepository.getTask("w-relay-stale")?.collectionId).isEqualTo(remoteCollection)
+            assertThat(taskRepository.getTask("w-relay-stale")?.collectionId).isEqualTo("local")
             assertThat(taskRepository.getPendingOperations().single().operation).isEqualTo(MutationOperation.DELETE)
 
-            // Snapshot #3 omits task -> cleaned up
+            // Only a complete response covering the original destination can confirm deletion.
             gatedDataLayer.snapshot = WearTasksSnapshotPayload(
                 tasks = emptyList(),
                 directories = listOf(remoteDir),
                 completeCollectionIds = setOf(remoteDir.url),
                 generatedAtEpochMs = System.currentTimeMillis() + 5_000L,
             )
+            coordinator.syncNow(SyncTrigger.COMPANION_RELAY)
+            assertThat(taskRepository.getTask("w-relay-stale")?.syncState).isEqualTo(SyncState.PENDING_DELETE)
+            gatedDataLayer.snapshot = gatedDataLayer.snapshot.copy(completeCollectionIds = setOf("local"))
             coordinator.syncNow(SyncTrigger.COMPANION_RELAY)
             assertThat(taskRepository.getTask("w-relay-stale")).isNull()
             assertThat(taskRepository.getPendingOperations()).isEmpty()
@@ -1159,6 +1162,18 @@ class CompanionRelayAndDataLayerTest {
         assertThat(layer.sentMutations.single().operation).isEqualTo("DELETE")
         assertThat(taskRepository.getPendingOperations()).isEmpty()
         assertThat(taskRepository.getTask(task.id)).isNull()
+    }
+
+    @Test
+    fun localOnlyRequiresExplicitConsentBeforeSharingTasks() = runTest(testDispatcher) {
+        val layer = FakeWearDataLayerClient(listOf(WearNodeInfo("watch", "Watch", true)), null)
+        val coordinator = DefaultSyncCoordinator(
+            taskRepository, settingsRepository, CalDavClient(ioDispatcher = testDispatcher),
+            wearDataLayerClient = layer, ioDispatcher = testDispatcher,
+        )
+        assertThat(settingsRepository.getSyncConfig().relayFallbackEnabled).isFalse()
+        coordinator.syncRelayRequest(WearSyncRequestPayload(SyncTrigger.COMPANION_RELAY, 1L, requestId = "watch"))
+        assertThat(layer.snapshot).isNull()
     }
 
     @Test
