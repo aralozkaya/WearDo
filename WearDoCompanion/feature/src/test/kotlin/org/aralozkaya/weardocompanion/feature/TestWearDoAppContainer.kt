@@ -63,8 +63,9 @@ class FakeWearDataLayerClient : WearDataLayerClient {
         tasks: List<TodoTask>,
         directories: List<CalDavDirectory>,
         completeCollectionIds: Set<String>,
+        requestId: String?,
     ): Boolean {
-        publishedSnapshots += WearTasksSnapshotPayload(tasks, directories, System.currentTimeMillis(), completeCollectionIds)
+        publishedSnapshots += WearTasksSnapshotPayload(tasks, directories, System.currentTimeMillis(), completeCollectionIds, requestId)
         return true
     }
 
