@@ -44,6 +44,27 @@ interface CredentialStore {
     fun observeCredentials(): Flow<CalDavCredentials?>
 }
 
+// Room caches one DirectoryDao per database. Share the account switch lock with outbox writers.
+internal class AccountWrites private constructor() {
+    val mutex = Mutex()
+    @Volatile var generation = 0L
+
+    suspend fun <T> write(block: suspend () -> T): T {
+        val expected = generation
+        return mutex.withLock {
+            check(expected == generation) { "Sync account changed. Please retry the task change." }
+            block()
+        }
+    }
+
+    companion object {
+        private val gates = java.util.WeakHashMap<DirectoryDao, AccountWrites>()
+        fun forDao(dao: DirectoryDao): AccountWrites = synchronized(gates) {
+            gates.getOrPut(dao) { AccountWrites() }
+        }
+    }
+}
+
 class InMemoryCredentialStore(initial: CalDavCredentials? = null) : CredentialStore {
     private val state = MutableStateFlow(initial)
 
@@ -81,7 +102,8 @@ class DataStoreSettingsRepository(
     private val ioDispatcher: CoroutineDispatcher,
 ) : SettingsRepository {
 
-    private val writeMutex = Mutex()
+    private val accountWrites = AccountWrites.forDao(directoryDao)
+    private val writeMutex = accountWrites.mutex
 
     private object Keys {
         val syncMode = stringPreferencesKey("sync_mode")
@@ -151,7 +173,9 @@ class DataStoreSettingsRepository(
                     serverUrl = rawUpdated.serverUrl.trim(),
                     periodicIntervalMinutes = rawUpdated.periodicIntervalMinutes.coerceAtLeast(15),
                 )
-                val targetCredentials = if (normalized.username.isBlank() && normalized.password.isBlank()) {
+                val targetCredentials = if (normalized.serverUrl.isBlank() ||
+                    (normalized.username.isBlank() && normalized.password.isBlank())
+                ) {
                     null
                 } else {
                     CalDavCredentials(
@@ -192,6 +216,7 @@ class DataStoreSettingsRepository(
                             }
                         }
                     }
+                    if (accountChanged) accountWrites.generation++
                 } catch (t: Throwable) {
                     if (credentialsChanged) {
                         withContext(NonCancellable) {
@@ -295,13 +320,8 @@ class DataStoreSettingsRepository(
     ): SyncConfig {
         val prefsServerUrl = prefs[Keys.serverUrl] ?: ""
         val prefsUsername = prefs[Keys.username] ?: ""
-        val boundServerUrl = credentials?.serverUrl?.trim()?.takeIf { it.isNotEmpty() }
-        val serverMatches = boundServerUrl == null ||
-            prefsServerUrl.isBlank() ||
-            boundServerUrl == prefsServerUrl.trim()
-        val userMatches = credentials == null ||
-            prefsUsername.isBlank() ||
-            credentials.username == prefsUsername
+        val serverMatches = prefsServerUrl.isNotBlank() && credentials?.serverUrl?.trim() == prefsServerUrl.trim()
+        val userMatches = credentials?.username == prefsUsername
         val usableCredentials = if (serverMatches && userMatches) credentials else null
         return SyncConfig(
             mode = prefs[Keys.syncMode]?.let { runCatching { SyncMode.valueOf(it) }.getOrNull() }

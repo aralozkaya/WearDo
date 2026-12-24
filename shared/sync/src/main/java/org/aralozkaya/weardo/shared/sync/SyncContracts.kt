@@ -41,6 +41,8 @@ sealed interface SyncOutcome {
  */
 interface SyncCoordinator {
     suspend fun syncNow(trigger: SyncTrigger): SyncOutcome
+    suspend fun syncRelayRequest(request: WearSyncRequestPayload): SyncOutcome =
+        syncNow(SyncTrigger.COMPANION_RELAY)
     suspend fun resolveConflictKeepLocal(taskId: String): SyncOutcome = syncNow(SyncTrigger.LOCAL_MUTATION)
     suspend fun resolveConflictAcceptServer(taskId: String): SyncOutcome = syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
     suspend fun <T> withSyncLock(block: suspend () -> T): T = block()

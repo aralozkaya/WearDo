@@ -640,6 +640,13 @@ class DmfsTasksBridgeAndDavx5Test {
         )
         taskRepository.upsertLocalTask(task)
         assertThat(coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)).isInstanceOf(SyncOutcome.Success::class.java)
+        taskRepository.toggleComplete(task.id)
+        assertThat(coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)).isInstanceOf(SyncOutcome.Success::class.java)
+        assertThat(provider.allAlarmRows()).isEmpty()
+        assertThat(taskRepository.getTask(task.id)?.reminders?.single()?.triggerAt).isEqualTo(trigger)
+        taskRepository.toggleComplete(task.id)
+        assertThat(coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)).isInstanceOf(SyncOutcome.Success::class.java)
+        assertThat(provider.allAlarmRows()).hasSize(1)
         provider.rejectAlarmsQuery = true
         assertThat(coordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Success::class.java)
         val cached = checkNotNull(taskRepository.getTask(task.id))
@@ -649,6 +656,12 @@ class DmfsTasksBridgeAndDavx5Test {
         assertThat(taskRepository.getPendingOperations().single().operation).isEqualTo(MutationOperation.UPDATE)
         assertThat(taskRepository.getTask(task.id)?.reminders?.single()?.triggerAt).isEqualTo(trigger)
         assertThat(provider.allTaskRows().single()[DmfsTasksContract.Tasks.TITLE]).isEqualTo("Original")
+        taskRepository.markMutationConflict(task.id, "conflict")
+        val pending = taskRepository.getPendingOperations()
+        val result = coordinator.resolveConflictAcceptServer(task.id)
+        assertThat((result as SyncOutcome.Failure).retryable).isTrue()
+        assertThat(taskRepository.getTask(task.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+        assertThat(taskRepository.getPendingOperations()).isEqualTo(pending)
     }
 
     @Test
