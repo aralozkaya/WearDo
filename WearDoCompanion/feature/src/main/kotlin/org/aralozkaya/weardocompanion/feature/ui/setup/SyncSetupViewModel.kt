@@ -487,6 +487,7 @@ class SyncSetupViewModel(
                             !newConfig.relayFallbackEnabled
                         ) {
                             wearDataLayerClient.clearSyncConfig()
+                            wearDataLayerClient.clearTasksSnapshot()
                         }
                         if (newConfig.mode == SyncMode.LOCAL_ONLY) {
                             syncCoordinator.cancelPeriodicSync()

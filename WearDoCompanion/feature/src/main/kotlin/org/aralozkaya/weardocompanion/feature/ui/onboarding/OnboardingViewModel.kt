@@ -232,6 +232,7 @@ class OnboardingViewModel(
                 settingsRepository.updateSyncConfig { newConfig }
                 if (newConfig.mode == SyncMode.LOCAL_ONLY || newConfig.mode == SyncMode.DIRECT_CALDAV) {
                     wearDataLayerClient.clearSyncConfig()
+                    wearDataLayerClient.clearTasksSnapshot()
                 }
                 if (newConfig.mode.isCompanionBridgeOnly()) {
                     runCatching { reminderScheduler.syncSchedules(emptyList()) }
