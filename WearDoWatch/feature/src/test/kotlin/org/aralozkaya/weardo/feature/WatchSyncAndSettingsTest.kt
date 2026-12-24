@@ -2274,6 +2274,7 @@ END:VCALENDAR</C:calendar-data>
                     directories: List<CalDavDirectory>,
                     completeCollectionIds: Set<String>,
                     requestId: String?,
+                    fullDavx5Inventory: Boolean,
                 ): Boolean = true
                 private var echoedId: String? = null
                 override suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int {

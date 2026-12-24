@@ -281,6 +281,15 @@ class FakeDmfsTasksProvider : ContentProvider() {
             val clause = rawClause.trim().removeSurrounding("(", ")").trim()
             if (clause.isEmpty()) continue
 
+            val inMatch = Regex("""^([A-Za-z0-9_]+) IN \(([?,]+)\)$""").matchEntire(clause)
+            if (inMatch != null) {
+                val count = inMatch.groupValues[2].count { it == '?' }
+                val values = requireNotNull(selectionArgs).slice(argIndex until argIndex + count)
+                if (row[inMatch.groupValues[1]]?.toString() !in values) return false
+                argIndex += count
+                continue
+            }
+
             val isNullMatch = Regex("""^([A-Za-z0-9_]+)\s+IS\s+NULL$""", RegexOption.IGNORE_CASE).matchEntire(clause)
             if (isNullMatch != null) {
                 val col = isNullMatch.groupValues[1]

@@ -23,6 +23,7 @@ import org.aralozkaya.weardo.feature.ui.WearDoWatchTestTags
 import org.aralozkaya.weardo.shared.model.SyncConfig
 import org.aralozkaya.weardo.shared.model.SyncMode
 import org.aralozkaya.weardo.shared.model.TaskFilter
+import org.aralozkaya.weardo.shared.model.TodoTask
 import org.aralozkaya.weardo.shared.sync.DmfsTasksContract
 import org.aralozkaya.weardo.shared.sync.SyncOutcome
 import org.aralozkaya.weardo.shared.sync.SyncTrigger
@@ -47,6 +48,26 @@ class T4_03WatchInstallAndDavx5RelayTest {
 
     @get:Rule
     val composeRule = createEmptyComposeRule()
+
+    @Test
+    fun cancelledWatchCreateDrainsAfterPhoneReceiptAndFullDavx5Response(): Unit = runBlocking {
+        harness.dataLayer.addNode("phone", "Phone", watchAppInstalled = true)
+        harness.enableDataLayerRelayBridge()
+        harness.dmfsProvider.seedTaskList(name = "Tasks")
+        harness.phoneContainer.settingsRepository.updateSyncConfig {
+            SyncConfig(mode = SyncMode.DAVX5_PROVIDER, relayFallbackEnabled = true)
+        }
+        harness.watchContainer.settingsRepository.updateSyncConfig { SyncConfig(mode = SyncMode.COMPANION_RELAY) }
+        val repo = harness.watchContainer.taskRepository
+        repo.ensurePendingDeleteTombstone(TodoTask("cancelled", "uid-cancelled", "local", "Cancelled create"))
+        repo.applyRemoteSyncResult("dmfs:999", listOf(TodoTask("old", "old", "dmfs:999", "Withdrawn")))
+        assertThat(repo.getPendingOperations()).hasSize(1)
+        val outcome = harness.watchContainer.syncCoordinator.syncNow(SyncTrigger.COMPANION_RELAY)
+        assertThat(outcome).isInstanceOf(SyncOutcome.Success::class.java)
+        assertThat(repo.getTask("cancelled")).isNull()
+        assertThat(repo.getPendingOperations()).isEmpty()
+        assertThat(repo.getTask("old")).isNull()
+    }
 
     @Test
     fun t4_03_watchInstallOnboardingThenDavx5RelayBidirectionalSync() {

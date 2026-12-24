@@ -599,7 +599,10 @@ class CrossAppTestHarness(
             directories: List<CalDavDirectory>,
             completeCollectionIds: Set<String>,
             requestId: String?,
-        ): Boolean = canReachPeer() && delegate.publishTasksSnapshot(tasks, directories, completeCollectionIds, requestId)
+            fullDavx5Inventory: Boolean,
+        ): Boolean = canReachPeer() && delegate.publishTasksSnapshot(
+            tasks, directories, completeCollectionIds, requestId, fullDavx5Inventory,
+        )
 
         override suspend fun readLatestTasksSnapshot(nodeId: String): WearTasksSnapshotPayload? =
             delegate.readLatestTasksSnapshot(nodeId)

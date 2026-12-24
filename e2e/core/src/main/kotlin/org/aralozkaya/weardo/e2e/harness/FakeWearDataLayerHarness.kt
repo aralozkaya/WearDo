@@ -183,6 +183,7 @@ class FakeWearDataLayerHarness {
             directories: List<CalDavDirectory>,
             completeCollectionIds: Set<String>,
             requestId: String?,
+            fullDavx5Inventory: Boolean,
         ): Boolean {
             val payload = WearTasksSnapshotPayload(
                 tasks = tasks,
@@ -190,6 +191,7 @@ class FakeWearDataLayerHarness {
                 generatedAtEpochMs = System.currentTimeMillis(),
                 completeCollectionIds = completeCollectionIds,
                 requestId = requestId,
+                fullDavx5Inventory = fullDavx5Inventory,
             )
             val json = WearDataLayerCodec.encodeTasksSnapshot(payload)
             putDataItem(WearDataLayerContract.PATH_TASKS_SNAPSHOT, json.toByteArray(StandardCharsets.UTF_8))
