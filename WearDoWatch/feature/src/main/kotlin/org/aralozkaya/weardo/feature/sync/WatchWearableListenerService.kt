@@ -19,7 +19,7 @@ class WatchWearableListenerService : WearableListenerService() {
     private var lastJob: Job? = null
 
     override fun onDataChanged(dataEvents: DataEventBuffer) {
-        val updates = mutableListOf<Pair<String, String>>()
+        val updates = mutableListOf<Triple<String, String, String?>>()
         for (event in dataEvents) {
             if (event.type != DataEvent.TYPE_CHANGED) continue
             val path = event.dataItem.uri.path ?: continue
@@ -31,14 +31,14 @@ class WatchWearableListenerService : WearableListenerService() {
             val json = runCatching {
                 DataMapItem.fromDataItem(event.dataItem).dataMap.getString(KEY_JSON)
             }.getOrNull() ?: continue
-            updates += path to json
+            updates += Triple(path, json, event.dataItem.uri.host)
         }
         if (updates.isEmpty()) return
 
         val container = WearDoWatchRuntime.resolve(applicationContext) ?: return
         enqueueWork(container) {
-            for ((path, json) in updates) {
-                dispatch(container, path, json)
+            for ((path, json, sourceNodeId) in updates) {
+                dispatch(container, path, json, sourceNodeId)
             }
         }
     }
@@ -54,8 +54,9 @@ class WatchWearableListenerService : WearableListenerService() {
         if (payload.isBlank()) return
 
         val container = WearDoWatchRuntime.resolve(applicationContext) ?: return
+        val sourceNodeId = messageEvent.sourceNodeId
         enqueueWork(container) {
-            dispatch(container, path, payload)
+            dispatch(container, path, payload, sourceNodeId)
         }
     }
 
@@ -82,13 +83,14 @@ class WatchWearableListenerService : WearableListenerService() {
         container: WearDoWatchContainer,
         path: String,
         payload: String,
+        sourceNodeId: String?,
     ) {
         try {
             when (path) {
                 WearDataLayerContract.PATH_SYNC_CONFIG ->
                     container.dataLayerSyncHandler.onSyncConfigReceived(payload)
                 WearDataLayerContract.PATH_TASKS_SNAPSHOT ->
-                    container.dataLayerSyncHandler.onTasksSnapshotReceived(payload)
+                    container.dataLayerSyncHandler.onTasksSnapshotReceived(payload, sourceNodeId)
             }
         } catch (t: Throwable) {
             if (t is CancellationException) throw t

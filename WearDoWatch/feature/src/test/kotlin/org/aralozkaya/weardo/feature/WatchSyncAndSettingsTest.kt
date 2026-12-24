@@ -128,15 +128,19 @@ class WatchSyncAndSettingsTest {
         return vm
     }
 
-    private fun clearAndJoinTrackedViewModels(onAfterClearBeforeJoin: () -> Unit = {}) {
+    private fun clearAndJoinTrackedViewModels(drainScheduler: (() -> Unit)? = null) {
         val stores = trackedViewModelStores.toList()
         val jobs = trackedViewModelJobs.toList()
         trackedViewModelStores.clear()
         trackedViewModelJobs.clear()
         stores.forEach { it.clear() }
-        onAfterClearBeforeJoin()
         runBlocking {
             withTimeout(5_000) {
+                // An IO continuation can return to the test dispatcher after the initial cancellation.
+                while (drainScheduler != null && jobs.any { !it.isCompleted }) {
+                    drainScheduler()
+                    kotlinx.coroutines.delay(10)
+                }
                 jobs.forEach { it.join() }
             }
         }
@@ -456,6 +460,13 @@ END:VCALENDAR</C:calendar-data>
         val tasks = container.taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
         assertThat(tasks.map { it.summary }).containsExactly("Snapshot Task")
 
+        val reply = snapshotPayload.copy(
+            tasks = listOf(snapshotPayload.tasks.single().copy(summary = "Unmatched reply")),
+            generatedAtEpochMs = Long.MAX_VALUE,
+            requestId = "different-request",
+        )
+        assertThat(container.dataLayerSyncHandler.onTasksSnapshotReceived(WearDataLayerCodec.encodeTasksSnapshot(reply))).isEqualTo(0)
+        assertThat(container.taskRepository.getTask("snap-1")?.summary).isEqualTo("Snapshot Task")
         val empty = snapshotPayload.copy(tasks = emptyList(), generatedAtEpochMs = snapshotPayload.generatedAtEpochMs + 1)
         container.dataLayerSyncHandler.onTasksSnapshotReceived(WearDataLayerCodec.encodeTasksSnapshot(empty))
         assertThat(container.taskRepository.getTask("snap-1")).isNotNull()
@@ -464,9 +475,13 @@ END:VCALENDAR</C:calendar-data>
             generatedAtEpochMs = empty.generatedAtEpochMs + 1,
         )
         container.dataLayerSyncHandler.onTasksSnapshotReceived(WearDataLayerCodec.encodeTasksSnapshot(complete))
-        assertThat(container.taskRepository.getTask("snap-1")).isNull()
-        container.dataLayerSyncHandler.onTasksSnapshotReceived(WearDataLayerCodec.encodeTasksSnapshot(snapshotPayload))
-        assertThat(container.taskRepository.getTask("snap-1")).isNull()
+        assertThat(container.taskRepository.getTask("snap-1")).isNotNull()
+        val older = snapshotPayload.copy(tasks = listOf(snapshotPayload.tasks.single().copy(summary = "Older clock")))
+        val olderJson = WearDataLayerCodec.encodeTasksSnapshot(older)
+        container.dataLayerSyncHandler.onTasksSnapshotReceived(olderJson)
+        assertThat(container.taskRepository.getTask("snap-1")?.summary).isEqualTo("Snapshot Task")
+        container.dataLayerSyncHandler.onTasksSnapshotReceived(olderJson, sourceNodeId = "replacement")
+        assertThat(container.taskRepository.getTask("snap-1")?.summary).isEqualTo("Older clock")
     }
 
     @Test
@@ -748,7 +763,7 @@ END:VCALENDAR</C:calendar-data>
                 }
             } finally {
                 clearAndJoinTrackedViewModels(
-                    onAfterClearBeforeJoin = { testDispatcher.scheduler.advanceUntilIdle() },
+                    drainScheduler = { testDispatcher.scheduler.advanceUntilIdle() },
                 )
                 gatedContainer.close()
             }
@@ -889,7 +904,7 @@ END:VCALENDAR</C:calendar-data>
                     }
                 } finally {
                     clearAndJoinTrackedViewModels(
-                        onAfterClearBeforeJoin = { testDispatcher.scheduler.advanceUntilIdle() },
+                        drainScheduler = { testDispatcher.scheduler.advanceUntilIdle() },
                     )
                     gatedContainer.close()
                 }
@@ -2235,8 +2250,13 @@ END:VCALENDAR</C:calendar-data>
                     tasks: List<TodoTask>,
                     directories: List<CalDavDirectory>,
                     completeCollectionIds: Set<String>,
+                    requestId: String?,
                 ): Boolean = true
-                override suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int = 1
+                private var echoedId: String? = null
+                override suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int {
+                    echoedId = request.requestId
+                    return 1
+                }
                 override suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int {
                     sentMutations += mutation
                     if (mutation.operation == MutationOperation.CREATE.name && !createSent.isCompleted) {
@@ -2248,7 +2268,7 @@ END:VCALENDAR</C:calendar-data>
                 override suspend fun readLatestTasksSnapshot(nodeId: String): WearTasksSnapshotPayload {
                     snapshotReadStarted.complete(Unit)
                     releaseSnapshotRead.await()
-                    return snapshotPayload
+                    return snapshotPayload.copy(requestId = echoedId)
                 }
             }
 

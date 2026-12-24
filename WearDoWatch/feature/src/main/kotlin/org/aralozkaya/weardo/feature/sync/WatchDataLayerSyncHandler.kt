@@ -38,7 +38,7 @@ class WatchDataLayerSyncHandler(
         syncCoordinator.withSyncLock { block() }
     },
 ) {
-    private var lastSnapshotEpochMs = Long.MIN_VALUE
+    private val lastSnapshotByNode = mutableMapOf<String?, Long>()
 
     suspend fun onSyncConfigReceived(rawJson: String): SyncConfig? {
         val payload = runCatching { WearDataLayerCodec.decodeSyncConfig(rawJson) }.getOrNull()
@@ -71,12 +71,14 @@ class WatchDataLayerSyncHandler(
         return normalized
     }
 
-    suspend fun onTasksSnapshotReceived(rawJson: String): Int {
+    suspend fun onTasksSnapshotReceived(rawJson: String, sourceNodeId: String? = null): Int {
         val snapshot = runCatching { WearDataLayerCodec.decodeTasksSnapshot(rawJson) }.getOrNull()
             ?: return 0
 
+        // Only the requesting coordinator can validate a reply against the selected node and request.
+        if (snapshot.requestId != null) return 0
         runWithSyncLock {
-            if (snapshot.generatedAtEpochMs <= lastSnapshotEpochMs) return@runWithSyncLock
+            if (snapshot.generatedAtEpochMs <= (lastSnapshotByNode[sourceNodeId] ?: Long.MIN_VALUE)) return@runWithSyncLock
             val config = settingsRepository.getSyncConfig()
             if (config.mode == SyncMode.COMPANION_RELAY && snapshot.directories.isNotEmpty()) {
                 settingsRepository.saveDirectoriesFor(config, snapshot.directories)
@@ -130,14 +132,14 @@ class WatchDataLayerSyncHandler(
             }
 
             val grouped = snapshot.tasks.groupBy { it.collectionId.ifBlank { "local" } }
-            for (collectionId in grouped.keys + snapshot.completeCollectionIds) {
+            for (collectionId in grouped.keys) {
                 taskRepository.applyRemoteSyncResult(
                     collectionId = collectionId,
                     remoteTasks = grouped[collectionId].orEmpty(),
-                    deleteMissingSyncedTasks = collectionId in snapshot.completeCollectionIds,
+                    deleteMissingSyncedTasks = false,
                 )
             }
-            lastSnapshotEpochMs = snapshot.generatedAtEpochMs
+            lastSnapshotByNode[sourceNodeId] = snapshot.generatedAtEpochMs
         }
 
         val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()

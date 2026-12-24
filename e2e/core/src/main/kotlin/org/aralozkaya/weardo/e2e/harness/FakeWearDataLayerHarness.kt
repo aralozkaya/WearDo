@@ -133,6 +133,16 @@ class FakeWearDataLayerHarness {
 
     fun getLatestDataItem(path: String): ByteArray? = latestDataItems[path]?.copyOf()
 
+    fun replyToSyncRequests(snapshot: WearTasksSnapshotPayload) {
+        addMessageListener { packet ->
+            if (packet.path == WearDataLayerContract.PATH_SYNC_REQUEST) {
+                val request = WearDataLayerCodec.decodeSyncRequest(packet.payload.decodeToString())
+                val reply = snapshot.copy(requestId = request.requestId)
+                putDataItem(WearDataLayerContract.PATH_TASKS_SNAPSHOT, WearDataLayerCodec.encodeTasksSnapshot(reply).encodeToByteArray())
+            }
+        }
+    }
+
     fun addMessageListener(listener: (TransmittedPayload) -> Unit) {
         messageListeners += listener
     }
@@ -172,12 +182,14 @@ class FakeWearDataLayerHarness {
             tasks: List<TodoTask>,
             directories: List<CalDavDirectory>,
             completeCollectionIds: Set<String>,
+            requestId: String?,
         ): Boolean {
             val payload = WearTasksSnapshotPayload(
                 tasks = tasks,
                 directories = directories,
                 generatedAtEpochMs = System.currentTimeMillis(),
                 completeCollectionIds = completeCollectionIds,
+                requestId = requestId,
             )
             val json = WearDataLayerCodec.encodeTasksSnapshot(payload)
             putDataItem(WearDataLayerContract.PATH_TASKS_SNAPSHOT, json.toByteArray(StandardCharsets.UTF_8))

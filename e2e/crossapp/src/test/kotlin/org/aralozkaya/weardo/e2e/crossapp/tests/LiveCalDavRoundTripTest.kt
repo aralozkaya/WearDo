@@ -26,7 +26,6 @@ import org.aralozkaya.weardo.shared.model.TodoTask
 import org.aralozkaya.weardo.shared.sync.DefaultSyncCoordinator
 import org.aralozkaya.weardo.shared.sync.SyncOutcome
 import org.aralozkaya.weardo.shared.sync.SyncTrigger
-import org.aralozkaya.weardo.shared.sync.WearDataLayerContract
 import org.aralozkaya.weardo.shared.sync.WorkManagerSyncScheduler
 import org.junit.After
 import org.junit.Assume
@@ -197,7 +196,6 @@ class LiveCalDavRoundTripTest {
         suspend fun syncAndVerify(
             actorName: String,
             coordinator: DefaultSyncCoordinator,
-            expectOutboundRelay: Boolean,
             uid: String,
             expectedChecks: (serverTask: TodoTask, peerTask: TodoTask) -> Unit,
         ) {
@@ -208,11 +206,7 @@ class LiveCalDavRoundTripTest {
             dataLayer.addNode("watch-1", "Pixel Watch", watchAppInstalled = true)
             val pushOutcome = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
             assertWithMessage("$actorName push sync for $uid").that(pushOutcome).isInstanceOf(SyncOutcome.Success::class.java)
-            if (expectOutboundRelay) {
-                assertThat(dataLayer.sentPayloads.map { it.path }).containsExactly(WearDataLayerContract.PATH_TASKS_SNAPSHOT)
-            } else {
-                assertThat(dataLayer.sentPayloads).isEmpty()
-            }
+            assertThat(dataLayer.sentPayloads).isEmpty()
 
             val serverTask = calDavClient.fetchTasks(targetCollectionUrl, creds).tasks
                 .firstOrNull { it.uid == uid }
@@ -259,15 +253,14 @@ class LiveCalDavRoundTripTest {
             val storage = if (useWatchActor) watchStorage else phoneStorage
             val coordinator = if (useWatchActor) watchCoordinator else phoneCoordinator
             val actorName = if (useWatchActor) "Watch" else "Phone"
-            val expectRelay = !useWatchActor
 
             createdUids += uid
             val created = storage.taskRepository.upsertLocalTask(initialTask(uid))
-            syncAndVerify(actorName, coordinator, expectRelay, created.uid, verifyInitial)
+            syncAndVerify(actorName, coordinator, created.uid, verifyInitial)
 
             val latestLocal = storage.taskRepository.getTask(uid)!!
             storage.taskRepository.upsertLocalTask(editedTask(latestLocal))
-            syncAndVerify(actorName, coordinator, expectRelay, uid, verifyEdited)
+            syncAndVerify(actorName, coordinator, uid, verifyEdited)
 
             deleteAndVerifyAbsent(coordinator, storage, uid)
         }
@@ -334,14 +327,14 @@ class LiveCalDavRoundTripTest {
                         status = TaskStatus.NEEDS_ACTION,
                     ),
                 )
-                syncAndVerify("Phone", phoneCoordinator, true, uid) { srv, peer ->
+                syncAndVerify("Phone", phoneCoordinator, uid) { srv, peer ->
                     assertThat(srv.status).isEqualTo(TaskStatus.NEEDS_ACTION)
                     assertThat(peer.status).isEqualTo(TaskStatus.NEEDS_ACTION)
                 }
 
                 val stepInProcess = phoneStorage.taskRepository.getTask(uid)!!.copy(status = TaskStatus.IN_PROCESS)
                 phoneStorage.taskRepository.upsertLocalTask(stepInProcess)
-                syncAndVerify("Phone", phoneCoordinator, true, uid) { srv, peer ->
+                syncAndVerify("Phone", phoneCoordinator, uid) { srv, peer ->
                     assertThat(srv.status).isEqualTo(TaskStatus.IN_PROCESS)
                     assertThat(peer.status).isEqualTo(TaskStatus.IN_PROCESS)
                 }
@@ -352,7 +345,7 @@ class LiveCalDavRoundTripTest {
                     completedAt = completedInstant,
                 )
                 phoneStorage.taskRepository.upsertLocalTask(stepCompleted)
-                syncAndVerify("Phone", phoneCoordinator, true, uid) { srv, peer ->
+                syncAndVerify("Phone", phoneCoordinator, uid) { srv, peer ->
                     assertThat(srv.status).isEqualTo(TaskStatus.COMPLETED)
                     assertThat(srv.completedAt).isEqualTo(completedInstant)
                     assertThat(peer.status).isEqualTo(TaskStatus.COMPLETED)
@@ -365,7 +358,7 @@ class LiveCalDavRoundTripTest {
                     completedAt = null,
                 )
                 phoneStorage.taskRepository.upsertLocalTask(stepReopened)
-                syncAndVerify("Phone", phoneCoordinator, true, uid) { srv, peer ->
+                syncAndVerify("Phone", phoneCoordinator, uid) { srv, peer ->
                     assertThat(srv.status).isEqualTo(TaskStatus.NEEDS_ACTION)
                     assertThat(srv.completedAt).isNull()
                     assertThat(peer.status).isEqualTo(TaskStatus.NEEDS_ACTION)
@@ -547,14 +540,14 @@ class LiveCalDavRoundTripTest {
                         parentUid = p1Uid,
                     ),
                 )
-                syncAndVerify("Watch", watchCoordinator, false, childUid) { srv, peer ->
+                syncAndVerify("Watch", watchCoordinator, childUid) { srv, peer ->
                     assertThat(srv.parentUid).isEqualTo(p1Uid)
                     assertThat(peer.parentUid).isEqualTo(p1Uid)
                 }
 
                 val childEdit = watchStorage.taskRepository.getTask(childUid)!!.copy(parentUid = p2Uid)
                 watchStorage.taskRepository.upsertLocalTask(childEdit)
-                syncAndVerify("Watch", watchCoordinator, false, childUid) { srv, peer ->
+                syncAndVerify("Watch", watchCoordinator, childUid) { srv, peer ->
                     assertThat(srv.parentUid).isEqualTo(p2Uid)
                     assertThat(peer.parentUid).isEqualTo(p2Uid)
                 }
@@ -586,7 +579,7 @@ class LiveCalDavRoundTripTest {
                         reminders = listOf(rel1),
                     ),
                 )
-                syncAndVerify("Phone", phoneCoordinator, true, uid) { srv, peer ->
+                syncAndVerify("Phone", phoneCoordinator, uid) { srv, peer ->
                     assertThat(srv.reminders).hasSize(1)
                     assertThat(srv.reminders.single().offsetMinutes).isEqualTo(-15)
                     assertThat(srv.reminders.single().action).isEqualTo(ReminderAction.DISPLAY)
@@ -612,7 +605,7 @@ class LiveCalDavRoundTripTest {
                 )
                 val updated = phoneStorage.taskRepository.getTask(uid)!!.copy(reminders = listOf(rel2, abs2))
                 phoneStorage.taskRepository.upsertLocalTask(updated)
-                syncAndVerify("Phone", phoneCoordinator, true, uid) { srv, peer ->
+                syncAndVerify("Phone", phoneCoordinator, uid) { srv, peer ->
                     assertThat(srv.reminders).hasSize(2)
                     assertThat(srv.reminders.any { it.offsetMinutes == -30 && it.relation == ReminderRelation.END }).isTrue()
                     assertThat(srv.reminders.any { it.triggerAt == absTrigger }).isTrue()

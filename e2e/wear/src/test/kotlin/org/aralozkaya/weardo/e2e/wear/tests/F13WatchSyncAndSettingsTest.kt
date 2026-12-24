@@ -158,6 +158,7 @@ class F13WatchSyncAndSettingsTest {
         )
         val snapshotBytes = WearDataLayerCodec.encodeTasksSnapshot(snapshot).toByteArray(StandardCharsets.UTF_8)
         host.dataLayer.putDataItem(WearDataLayerContract.PATH_TASKS_SNAPSHOT, snapshotBytes)
+        host.dataLayer.replyToSyncRequests(snapshot)
 
         val outcome = host.container.syncCoordinator.syncNow(SyncTrigger.COMPANION_RELAY)
         assertThat(outcome).isInstanceOf(SyncOutcome.Success::class.java)

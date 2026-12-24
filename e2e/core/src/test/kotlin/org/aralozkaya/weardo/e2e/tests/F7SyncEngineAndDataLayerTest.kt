@@ -340,6 +340,7 @@ class F7SyncEngineAndDataLayerTest {
                 ),
             )
 
+            dataLayer.replyToSyncRequests(checkNotNull(dataLayerClient.readLatestTasksSnapshot("watch-1")))
             val watchCoordinator = newCoordinator(localStorage = watchStorage)
             val relayOutcome = watchCoordinator.syncNow(SyncTrigger.COMPANION_RELAY)
             assertThat(relayOutcome).isInstanceOf(SyncOutcome.Success::class.java)
@@ -762,7 +763,7 @@ class F7SyncEngineAndDataLayerTest {
     }
 
     @Test
-    fun r3_directCaldavNormalizesShortAndUnexpectedErrorsAndHonorsOutboundRelayFlag(): Unit = runBlocking {
+    fun r3_directCaldavNormalizesShortAndUnexpectedErrorsAndKeepsSnapshotsPrivate(): Unit = runBlocking {
         dataLayer.addNode("watch-1", "Pixel Watch", watchAppInstalled = true)
         val collectionPath = "/dav/calendars/alice/tasks-only/"
         val collectionUrl = configureDirectCalDav(collectionPath = collectionPath)
@@ -786,10 +787,10 @@ class F7SyncEngineAndDataLayerTest {
             .isInstanceOf(SyncOutcome.Success::class.java)
         assertThat(dataLayer.sentPayloads).isEmpty()
 
-        // Direct CalDAV publishes tasks without publishing the account configuration.
+        // Direct CalDAV keeps tasks and account configuration off the Data Layer.
         assertThat(newCoordinator().syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH))
             .isInstanceOf(SyncOutcome.Success::class.java)
-        assertThat(dataLayer.sentPayloads.map { it.path }).containsExactly(WearDataLayerContract.PATH_TASKS_SNAPSHOT)
+        assertThat(dataLayer.sentPayloads).isEmpty()
 
         // 3. Server HTTP 400 with fragmentary "ro" body -> full diagnostic failure reason
         storage.taskRepository.upsertLocalTask(
