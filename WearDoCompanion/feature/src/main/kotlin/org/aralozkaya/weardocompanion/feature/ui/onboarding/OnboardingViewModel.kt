@@ -49,6 +49,7 @@ data class OnboardingUiState(
     val isDiscovering: Boolean = false,
     val isCheckingDmfs: Boolean = false,
     val isSavingSync: Boolean = false,
+    val relayFallbackEnabled: Boolean = false,
     val isFinishing: Boolean = false,
     val canScheduleExactAlarms: Boolean = true,
     val watchInstallState: WatchInstallState = WatchInstallState.Idle,
@@ -90,6 +91,10 @@ class OnboardingViewModel(
         if (normalized == SyncMode.DAVX5_PROVIDER) {
             refreshDmfsStatus()
         }
+    }
+
+    fun updateRelayFallbackEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(relayFallbackEnabled = enabled) }
     }
 
     fun updateServerUrl(url: String) {
@@ -227,12 +232,15 @@ class OnboardingViewModel(
                     password = state.password,
                     selectedCollectionUrls = state.selectedCollectionUrls.toList().sorted(),
                     periodicIntervalMinutes = 30,
-                    relayFallbackEnabled = true,
+                    relayFallbackEnabled = state.mode.isCompanionBridgeOnly() && state.relayFallbackEnabled,
                 )
                 settingsRepository.updateSyncConfig { newConfig }
-                if (newConfig.mode == SyncMode.LOCAL_ONLY || newConfig.mode == SyncMode.DIRECT_CALDAV) {
-                    wearDataLayerClient.clearSyncConfig()
-                    wearDataLayerClient.clearTasksSnapshot()
+                if (!newConfig.relayFallbackEnabled) {
+                    val configCleared = wearDataLayerClient.clearSyncConfig()
+                    val tasksCleared = wearDataLayerClient.clearTasksSnapshot()
+                    if (!configCleared || !tasksCleared) {
+                        _uiState.update { it.copy(errorMessage = "Sharing is off. Could not confirm removal of previous watch data.") }
+                    }
                 }
                 if (newConfig.mode.isCompanionBridgeOnly()) {
                     runCatching { reminderScheduler.syncSchedules(emptyList()) }
@@ -241,7 +249,7 @@ class OnboardingViewModel(
                     syncCoordinator.cancelPeriodicSync()
                 } else {
                     syncCoordinator.schedulePeriodicSync(newConfig.periodicIntervalMinutes)
-                    if (newConfig.mode != SyncMode.DIRECT_CALDAV) {
+                    if (newConfig.relayFallbackEnabled) {
                         runCatching { wearDataLayerClient.pushSyncConfig(newConfig.copy(password = "")) }
                     }
                     when (val outcome = syncCoordinator.syncNow(SyncTrigger.CONFIG_PUSH)) {

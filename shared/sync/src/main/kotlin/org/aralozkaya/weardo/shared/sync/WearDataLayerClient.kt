@@ -30,7 +30,7 @@ data class WearSyncConfigPayload(
     val selectedCollectionUrls: List<String> = emptyList(),
     val periodicIntervalMinutes: Int = 30,
     val periodicSyncEnabled: Boolean = true,
-    val relayFallbackEnabled: Boolean = true,
+    val relayFallbackEnabled: Boolean = false,
     val pushedAtEpochMs: Long,
 ) {
     fun toSyncConfig(): SyncConfig = SyncConfig(

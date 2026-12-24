@@ -1436,6 +1436,45 @@ class DefaultSyncCoordinatorDirectCalDavTest {
         }
 
     @Test
+    fun inFlightReportCannotCommitAfterAccountReplacement() = runTest(testDispatcher) {
+        val server = serverRule.server
+        val collection = server.url("/dav/tasks/").toString()
+        settingsRepository.updateSyncConfig {
+            it.copy(mode = SyncMode.DIRECT_CALDAV, serverUrl = server.url("/dav/").toString(),
+                username = "alice", password = "secret", selectedCollectionUrls = listOf(collection))
+        }
+        val task = TodoTask("alice", "alice", collection, "Private")
+        taskRepository.applyRemoteSyncResult(collection, listOf(task))
+        val started = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val body = IcsCodec.exportTasks(listOf(task))
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                started.countDown()
+                check(resume.await(10, TimeUnit.SECONDS))
+                return MockResponse.Builder().code(207).body("""
+                    <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+                      <D:response><D:href>/dav/tasks/alice.ics</D:href><D:propstat>
+                        <D:prop><D:getetag>"a"</D:getetag><C:calendar-data><![CDATA[$body]]></C:calendar-data></D:prop>
+                        <D:status>HTTP/1.1 200 OK</D:status>
+                      </D:propstat></D:response>
+                    </D:multistatus>
+                """.trimIndent()).build()
+            }
+        }
+        val sync = async(Dispatchers.Default) { coordinator.syncNow(SyncTrigger.PERIODIC) }
+        try {
+            assertThat(started.await(5, TimeUnit.SECONDS)).isTrue()
+            settingsRepository.updateSyncConfig { it.copy(username = "bob") }
+            assertThat(taskRepository.getTask(task.id)).isNull()
+        } finally {
+            resume.countDown()
+        }
+        assertThat(sync.await()).isInstanceOf(SyncOutcome.Failure::class.java)
+        assertThat(taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()).isEmpty()
+    }
+
+    @Test
     fun pendingEditCannotBeAcceptedAsConflictOrSentUnderAnotherAccount() = runTest(testDispatcher) {
         val server = serverRule.server
         val collection = server.url("/dav/alice/tasks/").toString()

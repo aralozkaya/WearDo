@@ -1,5 +1,6 @@
 package org.aralozkaya.weardo.shared.sync
 
+import android.content.ContentProviderOperation
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
@@ -134,6 +135,7 @@ enum class DmfsDeleteResult {
 
 interface DmfsTasksBridge {
     suspend fun checkAvailability(): DmfsAvailability
+    suspend fun restoreReopenedAlarms(task: TodoTask, reminders: List<TaskReminder>) {}
     suspend fun fetchAllTasks(): DmfsFetchResult
     suspend fun upsertTask(task: TodoTask): String?
     suspend fun upsertTaskWithCollection(task: TodoTask): DmfsUpsertResult? {
@@ -339,24 +341,19 @@ class ContentResolverDmfsTasksBridge(
             // Do not write LAST_MODIFIED: OpenTasks rejects last_modified from non-sync-adapter callers.
         }
 
-        val rowId = if (existingRowId != null) {
-            val itemUri = ContentUris.withAppendedId(DmfsTasksContract.TASKS_URI, existingRowId)
-            val updatedRows = resolver.update(itemUri, values, null, null)
-            if (updatedRows > 0) {
-                existingRowId
-            } else {
-                // Row disappeared between lookup and update -> insert fresh row instead of acknowledging a no-op.
-                val insertedUri = resolver.insert(DmfsTasksContract.TASKS_URI, values)
-                    ?: throw IllegalStateException("DMFS update matched 0 rows and fallback insert returned null for ${task.uid}.")
-                runCatching { ContentUris.parseId(insertedUri) }.getOrNull()
-                    ?: throw IllegalStateException("DMFS fallback insert returned invalid URI $insertedUri for ${task.uid}.")
-            }
+        // Submit the parent and its owned children together. A vanished parent fails the batch
+        // and is rediscovered on retry rather than leaving orphaned children.
+        val operations = arrayListOf<ContentProviderOperation>()
+        if (existingRowId == null) {
+            operations += ContentProviderOperation.newInsert(DmfsTasksContract.TASKS_URI).withValues(values).build()
         } else {
-            val insertedUri = resolver.insert(DmfsTasksContract.TASKS_URI, values) ?: return@withContext null
-            runCatching { ContentUris.parseId(insertedUri) }.getOrNull() ?: return@withContext null
+            val itemUri = ContentUris.withAppendedId(DmfsTasksContract.TASKS_URI, existingRowId)
+            operations += ContentProviderOperation.newUpdate(itemUri).withValues(values).withExpectedCount(1).build()
+            operations.deleteRelatedPropertiesAndAlarms(existingRowId)
         }
-
-        replaceTaskPropertiesAndAlarms(rowId, task)
+        operations.insertTaskPropertiesAndAlarms(existingRowId, task)
+        val results = resolver.applyBatch(DmfsTasksContract.AUTHORITY, operations)
+        val rowId = existingRowId ?: ContentUris.parseId(checkNotNull(results.first().uri))
         if (absoluteTimes.isNotEmpty()) {
             val stored = mutableSetOf<Long>()
             queryAlarms().use { cursor ->
@@ -553,35 +550,62 @@ class ContentResolverDmfsTasksBridge(
         return null
     }
 
-    private fun replaceTaskPropertiesAndAlarms(taskRowId: Long, task: TodoTask) {
-        deleteRelatedPropertiesAndAlarms(taskRowId)
+    override suspend fun restoreReopenedAlarms(task: TodoTask, reminders: List<TaskReminder>) {
+        withContext(ioDispatcher) {
+            val listId = checkNotNull(resolveTargetListId(task.collectionId))
+            val rowId = checkNotNull(findTaskRowIdByUid(task.uid, listId))
+            check(task.remoteHref == ContentUris.withAppendedId(DmfsTasksContract.TASKS_URI, rowId).toString())
+            val operations = arrayListOf<ContentProviderOperation>()
+            for (reminder in reminders) {
+                val instant = ReminderTriggerCalculator.computeTriggerInstant(task, reminder) ?: continue
+                operations.addAlarm(rowId, task, reminder, instant)
+            }
+            if (operations.isNotEmpty()) resolver.applyBatch(DmfsTasksContract.AUTHORITY, operations)
+        }
+    }
+
+    private fun MutableList<ContentProviderOperation>.insertChild(
+        uri: Uri, taskColumn: String, rowId: Long?, values: ContentValues,
+    ) {
+        val insert = ContentProviderOperation.newInsert(uri).withValues(values)
+        if (rowId == null) insert.withValueBackReference(taskColumn, 0) else insert.withValue(taskColumn, rowId)
+        add(insert.build())
+    }
+
+    private fun MutableList<ContentProviderOperation>.addAlarm(
+        rowId: Long?, task: TodoTask, reminder: TaskReminder, absolute: Instant,
+    ) {
+        insertChild(DmfsTasksContract.ALARMS_URI, DmfsTasksContract.Alarms.TASK_ID, rowId, ContentValues().apply {
+            put(DmfsTasksContract.Alarms.ALARM_TIME, absolute.toEpochMilli())
+            put(DmfsTasksContract.Alarms.DESCRIPTION, reminder.description ?: task.summary)
+            put(DmfsTasksContract.Alarms.ACTION, alarmActionToDmfs(reminder.action))
+        })
+    }
+
+    private fun MutableList<ContentProviderOperation>.insertTaskPropertiesAndAlarms(taskRowId: Long?, task: TodoTask) {
+        fun addProperty(values: ContentValues) =
+            insertChild(DmfsTasksContract.PROPERTIES_URI, DmfsTasksContract.Properties.TASK_ID, taskRowId, values)
+
         for (category in TaskValidation.sanitizeCategories(task.categories)) {
             val values = ContentValues().apply {
-                put(DmfsTasksContract.Properties.TASK_ID, taskRowId)
                 put(DmfsTasksContract.Properties.MIMETYPE, DmfsTasksContract.Properties.MIMETYPE_CATEGORY)
                 put(DmfsTasksContract.Properties.DATA1, category)
             }
-            checkNotNull(resolver.insert(DmfsTasksContract.PROPERTIES_URI, values)) {
-                "Failed inserting category property '$category' for DMFS task $taskRowId."
-            }
+            addProperty(values)
         }
         val parentUid = TaskValidation.sanitizeParentUid(task.uid, task.parentUid)
         if (parentUid != null) {
             val values = ContentValues().apply {
-                put(DmfsTasksContract.Properties.TASK_ID, taskRowId)
                 put(DmfsTasksContract.Properties.MIMETYPE, DmfsTasksContract.Properties.MIMETYPE_RELATION)
                 put(DmfsTasksContract.Properties.DATA2, "PARENT")
                 put(DmfsTasksContract.Properties.DATA3, parentUid)
             }
-            checkNotNull(resolver.insert(DmfsTasksContract.PROPERTIES_URI, values)) {
-                "Failed inserting parent relation property for DMFS task $taskRowId."
-            }
+            addProperty(values)
         }
         for (reminder in task.reminders) {
             val actionInt = alarmActionToDmfs(reminder.action)
             if (reminder.triggerAt == null) {
                 val propValues = ContentValues().apply {
-                    put(DmfsTasksContract.Properties.TASK_ID, taskRowId)
                     put(DmfsTasksContract.Properties.MIMETYPE, DmfsTasksContract.Properties.MIMETYPE_ALARM)
                     put(DmfsTasksContract.Properties.DATA0, reminder.offsetMinutes)
                     put(
@@ -595,29 +619,17 @@ class ContentResolverDmfsTasksBridge(
                     put(DmfsTasksContract.Properties.DATA2, reminder.description ?: task.summary)
                     put(DmfsTasksContract.Properties.DATA3, actionInt)
                 }
-                checkNotNull(resolver.insert(DmfsTasksContract.PROPERTIES_URI, propValues)) {
-                    "Failed inserting alarm property for DMFS task $taskRowId."
-                }
+                addProperty(propValues)
             }
 
             val absolute = ReminderTriggerCalculator.computeTriggerInstant(task, reminder)
-            if (absolute != null) {
-                val alarmValues = ContentValues().apply {
-                    put(DmfsTasksContract.Alarms.TASK_ID, taskRowId)
-                    put(DmfsTasksContract.Alarms.ALARM_TIME, absolute.toEpochMilli())
-                    put(DmfsTasksContract.Alarms.DESCRIPTION, reminder.description ?: task.summary)
-                    put(DmfsTasksContract.Alarms.ACTION, actionInt)
-                }
-                checkNotNull(resolver.insert(DmfsTasksContract.ALARMS_URI, alarmValues)) {
-                    "Failed inserting alarm row for DMFS task $taskRowId."
-                }
-            }
+            if (absolute != null) addAlarm(taskRowId, task, reminder, absolute)
         }
     }
 
-    private fun deleteRelatedPropertiesAndAlarms(taskRowId: Long) {
+    private fun MutableList<ContentProviderOperation>.deleteRelatedPropertiesAndAlarms(taskRowId: Long) {
         val propIds = mutableListOf<Long>()
-        resolver.query(DmfsTasksContract.PROPERTIES_URI, null, null, null, null)?.use { cursor ->
+        checkNotNull(resolver.query(DmfsTasksContract.PROPERTIES_URI, null, null, null, null)).use { cursor ->
             while (cursor.moveToNext()) {
                 val mimetype = cursor.getStringOrNull(DmfsTasksContract.Properties.MIMETYPE)
                 if (cursor.getLongOrNull(DmfsTasksContract.Properties.TASK_ID) != taskRowId ||
@@ -639,14 +651,12 @@ class ContentResolverDmfsTasksBridge(
             }
         }
         for (id in propIds) {
-            resolver.delete(ContentUris.withAppendedId(DmfsTasksContract.PROPERTIES_URI, id), null, null)
+            add(ContentProviderOperation.newDelete(ContentUris.withAppendedId(DmfsTasksContract.PROPERTIES_URI, id)).build())
         }
         // Delete alarm rows by selection because OpenTasks 1.4.2 does not support query() on /alarms.
-        resolver.delete(
-            DmfsTasksContract.ALARMS_URI,
-            "${DmfsTasksContract.Alarms.TASK_ID} = ?",
-            arrayOf(taskRowId.toString()),
-        )
+        add(ContentProviderOperation.newDelete(DmfsTasksContract.ALARMS_URI)
+            .withSelection("${DmfsTasksContract.Alarms.TASK_ID} = ?", arrayOf(taskRowId.toString()))
+            .build())
     }
 
     private data class RawDmfsTaskRow(
