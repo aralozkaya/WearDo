@@ -46,6 +46,7 @@ data class TaskEntity(
     val dtStamp: Instant? = null,
     val recurrenceId: String = "",
     val temporalMetadata: Map<String, String> = emptyMap(),
+    @androidx.room.ColumnInfo(defaultValue = "0") val pendingAlarmRestore: Boolean = false,
 )
 
 @Entity(

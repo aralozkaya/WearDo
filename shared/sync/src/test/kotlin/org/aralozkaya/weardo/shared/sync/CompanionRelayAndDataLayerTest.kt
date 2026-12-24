@@ -786,7 +786,7 @@ class CompanionRelayAndDataLayerTest {
                     listOf(WearNodeInfo("phone-1", "Pixel 9", isNearby = true))
                 override suspend fun pushSyncConfig(config: SyncConfig): Boolean = true
                 override suspend fun readLatestSyncConfig(): SyncConfig? = null
-                override suspend fun publishTasksSnapshot(tasks: List<TodoTask>, directories: List<CalDavDirectory>, completeCollectionIds: Set<String>, requestId: String?): Boolean = true
+                override suspend fun publishTasksSnapshot(tasks: List<TodoTask>, directories: List<CalDavDirectory>, completeCollectionIds: Set<String>, requestId: String?, fullDavx5Inventory: Boolean): Boolean = true
                 private var echoedId: String? = null
                 override suspend fun readLatestTasksSnapshot(nodeId: String) = snapshot.copy(requestId = echoedId)
                 override suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int {
@@ -879,7 +879,7 @@ class CompanionRelayAndDataLayerTest {
                     listOf(WearNodeInfo("phone-1", "Pixel 9", isNearby = true))
                 override suspend fun pushSyncConfig(config: SyncConfig): Boolean = true
                 override suspend fun readLatestSyncConfig(): SyncConfig? = null
-                override suspend fun publishTasksSnapshot(tasks: List<TodoTask>, directories: List<CalDavDirectory>, completeCollectionIds: Set<String>, requestId: String?): Boolean = true
+                override suspend fun publishTasksSnapshot(tasks: List<TodoTask>, directories: List<CalDavDirectory>, completeCollectionIds: Set<String>, requestId: String?, fullDavx5Inventory: Boolean): Boolean = true
                 private var echoedId: String? = null
                 override suspend fun readLatestTasksSnapshot(nodeId: String) = snapshot.copy(requestId = echoedId)
                 override suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int {
@@ -937,7 +937,7 @@ class CompanionRelayAndDataLayerTest {
             assertThat(taskRepository.getTask("w-relay-stale")?.collectionId).isEqualTo("local")
             assertThat(taskRepository.getPendingOperations().single().operation).isEqualTo(MutationOperation.DELETE)
 
-            // Only a complete response covering the original destination can confirm deletion.
+            // Partial coverage does not settle an unassigned delete. A full DAVx5 response and receipt do.
             gatedDataLayer.snapshot = WearTasksSnapshotPayload(
                 tasks = emptyList(),
                 directories = listOf(remoteDir),
@@ -946,7 +946,7 @@ class CompanionRelayAndDataLayerTest {
             )
             coordinator.syncNow(SyncTrigger.COMPANION_RELAY)
             assertThat(taskRepository.getTask("w-relay-stale")?.syncState).isEqualTo(SyncState.PENDING_DELETE)
-            gatedDataLayer.snapshot = gatedDataLayer.snapshot.copy(completeCollectionIds = setOf("local"))
+            gatedDataLayer.snapshot = gatedDataLayer.snapshot.copy(fullDavx5Inventory = true)
             coordinator.syncNow(SyncTrigger.COMPANION_RELAY)
             assertThat(taskRepository.getTask("w-relay-stale")).isNull()
             assertThat(taskRepository.getPendingOperations()).isEmpty()
@@ -1206,8 +1206,9 @@ class CompanionRelayAndDataLayerTest {
         var respond = true
         override suspend fun publishTasksSnapshot(
             tasks: List<TodoTask>, directories: List<CalDavDirectory>, completeCollectionIds: Set<String>, requestId: String?,
+            fullDavx5Inventory: Boolean,
         ): Boolean {
-            snapshot = WearTasksSnapshotPayload(tasks, directories, System.currentTimeMillis(), completeCollectionIds, requestId)
+            snapshot = WearTasksSnapshotPayload(tasks, directories, System.currentTimeMillis(), completeCollectionIds, requestId, fullDavx5Inventory)
             return true
         }
         override suspend fun readLatestTasksSnapshot(nodeId: String): WearTasksSnapshotPayload? {
