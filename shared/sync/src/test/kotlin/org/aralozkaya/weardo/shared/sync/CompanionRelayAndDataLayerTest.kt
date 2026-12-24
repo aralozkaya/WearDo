@@ -1095,6 +1095,28 @@ class CompanionRelayAndDataLayerTest {
         }
 
     @Test
+    fun localConflictWithBothLocalAndRemoteMatchesRemainsUnresolved() = runTest(testDispatcher) {
+        val task = TodoTask("draft", "dup", "local", "Draft")
+        taskRepository.upsertLocalTask(task)
+        taskRepository.markMutationConflict(task.id, "Collision")
+        settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.COMPANION_RELAY) }
+        val layer = FakeWearDataLayerClient(
+            listOf(WearNodeInfo("phone", "Phone", true)),
+            WearTasksSnapshotPayload(
+                listOf(task, task.copy(id = "other", collectionId = "dmfs:1")),
+                generatedAtEpochMs = System.currentTimeMillis() + 1000,
+            ),
+        )
+        val coordinator = DefaultSyncCoordinator(
+            taskRepository, settingsRepository, CalDavClient(ioDispatcher = testDispatcher),
+            wearDataLayerClient = layer, ioDispatcher = testDispatcher,
+        )
+        assertThat(coordinator.resolveConflictAcceptServer(task.id)).isInstanceOf(SyncOutcome.Failure::class.java)
+        assertThat(taskRepository.getTask(task.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+        assertThat(taskRepository.getPendingOperations()).hasSize(1)
+    }
+
+    @Test
     fun relayRejectsMultiplePeersBeforeDeliveryAndWaitsForDelayedDeleteConfirmation() = runTest(testDispatcher) {
         val task = TodoTask(id = "delayed", uid = "delayed", collectionId = "dmfs:1", summary = "Delete")
         taskRepository.applyRemoteSyncResult(task.collectionId, listOf(task))
