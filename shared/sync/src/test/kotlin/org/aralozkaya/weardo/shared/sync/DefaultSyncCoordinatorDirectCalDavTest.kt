@@ -1663,7 +1663,7 @@ class DefaultSyncCoordinatorDirectCalDavTest {
         }
 
     @Test
-    fun directCalDav_enableOutboundRelayFalse_suppressesDataLayerRelay_whileTruePublishes() =
+    fun directCalDav_neverAutomaticallyPublishesToDataLayer() =
         runTest(testDispatcher) {
             val server = serverRule.server
             val colUrl = server.url("/dav/calendars/alice/tasks/").toString()
@@ -1693,7 +1693,7 @@ class DefaultSyncCoordinatorDirectCalDavTest {
                     return true
                 }
                 override suspend fun readLatestSyncConfig(): SyncConfig? = null
-                override suspend fun publishTasksSnapshot(tasks: List<TodoTask>, directories: List<CalDavDirectory>, completeCollectionIds: Set<String>): Boolean {
+                override suspend fun publishTasksSnapshot(tasks: List<TodoTask>, directories: List<CalDavDirectory>, completeCollectionIds: Set<String>, requestId: String?): Boolean {
                     publishedSnapshots++
                     return true
                 }
@@ -1730,7 +1730,7 @@ class DefaultSyncCoordinatorDirectCalDavTest {
             assertThat(phoneOutcome).isInstanceOf(SyncOutcome.Success::class.java)
             assertThat(pushedConfigs).isEqualTo(0)
             assertThat(clearedConfigs).isEqualTo(2)
-            assertThat(publishedSnapshots).isEqualTo(1)
+            assertThat(publishedSnapshots).isEqualTo(0)
         }
 
     @Test

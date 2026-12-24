@@ -65,6 +65,7 @@ data class WearSyncRequestPayload(
     val trigger: SyncTrigger,
     val requestedAtEpochMs: Long,
     val collectionUrl: String? = null,
+    val requestId: String? = null,
 )
 
 @Serializable
@@ -74,6 +75,7 @@ data class WearTasksSnapshotPayload(
     val generatedAtEpochMs: Long,
     // Legacy snapshots do not establish which collections are complete.
     val completeCollectionIds: Set<String> = emptySet(),
+    val requestId: String? = null,
 )
 
 @Serializable
@@ -99,7 +101,11 @@ interface WearDataLayerClient {
     suspend fun pushSyncConfig(config: SyncConfig): Boolean
     suspend fun clearSyncConfig(): Boolean = true
     suspend fun readLatestSyncConfig(): SyncConfig?
-    suspend fun publishTasksSnapshot(tasks: List<TodoTask>, directories: List<CalDavDirectory>, completeCollectionIds: Set<String>): Boolean
+    suspend fun clearTasksSnapshot(): Boolean = true
+    suspend fun publishTasksSnapshot(
+        tasks: List<TodoTask>, directories: List<CalDavDirectory>, completeCollectionIds: Set<String>,
+        requestId: String? = null,
+    ): Boolean
     suspend fun readLatestTasksSnapshot(nodeId: String): WearTasksSnapshotPayload?
     suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int
     /** A DELETE succeeds only after the selected peer confirms processing this exact mutation. */
@@ -161,11 +167,15 @@ class PlayServicesWearDataLayerClient(
         }
     }
 
-    override suspend fun clearSyncConfig(): Boolean = withContext(ioDispatcher) {
+    override suspend fun clearSyncConfig(): Boolean = clearLocalItem(WearDataLayerContract.PATH_SYNC_CONFIG)
+
+    override suspend fun clearTasksSnapshot(): Boolean = clearLocalItem(WearDataLayerContract.PATH_TASKS_SNAPSHOT)
+
+    private suspend fun clearLocalItem(path: String): Boolean = withContext(ioDispatcher) {
         runSafeDataLayer(defaultValue = false) {
             val localId = Wearable.getNodeClient(appContext).localNode.await().id
             Wearable.getDataClient(appContext)
-                .deleteDataItems(Uri.parse("wear://$localId${WearDataLayerContract.PATH_SYNC_CONFIG}"))
+                .deleteDataItems(Uri.parse("wear://$localId$path"))
                 .await()
             true
         }
@@ -182,6 +192,7 @@ class PlayServicesWearDataLayerClient(
         tasks: List<TodoTask>,
         directories: List<CalDavDirectory>,
         completeCollectionIds: Set<String>,
+        requestId: String?,
     ): Boolean = withContext(ioDispatcher) {
         runSafeDataLayer(defaultValue = false) {
             val now = System.currentTimeMillis()
@@ -190,6 +201,7 @@ class PlayServicesWearDataLayerClient(
                 directories = directories,
                 generatedAtEpochMs = now,
                 completeCollectionIds = completeCollectionIds,
+                requestId = requestId,
             )
             val jsonString = WearDataLayerCodec.encodeTasksSnapshot(payload)
             putJsonDataItem(WearDataLayerContract.PATH_TASKS_SNAPSHOT, jsonString, now)

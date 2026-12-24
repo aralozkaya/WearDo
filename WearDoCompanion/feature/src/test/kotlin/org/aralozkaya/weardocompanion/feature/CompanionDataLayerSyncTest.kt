@@ -273,13 +273,15 @@ class CompanionDataLayerSyncTest {
                 WearSyncRequestPayload(
                     trigger = SyncTrigger.COMPANION_RELAY,
                     requestedAtEpochMs = fixedNow.toEpochMilli(),
+                    requestId = "watch-request",
                 ),
             ),
         )
         assertThat(outcome).isInstanceOf(SyncOutcome.Success::class.java)
         val published = container.fakeWearDataLayerClient.publishedSnapshots.lastOrNull()
         assertThat(published).isNotNull()
-        assertThat(published!!.completeCollectionIds).containsExactly("local")
+        assertThat(published!!.requestId).isEqualTo("watch-request")
+        assertThat(published.completeCollectionIds).containsExactly("local")
         assertThat(published.tasks.map { it.summary }).containsExactly("Offline Phone Task")
     }
 

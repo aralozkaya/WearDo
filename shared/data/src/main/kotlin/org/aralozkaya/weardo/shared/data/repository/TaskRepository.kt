@@ -7,8 +7,6 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -100,7 +98,7 @@ class RoomTaskRepository(
 
     private val taskDao = database.taskDao()
     private val outboxDao = database.pendingMutationDao()
-    private val writeMutex = Mutex()
+    private val accountWrites = AccountWrites.forDao(database.directoryDao())
     private val json = Json { ignoreUnknownKeys = true }
 
     override fun observeTasks(filter: TaskFilter): Flow<List<TodoTask>> =
@@ -143,7 +141,7 @@ class RoomTaskRepository(
     }
 
     override suspend fun upsertLocalTask(task: TodoTask): TodoTask = withContext(ioDispatcher) {
-        writeMutex.withLock {
+        accountWrites.write {
             database.withTransaction {
                 upsertLocalTaskInTransaction(task)
             }
@@ -151,7 +149,7 @@ class RoomTaskRepository(
     }
 
     override suspend fun toggleComplete(id: String): TodoTask? = withContext(ioDispatcher) {
-        writeMutex.withLock {
+        accountWrites.write {
             database.withTransaction {
                 val existing = taskDao.getTaskById(id) ?: return@withTransaction null
                 val hasDeleteTombstone = existing.task.syncState == SyncState.PENDING_DELETE ||
@@ -167,7 +165,7 @@ class RoomTaskRepository(
 
     override suspend fun deleteLocalTask(id: String) = withContext(ioDispatcher) {
         val now = clockNow()
-        writeMutex.withLock {
+        accountWrites.write {
             database.withTransaction {
                 val existing = taskDao.getTaskById(id) ?: return@withTransaction
                 val mutations = outboxDao.getForTask(id)
@@ -206,7 +204,7 @@ class RoomTaskRepository(
     override suspend fun importTasks(tasks: List<TodoTask>, collectionId: String): Int =
         withContext(ioDispatcher) {
             var count = 0
-            writeMutex.withLock {
+            accountWrites.write {
                 database.withTransaction {
                     for (task in tasks) {
                         val prepared = task.copy(
@@ -382,7 +380,7 @@ class RoomTaskRepository(
         expectedOperation: MutationOperation?,
     ) = withContext(ioDispatcher) {
         val now = clockNow()
-        writeMutex.withLock {
+        accountWrites.write {
             database.withTransaction {
                 val existing = taskDao.getTaskById(taskId)
                 if (existing == null) {
@@ -581,7 +579,7 @@ class RoomTaskRepository(
     override suspend fun markMutationConflict(taskId: String, errorMessage: String?) =
         withContext(ioDispatcher) {
             val now = clockNow()
-            writeMutex.withLock {
+            accountWrites.write {
                 database.withTransaction {
                     val existing = taskDao.getTaskById(taskId) ?: return@withTransaction
                     taskDao.updateSyncMetadata(
@@ -603,7 +601,7 @@ class RoomTaskRepository(
 
     override suspend fun ensurePendingDeleteTombstone(task: TodoTask) = withContext(ioDispatcher) {
         val now = clockNow()
-        writeMutex.withLock {
+        accountWrites.write {
             database.withTransaction {
                 if (taskDao.getTaskById(task.id) != null) {
                     return@withTransaction
@@ -701,7 +699,7 @@ class RoomTaskRepository(
             return@withContext
         }
         val now = clockNow()
-        writeMutex.withLock {
+        accountWrites.write {
             database.withTransaction {
                 val existing = taskDao.getTaskById(taskId) ?: return@withTransaction
                 if (existing.task.collectionId != "local") {
@@ -772,7 +770,7 @@ class RoomTaskRepository(
         collectionId: String,
         remoteTask: TodoTask?,
     ): Boolean = withContext(ioDispatcher) {
-        writeMutex.withLock {
+        accountWrites.write {
             database.withTransaction {
                 val existing = taskDao.getTaskById(taskId) ?: return@withTransaction false
                 val currentMutations = outboxDao.getForTask(taskId)
@@ -832,7 +830,7 @@ class RoomTaskRepository(
         remoteTasks: List<TodoTask>,
         deleteMissingSyncedTasks: Boolean,
     ) = withContext(ioDispatcher) {
-        writeMutex.withLock {
+        accountWrites.write {
             database.withTransaction {
             val existingLocal = taskDao.getAllTasksForCollection(collectionId)
             val localByKey = existingLocal.associateBy { it.task.uid to it.task.recurrenceId }

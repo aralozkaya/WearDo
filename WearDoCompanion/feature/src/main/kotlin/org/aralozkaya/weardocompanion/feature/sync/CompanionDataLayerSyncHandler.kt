@@ -10,7 +10,6 @@ import org.aralozkaya.weardo.shared.model.TaskFilter
 import org.aralozkaya.weardo.shared.model.isCompanionBridgeOnly
 import org.aralozkaya.weardo.shared.sync.SyncCoordinator
 import org.aralozkaya.weardo.shared.sync.SyncOutcome
-import org.aralozkaya.weardo.shared.sync.SyncTrigger
 import org.aralozkaya.weardo.shared.sync.WearDataLayerCodec
 import org.aralozkaya.weardocompanion.feature.alerts.ReminderScheduler
 
@@ -95,11 +94,11 @@ class CompanionDataLayerSyncHandler(
     }
 
     suspend fun onSyncRequestReceived(rawJson: String): SyncOutcome? {
-        runCatching { WearDataLayerCodec.decodeSyncRequest(rawJson) }.getOrNull()
+        val request = runCatching { WearDataLayerCodec.decodeSyncRequest(rawJson) }.getOrNull()
             ?: return null
 
         return relayMutex.withLock {
-            val outcome = syncCoordinator.syncNow(SyncTrigger.COMPANION_RELAY)
+            val outcome = syncCoordinator.syncRelayRequest(request)
             val config = settingsRepository.getSyncConfig()
             if (outcome is SyncOutcome.Success || outcome is SyncOutcome.PartialConflict) {
                 if (config.mode.isCompanionBridgeOnly()) {
