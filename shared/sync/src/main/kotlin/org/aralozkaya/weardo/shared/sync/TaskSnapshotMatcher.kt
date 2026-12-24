@@ -23,7 +23,8 @@ object TaskSnapshotMatcher {
             remoteTask.dtStart.truncateToSeconds() == localOrPayload.dtStart.truncateToSeconds() &&
             remoteTask.completedAt.truncateToSeconds() == localOrPayload.completedAt.truncateToSeconds() &&
             remoteTask.percentComplete == localOrPayload.percentComplete &&
-            remoteTask.categories == localOrPayload.categories &&
+            // Providers may retain unchanged category rows and append new ones in a different order.
+            remoteTask.categories.toSet() == localOrPayload.categories.toSet() &&
             remoteTask.recurrenceRule == localOrPayload.recurrenceRule &&
             remoteTask.exDates.map { it.truncatedTo(ChronoUnit.SECONDS) } ==
             localOrPayload.exDates.map { it.truncatedTo(ChronoUnit.SECONDS) } &&
