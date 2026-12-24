@@ -293,7 +293,9 @@ class ContentResolverDmfsTasksBridge(
         upsertTaskWithCollection(task)?.rowId
 
     override suspend fun upsertTaskWithCollection(task: TodoTask): DmfsUpsertResult? = withContext(ioDispatcher) {
-        val absoluteTimes = task.reminders.mapNotNull { it.triggerAt?.toEpochMilli() }
+        val absoluteTimes = if (ReminderTriggerCalculator.isTaskEligibleForReminders(task)) {
+            task.reminders.mapNotNull { it.triggerAt?.toEpochMilli() }
+        } else emptyList()
         if (absoluteTimes.isNotEmpty()) {
             // Do not commit an unreadable absolute reminder or replace existing provider rows.
             queryAlarms().use { it.count }

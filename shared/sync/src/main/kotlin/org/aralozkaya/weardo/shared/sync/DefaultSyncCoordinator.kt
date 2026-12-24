@@ -50,15 +50,20 @@ class DefaultSyncCoordinator(
 ) : SyncCoordinator {
 
     private val syncMutex = Mutex()
-    private var lastAppliedRelaySnapshotEpochMs: Long = Long.MIN_VALUE
 
     override suspend fun <T> withSyncLock(block: suspend () -> T): T = syncMutex.withLock {
         block()
     }
 
-    override suspend fun syncNow(trigger: SyncTrigger): SyncOutcome = withContext(ioDispatcher) {
+    override suspend fun syncNow(trigger: SyncTrigger): SyncOutcome =
+        runSync(trigger, null)
+
+    override suspend fun syncRelayRequest(request: WearSyncRequestPayload): SyncOutcome =
+        runSync(SyncTrigger.COMPANION_RELAY, request.requestId)
+
+    private suspend fun runSync(trigger: SyncTrigger, requestId: String?): SyncOutcome = withContext(ioDispatcher) {
         val outcome = syncMutex.withLock {
-            syncNowInternal(trigger)
+            syncNowInternal(trigger, requestId)
         }
         invokePostSyncHook(trigger, outcome)
         outcome
@@ -75,7 +80,7 @@ class DefaultSyncCoordinator(
         }
     }
 
-    private suspend fun syncNowInternal(trigger: SyncTrigger): SyncOutcome {
+    private suspend fun syncNowInternal(trigger: SyncTrigger, requestId: String? = null): SyncOutcome {
         return try {
             val config = settingsRepository.getSyncConfig()
             if (!enableOutboundRelay || !config.relayFallbackEnabled ||
@@ -85,12 +90,12 @@ class DefaultSyncCoordinator(
             }
             when (config.mode) {
                 SyncMode.LOCAL_ONLY -> {
-                    if (trigger == SyncTrigger.COMPANION_RELAY) bestEffortRelaySnapshotAndConfig(config, setOf("local"))
+                    if (trigger == SyncTrigger.COMPANION_RELAY) bestEffortRelaySnapshotAndConfig(config, setOf("local"), requestId)
                     SyncOutcome.Success(syncedCollections = 0, pulledTasks = 0, pushedMutations = 0)
                 }
                 SyncMode.DIRECT_CALDAV -> syncDirectCalDav(config)
                 SyncMode.DAVX5_PROVIDER,
-                SyncMode.DAVX5_RELAY -> syncDavx5Provider(config)
+                SyncMode.DAVX5_RELAY -> syncDavx5Provider(config, requestId)
                 SyncMode.COMPANION_RELAY -> syncViaCompanionRelay(trigger)
             }
         } catch (ce: CancellationException) {
@@ -402,7 +407,6 @@ class DefaultSyncCoordinator(
             }
         }
 
-        bestEffortRelaySnapshotAndConfig(config, targetCollections.toSet() + collectionUrl)
         val syncedCollectionCount = (targetCollections + collectionUrl).distinct().size
         return SyncOutcome.Success(
             syncedCollections = syncedCollectionCount,
@@ -436,12 +440,15 @@ class DefaultSyncCoordinator(
             .map { it.seqId }
             .toSet()
         val fetched = try {
-            fetchProviderTasks(bridge)
+            bridge.fetchAllTasks()
         } catch (_: SecurityException) {
             return SyncOutcome.Failure(
                 reason = "Permission denied reading from org.dmfs.tasks provider.",
                 retryable = false,
             )
+        }
+        if (!fetched.alarmsReadable) {
+            return SyncOutcome.Failure("Could not verify provider reminders.", retryable = true)
         }
 
         if (task.collectionId != "local" && task.collectionId !in fetched.tasksByCollectionId) {
@@ -534,8 +541,7 @@ class DefaultSyncCoordinator(
             .filter { it.taskId == task.id }
             .map { it.seqId }
             .toSet()
-        val syncRequestedAtMs = System.currentTimeMillis()
-        val snapshot = dataLayer.requestSnapshot(peer.id, SyncTrigger.MANUAL_PULL_TO_REFRESH, syncRequestedAtMs)
+        val snapshot = dataLayer.requestSnapshot(peer.id, SyncTrigger.MANUAL_PULL_TO_REFRESH)
             ?: return SyncOutcome.Failure(
                 reason = "No tasks snapshot received from companion relay.",
                 retryable = true,
@@ -575,9 +581,7 @@ class DefaultSyncCoordinator(
             }
             candidates.singleOrNull()
         }
-        if (snapshot.generatedAtEpochMs < lastAppliedRelaySnapshotEpochMs ||
-            (remoteMatch == null && !snapshot.canConfirmAbsence(task.collectionId, syncRequestedAtMs))
-        ) {
+        if (remoteMatch == null && task.collectionId !in snapshot.completeCollectionIds) {
             return SyncOutcome.Failure("Waiting for a complete companion snapshot.", retryable = true)
         }
         val accepted = taskRepository.acceptServerConflictResolution(
@@ -593,7 +597,7 @@ class DefaultSyncCoordinator(
                 retryable = true,
             )
         }
-        val targetCollections = applyRelaySnapshot(snapshot, syncRequestedAtMs)
+        val targetCollections = applyRelaySnapshot(snapshot)
         return SyncOutcome.Success(
             syncedCollections = targetCollections.size,
             pulledTasks = snapshot.tasks.size,
@@ -902,10 +906,6 @@ class DefaultSyncCoordinator(
                 }
             }
 
-            if (enableOutboundRelay) {
-                bestEffortRelaySnapshotAndConfig(config, targetCollections.toSet())
-            }
-
             if (conflictCount > 0) {
                 SyncOutcome.PartialConflict(
                     conflictCount = conflictCount,
@@ -967,7 +967,7 @@ class DefaultSyncCoordinator(
         }
     }
 
-    private suspend fun syncDavx5Provider(config: SyncConfig): SyncOutcome {
+    private suspend fun syncDavx5Provider(config: SyncConfig, requestId: String?): SyncOutcome {
         val bridge = dmfsTasksBridge ?: return SyncOutcome.Failure(
             reason = "DAVx5 org.dmfs.tasks bridge is not configured.",
             retryable = false,
@@ -1175,7 +1175,7 @@ class DefaultSyncCoordinator(
             )
         }
 
-        bestEffortRelaySnapshotAndConfig(config, fetched.tasksByCollectionId.keys)
+        bestEffortRelaySnapshotAndConfig(config, fetched.tasksByCollectionId.keys, requestId)
 
         return SyncOutcome.Success(
             syncedCollections = fetched.tasksByCollectionId.size,
@@ -1186,14 +1186,18 @@ class DefaultSyncCoordinator(
 
     private suspend fun fetchProviderTasks(bridge: DmfsTasksBridge): DmfsFetchResult {
         val fetched = bridge.fetchAllTasks()
-        if (fetched.alarmsReadable) return fetched
+        // Inactive tasks have no scheduled alarm rows. Preserve their reminders for reopening.
+        if (fetched.alarmsReadable && fetched.tasksByCollectionId.values.all { tasks ->
+                tasks.all(ReminderTriggerCalculator::isTaskEligibleForReminders)
+            }) return fetched
         val cached = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
             .associateBy { Triple(it.collectionId, it.uid, it.recurrenceId.orEmpty()) }
         return fetched.copy(tasksByCollectionId = fetched.tasksByCollectionId.mapValues { (collection, tasks) ->
             tasks.map { task ->
+                if (fetched.alarmsReadable && ReminderTriggerCalculator.isTaskEligibleForReminders(task)) return@map task
                 val existing = cached[Triple(collection, task.uid, task.recurrenceId.orEmpty())]
                 val absolute = existing?.reminders.orEmpty().filter { it.triggerAt != null }
-                task.copy(reminders = task.reminders + absolute)
+                task.copy(reminders = task.reminders + absolute.filterNot { it in task.reminders })
             }
         })
     }
@@ -1253,28 +1257,20 @@ class DefaultSyncCoordinator(
             }
         }
 
-        val syncRequestedAtMs = System.currentTimeMillis()
-        val snapshot = dataLayer.requestSnapshot(peer.id, trigger, syncRequestedAtMs)
+        val snapshot = dataLayer.requestSnapshot(peer.id, trigger)
             ?: return SyncOutcome.Failure(
                 reason = "No tasks snapshot received from companion relay.",
                 retryable = true,
             )
 
-        if (snapshot.generatedAtEpochMs < lastAppliedRelaySnapshotEpochMs) {
-            return SyncOutcome.Failure("Companion snapshot is out of date.", retryable = true)
-        }
-
         for ((mutation, effectivePayload) in deliveredMutations) {
             when (mutation.operation) {
                 MutationOperation.DELETE -> {
-                    val isFreshForDelete = snapshot.generatedAtEpochMs >= mutation.createdAt.toEpochMilli()
                     val stillInSnapshot = snapshot.tasks.any { remote ->
                         remote.uid == mutation.taskUid &&
                             (mutation.collectionId == "local" || remote.collectionId == mutation.collectionId)
                     }
-                    if (isFreshForDelete && !stillInSnapshot &&
-                        snapshot.canConfirmAbsence(mutation.collectionId, syncRequestedAtMs)
-                    ) {
+                    if (!stillInSnapshot && mutation.collectionId in snapshot.completeCollectionIds) {
                         taskRepository.markMutationSynced(
                             taskId = mutation.taskId,
                             newEtag = null,
@@ -1362,7 +1358,7 @@ class DefaultSyncCoordinator(
             }
         }
 
-        val targetCollections = applyRelaySnapshot(snapshot, syncRequestedAtMs)
+        val targetCollections = applyRelaySnapshot(snapshot)
         return SyncOutcome.Success(
             syncedCollections = targetCollections.size,
             pulledTasks = snapshot.tasks.size,
@@ -1374,25 +1370,19 @@ class DefaultSyncCoordinator(
     private suspend fun WearDataLayerClient.requestSnapshot(
         nodeId: String,
         trigger: SyncTrigger,
-        requestedAt: Long,
     ): WearTasksSnapshotPayload? {
-        if (sendSyncRequest(nodeId, WearSyncRequestPayload(trigger, requestedAt)) != 1) return null
-        var latest: WearTasksSnapshotPayload? = null
+        val requestId = java.util.UUID.randomUUID().toString()
+        val request = WearSyncRequestPayload(trigger, System.currentTimeMillis(), requestId = requestId)
+        if (sendSyncRequest(nodeId, request) != 1) return null
         repeat(6) { attempt ->
             if (attempt > 0) delay(100L shl (attempt - 1))
             val candidate = readLatestTasksSnapshot(nodeId) ?: return@repeat
-            if (candidate.generatedAtEpochMs >= requestedAt) return candidate
-            latest = candidate
+            if (candidate.requestId == requestId) return candidate
         }
-        // Older data can confirm a matching edit, never absence.
-        return latest
+        return null
     }
 
-    private fun WearTasksSnapshotPayload.canConfirmAbsence(collectionId: String, requestedAt: Long): Boolean =
-        collectionId in completeCollectionIds && generatedAtEpochMs >= requestedAt &&
-            generatedAtEpochMs > lastAppliedRelaySnapshotEpochMs
-
-    private suspend fun applyRelaySnapshot(snapshot: WearTasksSnapshotPayload, requestedAt: Long): Set<String> {
+    private suspend fun applyRelaySnapshot(snapshot: WearTasksSnapshotPayload): Set<String> {
         if (snapshot.directories.isNotEmpty()) {
             settingsRepository.saveDirectories(snapshot.directories)
         }
@@ -1402,10 +1392,9 @@ class DefaultSyncCoordinator(
             taskRepository.applyRemoteSyncResult(
                 collectionId = collectionId,
                 remoteTasks = grouped[collectionId].orEmpty(),
-                deleteMissingSyncedTasks = snapshot.canConfirmAbsence(collectionId, requestedAt),
+                deleteMissingSyncedTasks = collectionId in snapshot.completeCollectionIds,
             )
         }
-        lastAppliedRelaySnapshotEpochMs = snapshot.generatedAtEpochMs
         return (collections + snapshot.directories.map { it.url }) - "local"
     }
 
@@ -1436,6 +1425,7 @@ class DefaultSyncCoordinator(
     private suspend fun clearRetainedConfig() {
         val dataLayer = wearDataLayerClient ?: return
         try {
+            dataLayer.clearTasksSnapshot()
             if (!dataLayer.clearSyncConfig()) {
                 Log.w("DefaultSyncCoordinator", "Could not clear retained sync config.")
             }
@@ -1446,7 +1436,7 @@ class DefaultSyncCoordinator(
         }
     }
 
-    private suspend fun bestEffortRelaySnapshotAndConfig(config: SyncConfig, complete: Set<String>) {
+    private suspend fun bestEffortRelaySnapshotAndConfig(config: SyncConfig, complete: Set<String>, requestId: String? = null) {
         if (!enableOutboundRelay || !config.relayFallbackEnabled) return
         val dataLayer = wearDataLayerClient ?: return
         runCatching {
@@ -1458,7 +1448,7 @@ class DefaultSyncCoordinator(
             val tasks = allTasks.filter { it.collectionId.ifBlank { "local" } in complete }
             val directories = if (localOnly) emptyList() else settingsRepository.observeDirectories().first()
                 .filter { it.url in complete }
-            val published = dataLayer.publishTasksSnapshot(tasks, directories, complete)
+            val published = dataLayer.publishTasksSnapshot(tasks, directories, complete, requestId)
             if (!published) {
                 Log.w("DefaultSyncCoordinator", "Failed publishing tasks snapshot to Wear Data Layer.")
             }

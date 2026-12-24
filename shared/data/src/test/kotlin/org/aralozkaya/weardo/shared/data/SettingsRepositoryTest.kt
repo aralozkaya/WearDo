@@ -418,6 +418,43 @@ class SettingsRepositoryTest {
     }
 
     @Test
+    fun taskWriteQueuedDuringAccountSwitchCannotMoveToReplacementAccount() = runTest {
+        val saving = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        val store = InMemoryCredentialStore()
+        val slowStore = object : CredentialStore by store {
+            override suspend fun saveCredentials(credentials: CalDavCredentials) {
+                if (credentials.username == "bob") {
+                    saving.complete(Unit)
+                    resume.await()
+                }
+                store.saveCredentials(credentials)
+            }
+        }
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        val prefs = PreferenceDataStoreFactory.create(scope = backgroundScope) {
+            File(tempFolder.newFolder(), "race.preferences_pb")
+        }
+        val repo = DataStoreSettingsRepository(prefs, slowStore, database.directoryDao(), dispatcher)
+        val tasks = org.aralozkaya.weardo.shared.data.repository.RoomTaskRepository(database, dispatcher)
+        repo.updateSyncConfig { it.copy(mode = SyncMode.DIRECT_CALDAV, serverUrl = "https://dav.example", username = "alice") }
+        val switch = async(dispatcher) { repo.updateSyncConfig { it.copy(username = "bob") } }
+        saving.await()
+        val write = async(dispatcher) {
+            runCatching {
+                tasks.upsertLocalTask(org.aralozkaya.weardo.shared.model.TodoTask(
+                    id = "race", uid = "race", collectionId = "local", summary = "Alice",
+                ))
+            }
+        }
+        assertThat(write.isCompleted).isFalse()
+        resume.complete(Unit)
+        switch.await()
+        assertThat(write.await().exceptionOrNull()).isInstanceOf(IllegalStateException::class.java)
+        assertThat(tasks.getPendingOperations()).isEmpty()
+    }
+
+    @Test
     fun observeSyncConfig_doesNotEmitSplitIntermediateState_duringUpdateSyncConfig() = runBlocking {
         val dsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         try {
@@ -640,6 +677,8 @@ class SettingsRepositoryTest {
             assertThat(repository.observeDirectories().first()).hasSize(1)
 
             val original = repository.getSyncConfig()
+            credentialStore.saveCredentials(CalDavCredentials("alice", "replacement"))
+            assertThat(repository.getSyncConfig().password).isEmpty()
             credentialStore.saveCredentials(
                 CalDavCredentials("alice", "replacement", serverUrl = "https://server-a.example.com/DAV"),
             )
