@@ -217,20 +217,20 @@ class CompanionDataLayerSyncTest {
             assertThat(dmfsTasks["uid-watch-1"]?.summary).isEqualTo("Buy Sourdough")
 
             // 3. Watch deletes by UID even with a different Watch-side taskId -> Phone resolves by UID+collection and deletes
-            service.onMessageReceived(
-                fakeMessageEvent(
-                    path = WearDataLayerContract.PATH_TASK_MUTATION,
-                    data = WearDataLayerCodec.encodeTaskMutation(
-                        WearTaskMutationPayload(
-                            operation = MutationOperation.DELETE.name,
-                            taskId = "different-watch-row-id",
-                            taskUid = "uid-watch-1",
-                            collectionId = dmfsCollection,
-                            createdAtEpochMs = fixedNow.plusSeconds(20).toEpochMilli(),
-                        ),
-                    ).toByteArray(StandardCharsets.UTF_8),
+            val deleteBytes = WearDataLayerCodec.encodeTaskMutation(
+                WearTaskMutationPayload(
+                    operation = MutationOperation.DELETE.name,
+                    taskId = "different-watch-row-id",
+                    taskUid = "uid-watch-1",
+                    collectionId = dmfsCollection,
+                    createdAtEpochMs = fixedNow.plusSeconds(20).toEpochMilli(),
                 ),
-            )
+            ).toByteArray(StandardCharsets.UTF_8)
+            val receipt = service.onRequest("watch-1", WearDataLayerContract.PATH_TASK_MUTATION, deleteBytes)
+            customContainer.awaitIdleReceivers()
+            assertThat(receipt.result).isEqualTo(deleteBytes)
+            assertThat(customContainer.taskRepository.getPendingOperations().single().operation)
+                .isEqualTo(MutationOperation.DELETE)
             service.onMessageReceived(
                 fakeMessageEvent(
                     path = WearDataLayerContract.PATH_SYNC_REQUEST,

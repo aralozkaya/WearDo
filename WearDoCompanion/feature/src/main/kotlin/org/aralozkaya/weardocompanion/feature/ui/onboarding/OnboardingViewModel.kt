@@ -129,7 +129,13 @@ class OnboardingViewModel(
                     principalOrHomeUrl = url,
                     credentials = CalDavCredentials(state.username, state.password),
                 )
-                settingsRepository.saveDirectories(discovered)
+                settingsRepository.saveDirectoriesFor(
+                    settingsRepository.getSyncConfig().copy(
+                        mode = SyncMode.DIRECT_CALDAV, serverUrl = url,
+                        username = state.username, password = state.password,
+                    ),
+                    discovered,
+                )
                 _uiState.update { current ->
                     val nextSelected = if (current.selectedCollectionUrls.isEmpty()) {
                         discovered.map { it.url }.toSet()
@@ -224,6 +230,9 @@ class OnboardingViewModel(
                     relayFallbackEnabled = true,
                 )
                 settingsRepository.updateSyncConfig { newConfig }
+                if (newConfig.mode == SyncMode.LOCAL_ONLY || newConfig.mode == SyncMode.DIRECT_CALDAV) {
+                    wearDataLayerClient.clearSyncConfig()
+                }
                 if (newConfig.mode.isCompanionBridgeOnly()) {
                     runCatching { reminderScheduler.syncSchedules(emptyList()) }
                 }
