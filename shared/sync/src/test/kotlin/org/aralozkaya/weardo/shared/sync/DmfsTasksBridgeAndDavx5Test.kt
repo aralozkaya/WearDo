@@ -534,11 +534,11 @@ class DmfsTasksBridgeAndDavx5Test {
                     return result
                 }
 
-                override suspend fun deleteTaskResult(taskUid: String, collectionId: String): DmfsDeleteResult {
+                override suspend fun deleteTaskResult(taskUid: String, collectionId: String, expectedRemoteHref: String?): DmfsDeleteResult {
                     if (throwOnDelete) {
                         throw IllegalStateException("Transient provider delete failure")
                     }
-                    return bridge.deleteTaskResult(taskUid, collectionId)
+                    return bridge.deleteTaskResult(taskUid, collectionId, expectedRemoteHref)
                 }
             }
             val racingCoordinator = DefaultSyncCoordinator(
@@ -625,6 +625,47 @@ class DmfsTasksBridgeAndDavx5Test {
     }
 
     @Test
+    fun largeUpdatesCompactDeletesAndOversizedWritesLeaveProviderIntact() = runTest(testDispatcher) {
+        val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+            .create(DmfsTasksContract.AUTHORITY).get()
+        val collection = ContentResolverDmfsTasksBridge.collectionIdForList(provider.insertTaskList("Large"))
+        settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+        val task = TodoTask("large", "large", collection, "Original", categories = (1..250).map { "old-$it" })
+        bridge.upsertTask(task)
+        val updated = task.copy(summary = "Updated", categories = (1..250).map { "new-$it" })
+        bridge.upsertTask(updated)
+        assertThat(bridge.fetchAllTasks().tasksByCollectionId.getValue(collection).single().categories)
+            .containsExactlyElementsIn(updated.categories)
+        val oversized = task.copy(id = "oversized", uid = "oversized", categories = (1..499).map { "item-$it" })
+        taskRepository.upsertLocalTask(oversized)
+        val failure = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION) as SyncOutcome.Failure
+        assertThat(failure.retryable).isFalse()
+        assertThat(taskRepository.getPendingOperations().single().taskUid).isEqualTo(oversized.uid)
+        assertThat(runCatching { bridge.upsertTask(task.copy(categories = oversized.categories)) }.exceptionOrNull())
+            .isInstanceOf(DmfsBatchTooLargeException::class.java)
+        val stored = bridge.fetchAllTasks().tasksByCollectionId.getValue(collection).single()
+        assertThat(stored.summary).isEqualTo("Updated")
+        assertThat(stored.categories).containsExactlyElementsIn(updated.categories)
+    }
+
+    @Test
+    fun delayedDeleteDoesNotRemoveReplacementWithSameUid() = runTest(testDispatcher) {
+        val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+            .create(DmfsTasksContract.AUTHORITY).get()
+        val collection = ContentResolverDmfsTasksBridge.collectionIdForList(provider.insertTaskList("Replacement"))
+        settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+        val task = TodoTask("replace", "replace", collection, "Original")
+        bridge.upsertTask(task)
+        coordinator.syncNow(SyncTrigger.PERIODIC)
+        taskRepository.deleteLocalTask(task.id)
+        assertThat(bridge.deleteTask(task.uid, collection)).isTrue()
+        bridge.upsertTask(task.copy(summary = "Replacement"))
+        assertThat(coordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Failure::class.java)
+        assertThat(bridge.fetchAllTasks().tasksByCollectionId.getValue(collection).single().summary).isEqualTo("Replacement")
+        assertThat(taskRepository.getPendingOperations()).hasSize(1)
+    }
+
+    @Test
     fun inactiveAlarmSurvivesAcceptServerAndExternalReopenButNotExplicitRemoval() = runTest(testDispatcher) {
         val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
             .create(DmfsTasksContract.AUTHORITY).get()
@@ -652,6 +693,15 @@ class DmfsTasksBridgeAndDavx5Test {
             put(DmfsTasksContract.Tasks.STATUS, DmfsTasksContract.STATUS_NEEDS_ACTION)
             putNull(DmfsTasksContract.Tasks.COMPLETED)
         }, null, null)
+        provider.rejectAlarmsQuery = true
+        repeat(2) {
+            assertThat(coordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Success::class.java)
+            val reopened = checkNotNull(taskRepository.getTask(task.id))
+            assertThat(reopened.pendingAlarmRestore).isTrue()
+            assertThat(reopened.reminders.single().triggerAt).isEqualTo(trigger)
+            assertThat(provider.allAlarmRows()).isEmpty()
+        }
+        provider.rejectAlarmsQuery = false
         repeat(2) {
             assertThat(coordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Success::class.java)
             assertThat(taskRepository.getTask(task.id)?.reminders?.single()?.triggerAt).isEqualTo(trigger)
@@ -799,7 +849,7 @@ class DmfsTasksBridgeAndDavx5Test {
             taskRepository.deleteLocalTask(syncedTask.id)
 
             val failingDeleteBridge = object : DmfsTasksBridge by bridge {
-                override suspend fun deleteTaskResult(taskUid: String, collectionId: String): DmfsDeleteResult =
+                override suspend fun deleteTaskResult(taskUid: String, collectionId: String, expectedRemoteHref: String?): DmfsDeleteResult =
                     DmfsDeleteResult.FAILED
             }
             val failCoordinator = DefaultSyncCoordinator(
@@ -981,6 +1031,13 @@ class DmfsTasksBridgeAndDavx5Test {
             val idKey = if (table === props) DmfsTasksContract.Properties.ID else "_id"
             if (table === tasks && rejectTaskDelete) return 0
             if (id == null) {
+                if (table === props && selection?.contains(" IN (") == true && selectionArgs != null) {
+                    val taskId = selectionArgs.first().toLong()
+                    val ids = selectionArgs.drop(1).map(String::toLong).toSet()
+                    val before = table.size
+                    table.removeAll { it[DmfsTasksContract.Properties.TASK_ID] == taskId && it[idKey] in ids }
+                    return before - table.size
+                }
                 if (table === alarms && selection?.trim() == "${DmfsTasksContract.Alarms.TASK_ID} = ?" && selectionArgs?.size == 1) {
                     val targetTaskId = selectionArgs[0].toLongOrNull()
                     val before = table.size

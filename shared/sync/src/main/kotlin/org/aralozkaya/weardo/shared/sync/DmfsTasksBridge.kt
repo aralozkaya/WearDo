@@ -120,6 +120,8 @@ data class DmfsFetchResult(
     val taskLists: List<DmfsTaskList>,
     val tasksByCollectionId: Map<String, List<TodoTask>>,
     val alarmsReadable: Boolean = true,
+    // A copy enriched for local recovery must not turn cached reminders into provider evidence.
+    val providerTasks: Map<String, List<TodoTask>> = tasksByCollectionId,
 )
 
 data class DmfsUpsertResult(
@@ -147,10 +149,14 @@ interface DmfsTasksBridge {
         return DmfsUpsertResult(rowId = rowId, collectionId = targetCollectionId)
     }
     suspend fun deleteTask(taskUid: String, collectionId: String): Boolean
-    suspend fun deleteTaskResult(taskUid: String, collectionId: String): DmfsDeleteResult =
+    suspend fun deleteTaskResult(taskUid: String, collectionId: String, expectedRemoteHref: String? = null): DmfsDeleteResult =
         if (deleteTask(taskUid, collectionId)) DmfsDeleteResult.DELETED else DmfsDeleteResult.FAILED
     suspend fun resolveTargetCollectionId(collectionId: String): String? = null
 }
+
+class DmfsBatchTooLargeException : IllegalArgumentException(
+    "This task has too many categories or reminders for the task provider. Reduce them and sync again.",
+)
 
 class ContentResolverDmfsTasksBridge(
     context: Context,
@@ -352,7 +358,7 @@ class ContentResolverDmfsTasksBridge(
             operations.deleteRelatedPropertiesAndAlarms(existingRowId)
         }
         operations.insertTaskPropertiesAndAlarms(existingRowId, task)
-        val results = resolver.applyBatch(DmfsTasksContract.AUTHORITY, operations)
+        val results = applyTaskBatch(operations)
         val rowId = existingRowId ?: ContentUris.parseId(checkNotNull(results.first().uri))
         if (absoluteTimes.isNotEmpty()) {
             val stored = mutableSetOf<Long>()
@@ -371,7 +377,7 @@ class ContentResolverDmfsTasksBridge(
     override suspend fun deleteTask(taskUid: String, collectionId: String): Boolean =
         deleteTaskResult(taskUid, collectionId) == DmfsDeleteResult.DELETED
 
-    override suspend fun deleteTaskResult(taskUid: String, collectionId: String): DmfsDeleteResult =
+    override suspend fun deleteTaskResult(taskUid: String, collectionId: String, expectedRemoteHref: String?): DmfsDeleteResult =
         withContext(ioDispatcher) {
             val targetListId = collectionId.removePrefix(COLLECTION_PREFIX).toLongOrNull()
                 ?.takeIf { it > 0 && collectionIdForList(it) == collectionId }
@@ -380,6 +386,9 @@ class ContentResolverDmfsTasksBridge(
                 ?: return@withContext DmfsDeleteResult.ALREADY_ABSENT
             // Let the provider own child cleanup. A rejected parent delete must leave metadata intact.
             val itemUri = ContentUris.withAppendedId(DmfsTasksContract.TASKS_URI, rowId)
+            if (expectedRemoteHref != null && itemUri.toString() != expectedRemoteHref) {
+                return@withContext DmfsDeleteResult.FAILED
+            }
             val deletedRows = resolver.delete(itemUri, null, null)
             if (deletedRows > 0) {
                 DmfsDeleteResult.DELETED
@@ -396,7 +405,7 @@ class ContentResolverDmfsTasksBridge(
 
     private fun queryTaskLists(): List<DmfsTaskList> {
         val result = mutableListOf<DmfsTaskList>()
-        resolver.query(DmfsTasksContract.TASK_LISTS_URI, null, null, null, null)?.use { cursor ->
+        checkNotNull(resolver.query(DmfsTasksContract.TASK_LISTS_URI, null, null, null, null)).use { cursor ->
             while (cursor.moveToNext()) {
                 val id = cursor.getLongOrNull(DmfsTasksContract.TaskLists.ID) ?: continue
                 result += DmfsTaskList(
@@ -560,8 +569,14 @@ class ContentResolverDmfsTasksBridge(
                 val instant = ReminderTriggerCalculator.computeTriggerInstant(task, reminder) ?: continue
                 operations.addAlarm(rowId, task, reminder, instant)
             }
-            if (operations.isNotEmpty()) resolver.applyBatch(DmfsTasksContract.AUTHORITY, operations)
+            if (operations.isNotEmpty()) applyTaskBatch(operations)
         }
+    }
+
+    private fun applyTaskBatch(operations: ArrayList<ContentProviderOperation>): Array<android.content.ContentProviderResult> {
+        // The provider rejects operation 500. Yielding or splitting could commit a partial task.
+        if (operations.size >= 500) throw DmfsBatchTooLargeException()
+        return resolver.applyBatch(DmfsTasksContract.AUTHORITY, operations)
     }
 
     private fun MutableList<ContentProviderOperation>.insertChild(
@@ -650,8 +665,13 @@ class ContentResolverDmfsTasksBridge(
                 cursor.getLongOrNull(DmfsTasksContract.Properties.ID)?.let { propIds += it }
             }
         }
-        for (id in propIds) {
-            add(ContentProviderOperation.newDelete(ContentUris.withAppendedId(DmfsTasksContract.PROPERTIES_URI, id)).build())
+        // Bound the SQL argument count and delete only the owned rows selected above.
+        for (ids in propIds.chunked(400)) {
+            val placeholders = ids.joinToString(",") { "?" }
+            val selection = "${DmfsTasksContract.Properties.TASK_ID} = ? AND ${DmfsTasksContract.Properties.ID} IN ($placeholders)"
+            add(ContentProviderOperation.newDelete(DmfsTasksContract.PROPERTIES_URI)
+                .withSelection(selection, (listOf(taskRowId) + ids).map(Long::toString).toTypedArray())
+                .build())
         }
         // Delete alarm rows by selection because OpenTasks 1.4.2 does not support query() on /alarms.
         add(ContentProviderOperation.newDelete(DmfsTasksContract.ALARMS_URI)

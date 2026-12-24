@@ -492,7 +492,7 @@ class DefaultSyncCoordinator(
                 deleteMissingSyncedTasks = true,
             )
         }
-        bestEffortRelaySnapshotAndConfig(config, fetched.tasksByCollectionId)
+        bestEffortRelaySnapshotAndConfig(config, fetched.providerTasks)
         return SyncOutcome.Success(
             syncedCollections = fetched.tasksByCollectionId.size,
             pulledTasks = pulledCount,
@@ -1008,7 +1008,7 @@ class DefaultSyncCoordinator(
                             currentCoroutineContext().ensureActive()
                             if (cancelledCreate) {
                                 try {
-                                    when (bridge.deleteTaskResult(mutation.taskUid, resolvedCollectionId)) {
+                                    when (bridge.deleteTaskResult(mutation.taskUid, resolvedCollectionId, "${DmfsTasksContract.TASKS_URI}/$rowId")) {
                                         DmfsDeleteResult.DELETED,
                                         DmfsDeleteResult.ALREADY_ABSENT -> {
                                             taskRepository.markMutationSynced(
@@ -1055,7 +1055,7 @@ class DefaultSyncCoordinator(
                         }
                     }
                     MutationOperation.DELETE -> {
-                        when (bridge.deleteTaskResult(mutation.taskUid, mutation.collectionId)) {
+                        when (bridge.deleteTaskResult(mutation.taskUid, mutation.collectionId, mutation.remoteHref)) {
                             DmfsDeleteResult.DELETED,
                             DmfsDeleteResult.ALREADY_ABSENT -> {
                                 taskRepository.markMutationSynced(
@@ -1074,6 +1074,10 @@ class DefaultSyncCoordinator(
                         }
                     }
                 }
+            } catch (ex: DmfsBatchTooLargeException) {
+                val reason = checkNotNull(ex.message)
+                taskRepository.markMutationRetry(mutation.seqId, reason)
+                return SyncOutcome.Failure(reason, retryable = false)
             } catch (_: SecurityException) {
                 return SyncOutcome.Failure(
                     reason = "Permission denied writing to org.dmfs.tasks provider.",
@@ -1146,7 +1150,7 @@ class DefaultSyncCoordinator(
             )
         }
 
-        bestEffortRelaySnapshotAndConfig(config, fetched.tasksByCollectionId, requestId)
+        bestEffortRelaySnapshotAndConfig(config, fetched.providerTasks, requestId)
 
         return SyncOutcome.Success(
             syncedCollections = fetched.tasksByCollectionId.size,
@@ -1164,7 +1168,10 @@ class DefaultSyncCoordinator(
             tasks.map { task ->
                 val existing = cached[Triple(collection, task.uid, task.recurrenceId.orEmpty())] ?: return@map task
                 val active = ReminderTriggerCalculator.isTaskEligibleForReminders(task)
-                if (fetched.alarmsReadable && active && ReminderTriggerCalculator.isTaskEligibleForReminders(existing)) {
+                if (existing.remoteHref != null && existing.remoteHref != task.remoteHref) return@map task
+                val reopened = active && (existing.pendingAlarmRestore ||
+                    !ReminderTriggerCalculator.isTaskEligibleForReminders(existing))
+                if (fetched.alarmsReadable && active && !reopened) {
                     return@map task
                 }
                 val missing = existing.reminders.filter { cachedReminder ->
@@ -1174,7 +1181,10 @@ class DefaultSyncCoordinator(
                 if (active && fetched.alarmsReadable && existing.syncState == SyncState.SYNCED) {
                     bridge.restoreReopenedAlarms(task, missing)
                 }
-                task.copy(reminders = task.reminders + missing)
+                task.copy(
+                    reminders = task.reminders + missing,
+                    pendingAlarmRestore = reopened && !fetched.alarmsReadable,
+                )
             }
         })
     }
@@ -1220,6 +1230,7 @@ class DefaultSyncCoordinator(
                     task = effectivePayload,
                     expectedEtag = mutation.expectedEtag,
                     createdAtEpochMs = mutation.createdAt.toEpochMilli(),
+                    mutationSeqId = mutation.seqId,
                 ),
             )
             if (delivered > 0) {
@@ -1247,7 +1258,11 @@ class DefaultSyncCoordinator(
                         remote.uid == mutation.taskUid &&
                             (mutation.collectionId == "local" || remote.collectionId == mutation.collectionId)
                     }
-                    if (!stillInSnapshot && mutation.collectionId in snapshot.completeCollectionIds) {
+                    // Only deliveredMutations have a byte-for-byte DELETE receipt including UID and seqId.
+                    // A complete provider inventory can confirm a cancelled create with no assigned list.
+                    val confirmed = mutation.collectionId in snapshot.completeCollectionIds ||
+                        (mutation.collectionId == "local" && snapshot.fullDavx5Inventory)
+                    if (!stillInSnapshot && confirmed) {
                         taskRepository.markMutationSynced(
                             taskId = mutation.taskId,
                             newEtag = null,
@@ -1364,12 +1379,18 @@ class DefaultSyncCoordinator(
             settingsRepository.saveDirectories(snapshot.directories)
         }
         val grouped = snapshot.tasks.groupBy { it.collectionId.ifBlank { "local" } }
-        val collections = grouped.keys + snapshot.completeCollectionIds
+        val withdrawn = if (snapshot.fullDavx5Inventory) {
+            taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+                .map { it.collectionId }
+                .filter { it.startsWith(ContentResolverDmfsTasksBridge.COLLECTION_PREFIX) }
+                .toSet() - snapshot.completeCollectionIds - grouped.keys
+        } else emptySet()
+        val collections = grouped.keys + snapshot.completeCollectionIds + withdrawn
         for (collectionId in collections) {
             taskRepository.applyRemoteSyncResult(
                 collectionId = collectionId,
                 remoteTasks = grouped[collectionId].orEmpty(),
-                deleteMissingSyncedTasks = collectionId in snapshot.completeCollectionIds,
+                deleteMissingSyncedTasks = collectionId in snapshot.completeCollectionIds || collectionId in withdrawn,
             )
         }
         return (collections + snapshot.directories.map { it.url }) - "local"
@@ -1402,7 +1423,9 @@ class DefaultSyncCoordinator(
     private suspend fun clearRetainedConfig() {
         val dataLayer = wearDataLayerClient ?: return
         try {
-            dataLayer.clearTasksSnapshot()
+            if (!dataLayer.clearTasksSnapshot()) {
+                Log.w("DefaultSyncCoordinator", "Could not clear retained task snapshot.")
+            }
             if (!dataLayer.clearSyncConfig()) {
                 Log.w("DefaultSyncCoordinator", "Could not clear retained sync config.")
             }
@@ -1431,7 +1454,9 @@ class DefaultSyncCoordinator(
                     .filter { it.collectionId.ifBlank { "local" } == "local" }
             val directories = if (providerTasks == null) emptyList() else settingsRepository.observeDirectories().first()
                 .filter { it.url in complete }
-            val published = dataLayer.publishTasksSnapshot(tasks, directories, complete, requestId)
+            val published = dataLayer.publishTasksSnapshot(
+                tasks, directories, complete, requestId, fullDavx5Inventory = providerTasks != null,
+            )
             if (!published) {
                 Log.w("DefaultSyncCoordinator", "Failed publishing tasks snapshot to Wear Data Layer.")
             }
