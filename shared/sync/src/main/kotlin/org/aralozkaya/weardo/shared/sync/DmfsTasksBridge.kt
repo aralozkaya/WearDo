@@ -562,7 +562,7 @@ class ContentResolverDmfsTasksBridge(
             // Never silently retarget an explicitly addressed dmfs:<id> list to another list.
             return lists.firstOrNull { it.id == parsed }?.id
         }
-        return lists.firstOrNull()?.id
+        return if (collectionId == "local") lists.firstOrNull()?.id else null
     }
 
     private fun findTaskRowIdByUid(uid: String, listId: Long? = null): Long? {

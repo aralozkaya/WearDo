@@ -1090,4 +1090,46 @@ class WearDoDatabaseAndRepositoryTest {
             assertThat(preservedA.syncState).isEqualTo(SyncState.CONFLICT)
             assertThat(repository.getPendingOperations().any { it.taskId == localConflict.id }).isTrue()
         }
+
+    @Test
+    fun deleteLocalTask_stagedCreateWithDirtyCollision_doesNotThrowAndRetainsCleanupDelete(): Unit =
+        runTest(testDispatcher) {
+            val colA = "https://cal.example.com/dav/colA/"
+            val dirtyRemote = repository.upsertLocalTask(
+                TodoTask(
+                    id = "remote-dirty",
+                    uid = "u-collide",
+                    collectionId = colA,
+                    summary = "Dirty remote task",
+                    etag = "\"etag-dirty\"",
+                    updatedAt = now,
+                ),
+            )
+            val stagedLocal = repository.upsertLocalTask(
+                TodoTask(
+                    id = "local-staged",
+                    uid = "u-collide",
+                    collectionId = "local",
+                    summary = "Staged local create",
+                    updatedAt = now,
+                ),
+            )
+            val createSeqId = repository.getPendingOperations()
+                .single { it.taskId == stagedLocal.id }
+                .seqId
+            val stagedHref = "${colA}u-collide.ics"
+            assertThat(repository.stageCalDavCreate(stagedLocal.id, createSeqId, colA, stagedHref)).isTrue()
+
+            repository.deleteLocalTask(stagedLocal.id)
+
+            val preservedRemote = repository.getTask(dirtyRemote.id)!!
+            assertThat(preservedRemote.summary).isEqualTo("Dirty remote task")
+            assertThat(preservedRemote.syncState).isEqualTo(SyncState.PENDING_CREATE)
+            assertThat(repository.getTask(stagedLocal.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+
+            val cleanup = repository.getPendingOperations().single { it.taskId == stagedLocal.id }
+            assertThat(cleanup.operation).isEqualTo(MutationOperation.DELETE)
+            assertThat(cleanup.collectionId).isEqualTo(colA)
+            assertThat(cleanup.remoteHref).isEqualTo(stagedHref)
+        }
 }

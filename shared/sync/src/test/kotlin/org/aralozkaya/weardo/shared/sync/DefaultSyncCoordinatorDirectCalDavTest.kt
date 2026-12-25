@@ -1294,6 +1294,39 @@ class DefaultSyncCoordinatorDirectCalDavTest {
         }
 
     @Test
+    fun failedPutAfterLocalCancellationKeepsAccountBoundCleanup() = runBlocking {
+        val server = serverRule.server
+        val collection = server.url("/tasks/").toString()
+        settingsRepository.updateSyncConfig {
+            it.copy(mode = SyncMode.DIRECT_CALDAV, serverUrl = server.url("/").toString(), username = "alice",
+                password = "secret", selectedCollectionUrls = listOf(collection))
+        }
+        taskRepository.upsertLocalTask(TodoTask("lost", "lost", "local", "Transient"))
+        val arrived = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                arrived.countDown()
+                release.await(5, TimeUnit.SECONDS)
+                return MockResponse.Builder().code(500).build()
+            }
+        }
+        val sync = async(Dispatchers.Default) { coordinator.syncNow(SyncTrigger.LOCAL_MUTATION) }
+        assertThat(arrived.await(5, TimeUnit.SECONDS)).isTrue()
+        taskRepository.deleteLocalTask("lost")
+        release.countDown()
+        assertThat(sync.await()).isInstanceOf(SyncOutcome.Failure::class.java)
+        val cleanup = taskRepository.getPendingOperations().single()
+        assertThat(cleanup.operation).isEqualTo(MutationOperation.DELETE)
+        assertThat(cleanup.collectionId).isEqualTo(collection)
+        assertThat(cleanup.remoteHref).isEqualTo(collection + "lost.ics")
+        assertThat(cleanup.expectedEtag).isNull()
+        assertThat(taskRepository.getTask("lost")?.syncState).isEqualTo(SyncState.PENDING_DELETE)
+        val switch = runCatching { settingsRepository.updateSyncConfig { it.copy(username = "replacement") } }
+        assertThat(switch.exceptionOrNull()).isInstanceOf(IllegalStateException::class.java)
+    }
+
+    @Test
     fun directCalDav_pendingCreate_deletedLocallyDuringInFlightPut_issuesDeleteAndDoesNotResurrectOnReport() =
         runBlocking {
             val server = serverRule.server
@@ -1367,7 +1400,7 @@ class DefaultSyncCoordinatorDirectCalDavTest {
 
             // Delete PENDING_CREATE locally while PUT is in-flight
             taskRepository.deleteLocalTask("u-create")
-            assertThat(taskRepository.getTask("u-create")).isNull()
+            assertThat(taskRepository.getTask("u-create")?.syncState).isEqualTo(SyncState.PENDING_DELETE)
             val owner = settingsRepository.getSyncConfig()
             val switch = runCatching { settingsRepository.updateSyncConfig { it.copy(username = "replacement") } }
             allowPutResponse.countDown()
@@ -1587,7 +1620,7 @@ class DefaultSyncCoordinatorDirectCalDavTest {
             assertThat(putArrived.await(5, TimeUnit.SECONDS)).isTrue()
 
             taskRepository.deleteLocalTask("u-ghost")
-            assertThat(taskRepository.getTask("u-ghost")).isNull()
+            assertThat(taskRepository.getTask("u-ghost")?.syncState).isEqualTo(SyncState.PENDING_DELETE)
             allowPutResponse.countDown()
 
             val firstOutcome = withTimeout(5_000) { sync1.await() }
@@ -1684,7 +1717,7 @@ class DefaultSyncCoordinatorDirectCalDavTest {
             assertThat(putArrived.await(5, TimeUnit.SECONDS)).isTrue()
 
             taskRepository.deleteLocalTask("u-ghost-412")
-            assertThat(taskRepository.getTask("u-ghost-412")).isNull()
+            assertThat(taskRepository.getTask("u-ghost-412")?.syncState).isEqualTo(SyncState.PENDING_DELETE)
             allowPutResponse.countDown()
 
             val firstOutcome = withTimeout(5_000) { sync1.await() }

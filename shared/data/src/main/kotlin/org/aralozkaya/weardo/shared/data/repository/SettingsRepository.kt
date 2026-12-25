@@ -50,6 +50,7 @@ interface CredentialStore {
 // Room caches one DirectoryDao per database. Share the account switch lock with outbox writers.
 internal class AccountWrites private constructor() {
     val mutex = Mutex()
+    val relayMutex = Mutex()
     val remoteWrites = java.util.concurrent.atomic.AtomicInteger()
     @Volatile var generation = 0L
 
@@ -103,6 +104,9 @@ class InMemoryCredentialStore(initial: CalDavCredentials? = null) : CredentialSt
 }
 
 interface SettingsRepository {
+    suspend fun withRelayConsent(config: SyncConfig, publish: suspend () -> Unit) {
+        if (config.relayFallbackEnabled && config == getSyncConfig() && pendingRelayWithdrawal() == null) publish()
+    }
     suspend fun pendingRelayWithdrawal(): String? = null
     suspend fun confirmRelayWithdrawal(token: String) {}
     suspend fun <T> withRemoteWrite(block: suspend () -> T): T = block()
@@ -205,14 +209,39 @@ class DataStoreSettingsRepository(
         preferencesDataStore.data.first()[Keys.relayWithdrawal]
 
     override suspend fun confirmRelayWithdrawal(token: String) {
-        preferencesDataStore.updateDataWithMoveRetry { prefs ->
-            if (prefs[Keys.relayWithdrawal] == token) {
-                prefs.toMutablePreferences().apply { remove(Keys.relayWithdrawal) }
-            } else prefs
+        withContext(ioDispatcher) {
+            accountWrites.relayMutex.withLock {
+                preferencesDataStore.updateDataWithMoveRetry { prefs ->
+                    if (prefs[Keys.relayWithdrawal] == token) {
+                        prefs.toMutablePreferences().apply { remove(Keys.relayWithdrawal) }
+                    } else prefs
+                }
+            }
+        }
+    }
+
+    // Publication can suspend on Play Services. Serialize consent changes with it without
+    // holding the Room writer gate while waiting for the transport.
+    override suspend fun withRelayConsent(config: SyncConfig, publish: suspend () -> Unit) {
+        accountWrites.relayMutex.withLock {
+            val allowed = withContext(ioDispatcher) {
+                writeMutex.withLock {
+                    val prefs = preferencesDataStore.data.first()
+                    val current = decodeSyncConfig(prefs, credentialStore.getCredentials())
+                    config.relayFallbackEnabled &&
+                        current == config &&
+                        prefs[Keys.relayWithdrawal] == null
+                }
+            }
+            if (allowed) publish()
         }
     }
 
     override suspend fun updateSyncConfig(transform: (SyncConfig) -> SyncConfig) {
+        accountWrites.relayMutex.withLock { commitSyncConfig(transform) }
+    }
+
+    private suspend fun commitSyncConfig(transform: (SyncConfig) -> SyncConfig) {
         withContext(ioDispatcher) {
             writeMutex.withLock {
                 val previousPrefs = preferencesDataStore.data.first()

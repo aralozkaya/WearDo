@@ -88,7 +88,18 @@ class DefaultSyncCoordinator(
             val config = settingsRepository.getSyncConfig()
             val shouldClear = !enableOutboundRelay || !config.relayFallbackEnabled ||
                 config.mode == SyncMode.LOCAL_ONLY || config.mode == SyncMode.DIRECT_CALDAV
-            val withdrawal = if (enableOutboundRelay && shouldClear) settingsRepository.pendingRelayWithdrawal() else null
+            val canPublish = enableOutboundRelay && config.relayFallbackEnabled && (
+                config.mode == SyncMode.DAVX5_PROVIDER ||
+                    config.mode == SyncMode.DAVX5_RELAY ||
+                    (config.mode == SyncMode.LOCAL_ONLY && trigger == SyncTrigger.COMPANION_RELAY)
+            )
+            val withdrawal = if (enableOutboundRelay && shouldClear && !canPublish) {
+                settingsRepository.pendingRelayWithdrawal()
+            } else {
+                null
+            }
+            // A headless coordinator cannot remove retained items. Leave any token for
+            // a transport-equipped sync without turning unrelated local work into a retry loop.
             val cleanupFailed = shouldClear && !clearRetainedConfig()
             if (!cleanupFailed && withdrawal != null) settingsRepository.confirmRelayWithdrawal(withdrawal)
             val result = when (config.mode) {
@@ -101,7 +112,7 @@ class DefaultSyncCoordinator(
                 SyncMode.DAVX5_RELAY -> syncDavx5Provider(config, requestId)
                 SyncMode.COMPANION_RELAY -> syncViaCompanionRelay(trigger)
             }
-            if (withdrawal != null && cleanupFailed && result is SyncOutcome.Success) {
+            if (wearDataLayerClient != null && withdrawal != null && cleanupFailed && result is SyncOutcome.Success) {
                 SyncOutcome.Failure("Could not remove previously shared watch data. Retry sync.", retryable = true)
             } else result
         } catch (ce: CancellationException) {
@@ -555,7 +566,10 @@ class DefaultSyncCoordinator(
             }
             candidates.singleOrNull()
         }
-        if (remoteMatch == null && task.collectionId !in snapshot.completeCollectionIds) {
+        val withdrawn = snapshot.fullDavx5Inventory &&
+            task.collectionId.startsWith(ContentResolverDmfsTasksBridge.COLLECTION_PREFIX) &&
+            snapshot.tasks.none { it.collectionId == task.collectionId }
+        if (remoteMatch == null && !withdrawn && task.collectionId !in snapshot.completeCollectionIds) {
             return SyncOutcome.Failure("Waiting for a complete companion snapshot.", retryable = true)
         }
         // Match the direct DAVx5 rule: an incomplete reminder read cannot resolve a conflict.
@@ -685,6 +699,9 @@ class DefaultSyncCoordinator(
                                 remoteHref = mutation.remoteHref ?: payload.remoteHref,
                             )
                             val resolvedHref = resolveTaskUrlString(collectionUrl, taskForPush)
+                            if (mutation.operation == MutationOperation.CREATE &&
+                                !taskRepository.stageCalDavCreate(mutation.taskId, mutation.seqId, collectionUrl, resolvedHref)
+                            ) continue
                             val (normalizedNewEtag, cancelledCreate) = settingsRepository.withRemoteWrite {
                                 val newEtag = calDavClient.upsertTask(
                                     collectionUrl = collectionUrl,
@@ -702,7 +719,8 @@ class DefaultSyncCoordinator(
                                         expectedMutationSeqId = mutation.seqId,
                                         expectedOperation = mutation.operation,
                                     )
-                                    if (taskRepository.getTask(mutation.taskId) == null) {
+                                    val remaining = taskRepository.getTask(mutation.taskId)
+                                    if (remaining == null) {
                                         val tombstoneTask = taskForPush.copy(
                                             collectionId = collectionUrl,
                                             etag = normalizedNewEtag,
@@ -713,7 +731,7 @@ class DefaultSyncCoordinator(
                                         taskRepository.ensurePendingDeleteTombstone(tombstoneTask)
                                         true
                                     } else {
-                                        false
+                                        mutation.operation == MutationOperation.CREATE && remaining.syncState == SyncState.PENDING_DELETE
                                     }
                                 }
                                 normalizedNewEtag to cancelledCreate
@@ -809,10 +827,11 @@ class DefaultSyncCoordinator(
                             // A later REPORT cannot prove which version the original PUT wrote.
                             val strongExpectedEtag = EtagUtils.normalizeStrongEtag(mutation.expectedEtag)
                             if (strongExpectedEtag == null) {
-                                conflictCount++
                                 val reason = "Cannot safely delete the remote task without its original strong ETag."
-                                lastConflictMessage = reason
-                                taskRepository.markMutationConflict(mutation.taskId, reason)
+                                if (taskRepository.markMutationConflict(mutation.taskId, reason, mutation)) {
+                                    conflictCount++
+                                    lastConflictMessage = reason
+                                }
                                 continue
                             }
                             try {
@@ -978,6 +997,12 @@ class DefaultSyncCoordinator(
         val pending = taskRepository.getPendingOperations()
         for (mutation in pending) {
             if (mutation.taskId in blockedTaskIds) continue
+            if (mutation.collectionId != "local" &&
+                !mutation.collectionId.startsWith(ContentResolverDmfsTasksBridge.COLLECTION_PREFIX)
+            ) {
+                taskRepository.markMutationRetry(mutation.seqId, "Queued mutation belongs to a different provider.")
+                continue
+            }
             val currentTask = taskRepository.getTask(mutation.taskId)
             if (currentTask?.syncState == SyncState.CONFLICT) {
                 continue
@@ -994,6 +1019,10 @@ class DefaultSyncCoordinator(
                                 expectedMutationSeqId = mutation.seqId,
                                 expectedOperation = mutation.operation,
                             )
+                            continue
+                        }
+                        if (payload.collectionId != mutation.collectionId) {
+                            taskRepository.markMutationRetry(mutation.seqId, "Task and queued collection differ.")
                             continue
                         }
                         val upsertResult = bridge.upsertTaskWithCollection(payload)
@@ -1290,7 +1319,8 @@ class DefaultSyncCoordinator(
                 MutationOperation.DELETE -> {
                     val stillInSnapshot = snapshot.tasks.any { remote ->
                         remote.uid == mutation.taskUid &&
-                            (mutation.collectionId == "local" || remote.collectionId == mutation.collectionId)
+                            (remote.collectionId == mutation.collectionId ||
+                                (mutation.collectionId == "local" && !snapshot.fullDavx5Inventory))
                     }
                     // Only deliveredMutations have a byte-for-byte DELETE receipt including UID and seqId.
                     // A complete provider inventory can confirm a cancelled create with no assigned list.
@@ -1298,9 +1328,8 @@ class DefaultSyncCoordinator(
                         (mutation.collectionId == "local" && snapshot.fullDavx5Inventory)
                     if (!stillInSnapshot && !confirmed && snapshot.fullDavx5Inventory &&
                         mutation.collectionId.startsWith(ContentResolverDmfsTasksBridge.COLLECTION_PREFIX) &&
-                        taskRepository.getPendingOperations().any { it.seqId == mutation.seqId }
+                        taskRepository.markMutationConflict(mutation.taskId, withdrawnMessage, mutation)
                     ) {
-                        taskRepository.markMutationConflict(mutation.taskId, withdrawnMessage)
                         withdrawnDeletes++
                     } else if (!stillInSnapshot && confirmed) {
                         taskRepository.markMutationSynced(
@@ -1416,7 +1445,7 @@ class DefaultSyncCoordinator(
     }
 
     private suspend fun applyRelaySnapshot(snapshot: WearTasksSnapshotPayload): Set<String> {
-        if (snapshot.directories.isNotEmpty()) {
+        if (snapshot.fullDavx5Inventory || snapshot.directories.isNotEmpty()) {
             settingsRepository.saveDirectories(snapshot.directories)
         }
         val grouped = snapshot.tasksForReconciliation(taskRepository).groupBy { it.collectionId.ifBlank { "local" } }
@@ -1486,42 +1515,44 @@ class DefaultSyncCoordinator(
         val alarmsReadable = fetched?.alarmsReadable ?: true
         if (!enableOutboundRelay || !config.relayFallbackEnabled) return
         val dataLayer = wearDataLayerClient ?: return
-        runCatching {
-            if (config.mode == SyncMode.DAVX5_PROVIDER || config.mode == SyncMode.DAVX5_RELAY) {
-                dataLayer.pushSyncConfig(config.copy(password = ""))
-            }
-            // Publish coverage and content from one provider read. Room can contain pending edits and deletes.
-            val complete = providerTasks?.keys ?: setOf("local")
-            val tasks = providerTasks?.values?.flatten()
-                ?: taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
-                    .filter { it.collectionId.ifBlank { "local" } == "local" }
-            val directories = if (providerTasks == null) emptyList() else settingsRepository.observeDirectories().first()
-                .filter { it.url in complete }
-            // A reopened task can still be missing its alarm in the pre-repair provider read.
-            val unverified = mutableSetOf<WearTaskRef>()
-            if (fetched != null) {
-                val raw = tasks.associateBy(WearTaskRef::of)
-                for (local in fetched.tasksByCollectionId.values.flatten()) {
-                    val ref = WearTaskRef.of(local)
-                    if (!ReminderTriggerCalculator.isTaskEligibleForReminders(local) ||
-                        local.reminders != raw[ref]?.reminders
-                    ) unverified += ref
+        settingsRepository.withRelayConsent(config) {
+            runCatching {
+                if (config.mode == SyncMode.DAVX5_PROVIDER || config.mode == SyncMode.DAVX5_RELAY) {
+                    dataLayer.pushSyncConfig(config.copy(password = ""))
                 }
-            }
-            val published = dataLayer.publishTasksSnapshot(
-                WearTasksSnapshotPayload(
-                    tasks = tasks,
-                    directories = directories,
-                    generatedAtEpochMs = System.currentTimeMillis(),
-                    completeCollectionIds = complete,
-                    requestId = requestId,
-                    fullDavx5Inventory = providerTasks != null,
-                    alarmsReadable = alarmsReadable,
-                    absoluteRemindersUnverified = unverified,
-                ),
-            )
-            if (!published) {
-                Log.w("DefaultSyncCoordinator", "Failed publishing tasks snapshot to Wear Data Layer.")
+                // Publish coverage and content from one provider read. Room can contain pending edits and deletes.
+                val complete = providerTasks?.keys ?: setOf("local")
+                val tasks = providerTasks?.values?.flatten()
+                    ?: taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+                        .filter { it.collectionId.ifBlank { "local" } == "local" }
+                val directories = if (providerTasks == null) emptyList() else settingsRepository.observeDirectories().first()
+                    .filter { it.url in complete }
+                // A reopened task can still be missing its alarm in the pre-repair provider read.
+                val unverified = mutableSetOf<WearTaskRef>()
+                if (fetched != null) {
+                    val raw = tasks.associateBy(WearTaskRef::of)
+                    for (local in fetched.tasksByCollectionId.values.flatten()) {
+                        val ref = WearTaskRef.of(local)
+                        if (!ReminderTriggerCalculator.isTaskEligibleForReminders(local) ||
+                            local.reminders != raw[ref]?.reminders
+                        ) unverified += ref
+                    }
+                }
+                val published = dataLayer.publishTasksSnapshot(
+                    WearTasksSnapshotPayload(
+                        tasks = tasks,
+                        directories = directories,
+                        generatedAtEpochMs = System.currentTimeMillis(),
+                        completeCollectionIds = complete,
+                        requestId = requestId,
+                        fullDavx5Inventory = providerTasks != null,
+                        alarmsReadable = alarmsReadable,
+                        absoluteRemindersUnverified = unverified,
+                    ),
+                )
+                if (!published) {
+                    Log.w("DefaultSyncCoordinator", "Failed publishing tasks snapshot to Wear Data Layer.")
+                }
             }
         }
     }

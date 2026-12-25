@@ -1207,6 +1207,8 @@ class CompanionRelayAndDataLayerTest {
         assertThat(coordinator.syncNow(SyncTrigger.COMPANION_RELAY)).isInstanceOf(SyncOutcome.PartialConflict::class.java)
         assertThat(taskRepository.getTask(task.id)?.syncState).isEqualTo(SyncState.CONFLICT)
         assertThat(taskRepository.getPendingOperations().single().operation).isEqualTo(MutationOperation.DELETE)
+        assertThat(coordinator.resolveConflictAcceptServer(task.id)).isInstanceOf(SyncOutcome.Success::class.java)
+        assertThat(taskRepository.getTask(task.id)).isNull()
     }
 
     @Test
@@ -1235,6 +1237,33 @@ class CompanionRelayAndDataLayerTest {
         assertThat(layer.sentMutations.single().operation).isEqualTo("DELETE")
         assertThat(taskRepository.getPendingOperations()).isEmpty()
         assertThat(taskRepository.getTask(task.id)).isNull()
+    }
+
+    @Test
+    fun absentTransportDoesNotBlockSyncOrDiscardWithdrawal() = runTest(testDispatcher) {
+        settingsRepository.updateSyncConfig { it.copy(relayFallbackEnabled = true) }
+        val stale = settingsRepository.getSyncConfig()
+        settingsRepository.updateSyncConfig { it.copy(relayFallbackEnabled = false) }
+        val token = checkNotNull(settingsRepository.pendingRelayWithdrawal())
+        val coordinator = DefaultSyncCoordinator(
+            taskRepository, settingsRepository, CalDavClient(ioDispatcher = testDispatcher), ioDispatcher = testDispatcher,
+        )
+        assertThat(coordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Success::class.java)
+        assertThat(settingsRepository.pendingRelayWithdrawal()).isEqualTo(token)
+        settingsRepository.confirmRelayWithdrawal(token)
+        settingsRepository.withRelayConsent(stale) { error("Stale consent published after withdrawal") }
+    }
+
+    @Test
+    fun withdrawnDeleteDoesNotConflictWithNewerImport() = runTest(testDispatcher) {
+        val task = TodoTask("old", "old", "dmfs:1", "Original")
+        taskRepository.applyRemoteSyncResult(task.collectionId, listOf(task))
+        taskRepository.deleteLocalTask(task.id)
+        val deletion = taskRepository.getPendingOperations().single()
+        taskRepository.importTasks(listOf(task.copy(summary = "Imported")), task.collectionId)
+        assertThat(taskRepository.markMutationConflict(task.id, "withdrawn", deletion)).isFalse()
+        assertThat(taskRepository.getTask(task.id)?.syncState).isEqualTo(SyncState.PENDING_UPDATE)
+        assertThat(taskRepository.getPendingOperations().single().operation).isEqualTo(MutationOperation.UPDATE)
     }
 
     @Test
@@ -1282,6 +1311,165 @@ class CompanionRelayAndDataLayerTest {
         assertThat(layer.snapshot?.requestId).isEqualTo("test")
         assertThat(layer.snapshot?.completeCollectionIds).containsExactly("local")
         assertThat(layer.snapshot?.tasks).isEmpty()
+    }
+
+    @Test
+    fun localOnlyRelayRequest_optOutDuringCleanup_doesNotConfirmWithdrawalOrPublish() = runTest(testDispatcher) {
+        val cleanupStarted = CompletableDeferred<Unit>()
+        val allowCleanupFinish = CompletableDeferred<Unit>()
+        val published = mutableListOf<WearTasksSnapshotPayload>()
+        val layer = object : WearDataLayerClient {
+            override suspend fun isWatchAppInstalled(): Boolean = true
+            override suspend fun getConnectedNodes(): List<WearNodeInfo> =
+                listOf(WearNodeInfo("watch", "Watch", true))
+            override suspend fun pushSyncConfig(config: SyncConfig): Boolean = true
+            override suspend fun readLatestSyncConfig(): SyncConfig? = null
+            override suspend fun clearTasksSnapshot(): Boolean {
+                cleanupStarted.complete(Unit)
+                allowCleanupFinish.await()
+                return true
+            }
+            override suspend fun clearSyncConfig(): Boolean = true
+            override suspend fun publishTasksSnapshot(snapshot: WearTasksSnapshotPayload): Boolean {
+                published += snapshot
+                return true
+            }
+            override suspend fun readLatestTasksSnapshot(nodeId: String): WearTasksSnapshotPayload? = null
+            override suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int = 0
+            override suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int = 0
+        }
+        settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.LOCAL_ONLY, relayFallbackEnabled = true) }
+        val coordinator = DefaultSyncCoordinator(
+            taskRepository, settingsRepository, CalDavClient(ioDispatcher = testDispatcher),
+            wearDataLayerClient = layer, ioDispatcher = testDispatcher,
+        )
+
+        val syncDeferred = async {
+            coordinator.syncRelayRequest(WearSyncRequestPayload(SyncTrigger.COMPANION_RELAY, 1L, requestId = "r1"))
+        }
+        cleanupStarted.await()
+        settingsRepository.updateSyncConfig { it.copy(relayFallbackEnabled = false) }
+        val token = checkNotNull(settingsRepository.pendingRelayWithdrawal())
+        allowCleanupFinish.complete(Unit)
+
+        assertThat(syncDeferred.await()).isInstanceOf(SyncOutcome.Success::class.java)
+        assertThat(published).isEmpty()
+        assertThat(settingsRepository.pendingRelayWithdrawal()).isEqualTo(token)
+    }
+
+    @Test
+    fun davx5Sync_optOutAndModeSwitchDuringFetch_succeedsWithoutPublishingOrClearingWithdrawal() =
+        runTest(testDispatcher) {
+            val layer = FakeWearDataLayerClient(listOf(WearNodeInfo("watch", "Watch", true)), null)
+            val bridge = object : DmfsTasksBridge {
+                override suspend fun checkAvailability(): DmfsAvailability = DmfsAvailability.Available
+                override suspend fun fetchAllTasks(): DmfsFetchResult {
+                    settingsRepository.updateSyncConfig {
+                        it.copy(mode = SyncMode.LOCAL_ONLY, relayFallbackEnabled = false)
+                    }
+                    return DmfsFetchResult(emptyList(), emptyMap())
+                }
+                override suspend fun upsertTask(task: TodoTask): String? = null
+                override suspend fun deleteTask(taskUid: String, collectionId: String): Boolean = true
+            }
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER, relayFallbackEnabled = true) }
+            val coordinator = DefaultSyncCoordinator(
+                taskRepository, settingsRepository, CalDavClient(ioDispatcher = testDispatcher),
+                dmfsTasksBridge = bridge, wearDataLayerClient = layer, ioDispatcher = testDispatcher,
+            )
+
+            assertThat(coordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(layer.snapshot).isNull()
+            assertThat(settingsRepository.pendingRelayWithdrawal()).isNotNull()
+        }
+
+    @Test
+    fun unassignedLocalDelete_withSameIdAndUidInOtherDavx5List_retiresAndShowsOtherTask() =
+        runTest(testDispatcher) {
+            val created = taskRepository.upsertLocalTask(
+                TodoTask(id = "u-dup", uid = "u-dup", collectionId = "local", summary = "Cancelled local"),
+            )
+            val otherListTask = TodoTask(
+                id = "u-dup",
+                uid = "u-dup",
+                collectionId = "dmfs:2",
+                summary = "Other list",
+                syncState = SyncState.SYNCED,
+            )
+            val createArrived = CompletableDeferred<Unit>()
+            val allowCreateFinish = CompletableDeferred<Unit>()
+            val layer = object : WearDataLayerClient {
+                var snapshot = WearTasksSnapshotPayload(
+                    tasks = listOf(otherListTask),
+                    directories = listOf(CalDavDirectory("dmfs:2", "Other", setOf("VTODO"), supportsVTodo = true)),
+                    generatedAtEpochMs = 1L,
+                    completeCollectionIds = setOf("dmfs:2"),
+                    fullDavx5Inventory = true,
+                )
+                private var echoedId: String? = null
+                override suspend fun isWatchAppInstalled(): Boolean = true
+                override suspend fun getConnectedNodes(): List<WearNodeInfo> =
+                    listOf(WearNodeInfo("phone", "Phone", true))
+                override suspend fun pushSyncConfig(config: SyncConfig): Boolean = true
+                override suspend fun readLatestSyncConfig(): SyncConfig? = null
+                override suspend fun publishTasksSnapshot(snapshot: WearTasksSnapshotPayload): Boolean = true
+                override suspend fun readLatestTasksSnapshot(nodeId: String) = snapshot.copy(requestId = echoedId)
+                override suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int {
+                    echoedId = request.requestId
+                    return 1
+                }
+                override suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int {
+                    if (mutation.operation == MutationOperation.CREATE.name && !createArrived.isCompleted) {
+                        createArrived.complete(Unit)
+                        allowCreateFinish.await()
+                    }
+                    return 1
+                }
+            }
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.COMPANION_RELAY) }
+            val coordinator = DefaultSyncCoordinator(
+                taskRepository, settingsRepository, CalDavClient(ioDispatcher = testDispatcher),
+                wearDataLayerClient = layer, ioDispatcher = testDispatcher,
+            )
+
+            // Queue a local tombstone with the same id and uid as the dmfs:2 task
+            val sync1 = async { coordinator.syncNow(SyncTrigger.LOCAL_MUTATION) }
+            createArrived.await()
+            taskRepository.deleteLocalTask(created.id)
+            allowCreateFinish.complete(Unit)
+            assertThat(sync1.await()).isInstanceOf(SyncOutcome.Success::class.java)
+
+            // Send the committed local DELETE against the full DAVx5 inventory containing dmfs:2/u-dup
+            assertThat(coordinator.syncNow(SyncTrigger.COMPANION_RELAY)).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(taskRepository.getPendingOperations()).isEmpty()
+            val visible = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+            assertThat(visible.map { it.collectionId to it.summary }).containsExactly("dmfs:2" to "Other list")
+        }
+
+    @Test
+    fun emptyFullDavx5Inventory_clearsWithdrawnDirectories() = runTest(testDispatcher) {
+        settingsRepository.saveDirectories(
+            listOf(CalDavDirectory("dmfs:1", "Work", setOf("VTODO"), supportsVTodo = true)),
+        )
+        assertThat(settingsRepository.observeDirectories().first()).hasSize(1)
+        val layer = FakeWearDataLayerClient(
+            nodes = listOf(WearNodeInfo("phone", "Phone", true)),
+            snapshot = WearTasksSnapshotPayload(
+                tasks = emptyList(),
+                directories = emptyList(),
+                generatedAtEpochMs = System.currentTimeMillis(),
+                completeCollectionIds = emptySet(),
+                fullDavx5Inventory = true,
+            ),
+        )
+        settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.COMPANION_RELAY) }
+        val coordinator = DefaultSyncCoordinator(
+            taskRepository, settingsRepository, CalDavClient(ioDispatcher = testDispatcher),
+            wearDataLayerClient = layer, ioDispatcher = testDispatcher,
+        )
+
+        assertThat(coordinator.syncNow(SyncTrigger.COMPANION_RELAY)).isInstanceOf(SyncOutcome.Success::class.java)
+        assertThat(settingsRepository.observeDirectories().first()).isEmpty()
     }
 
     private class FakeWearDataLayerClient(

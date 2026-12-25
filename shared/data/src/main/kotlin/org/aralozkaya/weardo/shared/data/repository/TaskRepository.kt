@@ -67,7 +67,10 @@ interface TaskRepository {
         expectedMutationSeqId: Long? = null,
         expectedOperation: MutationOperation? = null,
     )
-    suspend fun markMutationConflict(taskId: String, errorMessage: String? = null)
+    suspend fun stageCalDavCreate(taskId: String, seqId: Long, collectionUrl: String, href: String): Boolean
+    suspend fun markMutationConflict(
+        taskId: String, errorMessage: String? = null, expectedMutation: PendingMutation? = null,
+    ): Boolean
     suspend fun markMutationRetry(seqId: Long, errorMessage: String?)
     suspend fun ensurePendingDeleteTombstone(task: TodoTask) {}
     suspend fun migrateLocalTaskToRemoteCollection(
@@ -172,26 +175,26 @@ class RoomTaskRepository(
                 val isUnsyncedCreate = existing.task.syncState == SyncState.PENDING_CREATE ||
                     (mutations.any { it.operation == MutationOperation.CREATE } && existing.task.etag == null)
 
-                if (isUnsyncedCreate) {
+                val attempted = mutations.firstOrNull { it.operation == MutationOperation.CREATE && it.attemptedCreateHref != null }
+                if (isUnsyncedCreate && attempted == null) {
                     outboxDao.deleteForTask(id)
                     taskDao.deleteTaskById(id)
                 } else {
                     outboxDao.deleteForTask(id)
-                    taskDao.updateSyncMetadata(
-                        id = id,
-                        syncState = SyncState.PENDING_DELETE,
-                        etag = existing.task.etag,
-                        remoteHref = existing.task.remoteHref,
-                        updatedAt = now,
+                    val collection = attempted?.collectionId ?: existing.task.collectionId
+                    val href = attempted?.attemptedCreateHref ?: existing.task.remoteHref
+                    val etag = if (attempted == null) existing.task.etag else null
+                    updateTaskMetadataPreservingReminders(
+                        existing, collection, SyncState.PENDING_DELETE, etag, href, now,
                     )
                     outboxDao.upsert(
                         PendingMutationEntity(
                             taskId = id,
                             taskUid = existing.task.uid,
-                            collectionId = existing.task.collectionId,
+                            collectionId = collection,
                             operation = MutationOperation.DELETE,
-                            expectedEtag = existing.task.etag,
-                            remoteHref = existing.task.remoteHref,
+                            expectedEtag = etag,
+                            remoteHref = href,
                             payloadJson = null,
                             createdAt = now,
                         ),
@@ -313,7 +316,8 @@ class RoomTaskRepository(
             PendingMutationEntity(
                 taskId = resolvedId,
                 taskUid = resolvedUid,
-                collectionId = normalized.collectionId,
+                collectionId = existingCreate?.takeIf { it.attemptedCreateHref != null }?.collectionId ?: normalized.collectionId,
+                attemptedCreateHref = existingCreate?.attemptedCreateHref,
                 operation = nextOperation,
                 expectedEtag = preservedEtag ?: existingUpdate?.expectedEtag,
                 remoteHref = normalized.remoteHref ?: existingCreate?.remoteHref ?: existingUpdate?.remoteHref,
@@ -485,6 +489,7 @@ class RoomTaskRepository(
                                 outboxDao.upsert(
                                     mutation.copy(
                                         collectionId = targetCollectionId,
+                                        attemptedCreateHref = null,
                                         operation = MutationOperation.UPDATE,
                                         expectedEtag = normalizedEtag,
                                         remoteHref = resolvedHref,
@@ -576,23 +581,46 @@ class RoomTaskRepository(
         return true
     }
 
-    override suspend fun markMutationConflict(taskId: String, errorMessage: String?) =
-        withContext(ioDispatcher) {
-            val now = clockNow()
-            accountWrites.write {
-                database.withTransaction {
-                    val existing = taskDao.getTaskById(taskId) ?: return@withTransaction
-                    taskDao.updateSyncMetadata(
-                        id = taskId,
-                        syncState = SyncState.CONFLICT,
-                        etag = existing.task.etag,
-                        remoteHref = existing.task.remoteHref,
-                        updatedAt = now,
-                    )
-                    outboxDao.setLastErrorForTask(taskId, errorMessage)
-                }
+    // Persist the destination before network I/O. If a DELETE races an uncertain PUT,
+    // Room can retain a tombstone even if the process never sees a response.
+    override suspend fun stageCalDavCreate(
+        taskId: String, seqId: Long, collectionUrl: String, href: String,
+    ): Boolean = withContext(ioDispatcher) {
+        accountWrites.write {
+            database.withTransaction {
+                val create = outboxDao.getForTask(taskId).singleOrNull {
+                    it.seqId == seqId && it.operation == MutationOperation.CREATE
+                } ?: return@withTransaction false
+                outboxDao.upsert(create.copy(collectionId = collectionUrl, attemptedCreateHref = href, remoteHref = href))
+                true
             }
         }
+    }
+
+    override suspend fun markMutationConflict(
+        taskId: String, errorMessage: String?, expectedMutation: PendingMutation?,
+    ): Boolean = withContext(ioDispatcher) {
+        val now = clockNow()
+        accountWrites.write {
+            database.withTransaction {
+                val existing = taskDao.getTaskById(taskId) ?: return@withTransaction false
+                if (expectedMutation != null && outboxDao.getForTask(taskId).none {
+                        it.seqId == expectedMutation.seqId && it.operation == expectedMutation.operation &&
+                            it.collectionId == expectedMutation.collectionId
+                    }
+                ) return@withTransaction false
+                taskDao.updateSyncMetadata(
+                    id = taskId,
+                    syncState = SyncState.CONFLICT,
+                    etag = existing.task.etag,
+                    remoteHref = existing.task.remoteHref,
+                    updatedAt = now,
+                )
+                outboxDao.setLastErrorForTask(taskId, errorMessage)
+                true
+            }
+        }
+    }
 
     override suspend fun markMutationRetry(seqId: Long, errorMessage: String?) =
         withContext(ioDispatcher) {

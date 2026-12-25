@@ -120,4 +120,5 @@ data class PendingMutationEntity(
     val createdAt: Instant,
     val retryCount: Int = 0,
     val lastError: String? = null,
+    val attemptedCreateHref: String? = null,
 )

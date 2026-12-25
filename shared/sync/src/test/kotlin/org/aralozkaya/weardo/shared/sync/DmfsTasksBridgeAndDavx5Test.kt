@@ -777,6 +777,19 @@ class DmfsTasksBridgeAndDavx5Test {
     }
 
     @Test
+    fun davx5NeverRoutesCalDavWorkToFirstList() = runTest(testDispatcher) {
+        val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+            .create(DmfsTasksContract.AUTHORITY).get()
+        provider.insertTaskList("Tasks")
+        settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+        val task = TodoTask("foreign", "foreign", "https://example.com/private/", "Private")
+        taskRepository.upsertLocalTask(task)
+        coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+        assertThat(provider.allTaskRows()).isEmpty()
+        assertThat(taskRepository.getPendingOperations().single().collectionId).isEqualTo(task.collectionId)
+    }
+
+    @Test
     fun coincidentAbsoluteAlarmsSurviveProviderRoundTrip() = runTest(testDispatcher) {
         val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
             .create(DmfsTasksContract.AUTHORITY).get()
