@@ -1192,4 +1192,107 @@ class WearDoDatabaseAndRepositoryTest {
             assertThat(cleanup.attemptedCreateHref).isEqualTo(stagedHref)
             assertThat(cleanup.payload?.summary).isEqualTo("Staged local draft")
         }
+
+    @Test
+    fun deleteLocalTask_repeatedDeletion_preservesExistingDeleteDestinationAndRecoveryMetadata(): Unit =
+        runTest(testDispatcher) {
+            val colId = "dmfs:1"
+            val dirtyRemote = repository.upsertLocalTask(
+                TodoTask(
+                    id = "dmfs-dirty",
+                    uid = "u-repeat-del",
+                    collectionId = colId,
+                    summary = "Dirty remote row",
+                    updatedAt = now,
+                ),
+            )
+            val draft = repository.upsertLocalTask(
+                TodoTask(
+                    id = "local-repeat-del",
+                    uid = "u-repeat-del",
+                    collectionId = "local",
+                    summary = "Draft to cancel",
+                    updatedAt = now,
+                ),
+            )
+            val createSeqId = repository.getPendingOperations().single { it.taskId == draft.id }.seqId
+            assertThat(repository.stagePendingCreate(draft.id, createSeqId, colId, attemptedHref = "")).isTrue()
+
+            repository.deleteLocalTask(draft.id)
+            assertThat(repository.getTask(draft.id)?.collectionId).isEqualTo("local")
+            assertThat(repository.getTask(draft.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+
+            // Repeated delete (e.g., Keep Local) must keep the staged DELETE destination and metadata intact.
+            repository.deleteLocalTask(draft.id)
+
+            val preservedDirty = repository.getTask(dirtyRemote.id)!!
+            assertThat(preservedDirty.summary).isEqualTo("Dirty remote row")
+            assertThat(preservedDirty.syncState).isEqualTo(SyncState.PENDING_CREATE)
+
+            val cleanup = repository.getPendingOperations().single { it.taskId == draft.id }
+            assertThat(cleanup.operation).isEqualTo(MutationOperation.DELETE)
+            assertThat(cleanup.collectionId).isEqualTo(colId)
+            assertThat(cleanup.attemptedCreateHref).isEqualTo("")
+            assertThat(cleanup.payload?.summary).isEqualTo("Draft to cancel")
+        }
+
+    @Test
+    fun applyRemoteSyncResult_boundLocalTombstone_suppressesOnlyTargetCollection(): Unit =
+        runTest(testDispatcher) {
+            val colA = "https://cal.example.com/dav/colA/"
+            val colB = "https://cal.example.com/dav/colB/"
+            val syncedA = TodoTask(
+                id = "a-sync",
+                uid = "u-scoped",
+                collectionId = colA,
+                summary = "Synced in A",
+                etag = "\"e-a\"",
+                remoteHref = "${colA}existing.ics",
+                syncState = SyncState.SYNCED,
+                updatedAt = now,
+            )
+            repository.applyRemoteSyncResult(colA, listOf(syncedA))
+
+            val draft = repository.upsertLocalTask(
+                TodoTask(
+                    id = "local-bound-tomb",
+                    uid = "u-scoped",
+                    collectionId = "local",
+                    summary = "Staged for A",
+                    updatedAt = now,
+                ),
+            )
+            val seq = repository.getPendingOperations().single { it.taskId == draft.id }.seqId
+            assertThat(repository.stagePendingCreate(draft.id, seq, colA, "${colA}u-scoped.ics")).isTrue()
+            repository.deleteLocalTask(draft.id)
+
+            // Draft remains in "local" with DELETE bound to colA.
+            assertThat(repository.getTask(draft.id)?.collectionId).isEqualTo("local")
+
+            // Importing same UID into colB must NOT be suppressed by colA-bound local tombstone.
+            val remoteB = TodoTask(
+                id = "b-sync",
+                uid = "u-scoped",
+                collectionId = colB,
+                summary = "Visible in B",
+                etag = "\"e-b\"",
+                remoteHref = "${colB}u-scoped.ics",
+                syncState = SyncState.SYNCED,
+            )
+            repository.applyRemoteSyncResult(colB, listOf(remoteB))
+            assertThat(repository.getTask("b-sync")?.summary).isEqualTo("Visible in B")
+
+            // Unbound "local" tombstone still suppresses uncached remote tasks.
+            repository.ensurePendingDeleteTombstone(
+                TodoTask(id = "unbound-tomb", uid = "u-unbound", collectionId = "local", summary = "Unbound"),
+            )
+            repository.applyRemoteSyncResult(
+                colB,
+                listOf(
+                    remoteB,
+                    TodoTask(id = "b-suppressed", uid = "u-unbound", collectionId = colB, summary = "Suppressed"),
+                ),
+            )
+            assertThat(repository.getTask("b-suppressed")).isNull()
+        }
 }

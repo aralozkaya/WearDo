@@ -1081,6 +1081,61 @@ class CalDavClientTest {
         val result = client.fetchTasks(server.url("/old-base/tasks/").toString(), creds)
         assertThat(result.items).hasSize(1)
         assertThat(result.items.single().href).endsWith("/new-base/tasks/item-1.ics")
+        assertThat(result.redirected).isTrue()
+        assertThat(result.permanentRedirect).isTrue()
+        assertThat(result.collectionUrl).endsWith("/new-base/tasks/")
+        assertThat(result.tasks.single().collectionId).isEqualTo(result.collectionUrl)
+    }
+
+    @Test
+    fun fetchTasks_rejectsOutOfCollectionReportItem() = runTest(testDispatcher) {
+        val server = serverRule.server
+        server.enqueue(
+            MockResponse.Builder()
+                .code(207)
+                .body(
+                    """
+                    <?xml version="1.0" encoding="utf-8"?>
+                    <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+                      <D:response>
+                        <D:href>/other/foreign.ics</D:href>
+                        <D:propstat>
+                          <D:prop>
+                            <D:getetag>"e1"</D:getetag>
+                            <C:calendar-data>BEGIN:VCALENDAR
+                    VERSION:2.0
+                    BEGIN:VTODO
+                    UID:foreign
+                    SUMMARY:Foreign item
+                    END:VTODO
+                    END:VCALENDAR</C:calendar-data>
+                          </D:prop>
+                          <D:status>HTTP/1.1 200 OK</D:status>
+                        </D:propstat>
+                      </D:response>
+                    </D:multistatus>
+                    """.trimIndent(),
+                )
+                .build(),
+        )
+
+        val err = runCatching {
+            client.fetchTasks(server.url("/dav/tasks/").toString(), creds)
+        }.exceptionOrNull()
+        assertThat(err).isInstanceOf(CalDavSecurityException::class.java)
+    }
+
+    @Test
+    fun upsertTaskWithUrl_returnsRedirectedFinalUrl() = runTest(testDispatcher) {
+        val server = serverRule.server
+        val collectionUrl = server.url("/dav/tasks/").toString()
+        val task = TodoTask(id = "u-put-redir", uid = "u-put-redir", collectionId = collectionUrl, summary = "Moved")
+        server.enqueue(MockResponse.Builder().code(307).addHeader("Location", "/dav/tasks/canonical.ics").build())
+        server.enqueue(MockResponse.Builder().code(201).addHeader("ETag", "\"etag-moved\"").build())
+
+        val result = client.upsertTaskWithUrl(collectionUrl, task, creds)
+        assertThat(result.etag).isEqualTo("\"etag-moved\"")
+        assertThat(result.finalUrl).endsWith("/dav/tasks/canonical.ics")
     }
 
     @Test

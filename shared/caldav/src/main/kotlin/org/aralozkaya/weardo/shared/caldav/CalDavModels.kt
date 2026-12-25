@@ -43,12 +43,19 @@ data class CalDavFetchedTask(
     val etag: String?,
 )
 
+data class CalDavUpsertResult(
+    val etag: String,
+    val finalUrl: String,
+)
+
 data class CalDavFetchResult(
     val collectionUrl: String,
     val tasks: List<TodoTask>,
     val items: List<CalDavFetchedTask> = emptyList(),
     val ctag: String? = null,
     val syncToken: String? = null,
+    val redirected: Boolean = false,
+    val permanentRedirect: Boolean = false,
 )
 
 sealed interface CalDavTaskLookup {

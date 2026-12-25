@@ -807,17 +807,22 @@ class DmfsTasksBridgeAndDavx5Test {
             )
             settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
 
-            // 1. Non-cancelled colliding CREATE marks CONFLICT without overwriting existing row
+            // 1. Fresh "local" colliding CREATE marks CONFLICT on the FIRST sync using staged mutation identity
             val localCreate = taskRepository.upsertLocalTask(
-                TodoTask(id = "local-dup-1", uid = "shared-uid", collectionId = collection, summary = "Attempted create"),
+                TodoTask(id = "local-dup-1", uid = "shared-uid", collectionId = "local", summary = "Attempted create"),
             )
             val conflictOutcome = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
             assertThat(conflictOutcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
             assertThat(taskRepository.getTask(localCreate.id)?.syncState).isEqualTo(SyncState.CONFLICT)
             assertThat(provider.allTaskRows().single()[DmfsTasksContract.Tasks.TITLE]).isEqualTo("Pre-existing task")
 
+            // Explicit Keep Local resolves the CREATE collision by updating the provider row
+            val keepOutcome = coordinator.resolveConflictKeepLocal(localCreate.id)
+            assertThat(keepOutcome).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(provider.allTaskRows().single()[DmfsTasksContract.Tasks.TITLE]).isEqualTo("Attempted create")
+            assertThat(taskRepository.getPendingOperations()).isEmpty()
+
             // 2. Cancelled colliding CREATE retires locally without deleting or overwriting existing row
-            taskRepository.markMutationSynced(localCreate.id, newEtag = null, expectedOperation = MutationOperation.CREATE)
             val cancelCreate = taskRepository.upsertLocalTask(
                 TodoTask(id = "local-dup-2", uid = "shared-uid", collectionId = "local", summary = "Cancelled create"),
             )
@@ -835,7 +840,7 @@ class DmfsTasksBridgeAndDavx5Test {
             val cancelOutcome = racingCoordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
             assertThat(cancelOutcome).isInstanceOf(SyncOutcome.Success::class.java)
             assertThat(provider.allTaskRows()).hasSize(1)
-            assertThat(provider.allTaskRows().single()[DmfsTasksContract.Tasks.TITLE]).isEqualTo("Pre-existing task")
+            assertThat(provider.allTaskRows().single()[DmfsTasksContract.Tasks.TITLE]).isEqualTo("Attempted create")
             assertThat(taskRepository.getTask(cancelCreate.id)).isNull()
             assertThat(taskRepository.getPendingOperations()).isEmpty()
         }
@@ -849,7 +854,7 @@ class DmfsTasksBridgeAndDavx5Test {
             val collection = ContentResolverDmfsTasksBridge.collectionIdForList(listId)
             settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
 
-            // 1. Matching row written before crash -> deleted cleanly on next sync
+            // 1. Matching row present after crash -> marks CONFLICT without auto-deleting, then Keep Local deletes it
             val matchTask = taskRepository.upsertLocalTask(
                 TodoTask(id = "stage-match", uid = "stage-match", collectionId = "local", summary = "Staged DAVx5"),
             )
@@ -867,7 +872,12 @@ class DmfsTasksBridgeAndDavx5Test {
             taskRepository.deleteLocalTask(matchTask.id)
 
             val matchOutcome = coordinator.syncNow(SyncTrigger.PERIODIC)
-            assertThat(matchOutcome).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(matchOutcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            assertThat(provider.allTaskRows()).hasSize(1)
+            assertThat(taskRepository.getTask(matchTask.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+
+            val keepDeleteOutcome = coordinator.resolveConflictKeepLocal(matchTask.id)
+            assertThat(keepDeleteOutcome).isInstanceOf(SyncOutcome.Success::class.java)
             assertThat(provider.allTaskRows()).isEmpty()
             assertThat(taskRepository.getTask(matchTask.id)).isNull()
             assertThat(taskRepository.getPendingOperations()).isEmpty()
@@ -894,6 +904,20 @@ class DmfsTasksBridgeAndDavx5Test {
             assertThat(provider.allTaskRows()).hasSize(1)
             assertThat(provider.allTaskRows().single()[DmfsTasksContract.Tasks.TITLE]).isEqualTo("Modified in provider")
             assertThat(taskRepository.getTask(modTask.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+
+            // 3. Absent row -> auto-retires cleanly
+            val absentTask = taskRepository.upsertLocalTask(
+                TodoTask(id = "stage-absent", uid = "stage-absent", collectionId = "local", summary = "Never inserted"),
+            )
+            val absentSeq = taskRepository.getPendingOperations().single { it.taskId == absentTask.id }.seqId
+            assertThat(taskRepository.stagePendingCreate(absentTask.id, absentSeq, collection, attemptedHref = "")).isTrue()
+            taskRepository.deleteLocalTask(absentTask.id)
+            taskRepository.markMutationSynced(modTask.id, newEtag = null, expectedOperation = MutationOperation.DELETE)
+
+            val absentOutcome = coordinator.syncNow(SyncTrigger.PERIODIC)
+            assertThat(absentOutcome).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(taskRepository.getTask(absentTask.id)).isNull()
+            assertThat(taskRepository.getPendingOperations()).isEmpty()
         }
 
     @Test

@@ -170,7 +170,19 @@ class CalDavClient(
         task: TodoTask,
         credentials: CalDavCredentials,
         authorizedOrigin: HttpUrl? = null,
-    ): String = withContext(ioDispatcher) {
+    ): String = upsertTaskWithUrl(
+        collectionUrl = collectionUrl,
+        task = task,
+        credentials = credentials,
+        authorizedOrigin = authorizedOrigin,
+    ).etag
+
+    suspend fun upsertTaskWithUrl(
+        collectionUrl: String,
+        task: TodoTask,
+        credentials: CalDavCredentials,
+        authorizedOrigin: HttpUrl? = null,
+    ): CalDavUpsertResult = withContext(ioDispatcher) {
         val baseUrl = collectionUrl.toHttpUrlOrNull()
             ?: throw CalDavParseException("Invalid collection URL: $collectionUrl")
         val trustedOrigin = authorizedOrigin ?: baseUrl
@@ -196,7 +208,7 @@ class CalDavClient(
             headers["If-None-Match"] = "*"
         }
 
-        val responseEtag = executeWithRedirects(
+        executeWithRedirects(
             initialUrl = taskUrl,
             method = "PUT",
             body = requestBody,
@@ -233,11 +245,12 @@ class CalDavClient(
                         message = appendErrorDetail("PUT failed with HTTP ${response.code}", detail),
                     )
                 }
-                else -> EtagUtils.normalizeEtag(response.header("ETag"))
+                else -> CalDavUpsertResult(
+                    etag = EtagUtils.normalizeEtag(response.header("ETag")) ?: "",
+                    finalUrl = response.request.url.toString(),
+                )
             }
         }
-
-        responseEtag ?: ""
     }
 
     suspend fun deleteTask(
@@ -310,6 +323,9 @@ class CalDavClient(
             }
         }
     }
+
+    internal fun isSameCollectionUrl(a: HttpUrl, b: HttpUrl): Boolean =
+        a.hasSameOriginAs(b) && a.encodedPath.trimEnd('/') == b.encodedPath.trimEnd('/')
 
     internal fun isWithinCollection(collectionUrl: HttpUrl, resourceUrl: HttpUrl): Boolean {
         if (!collectionUrl.hasSameOriginAs(resourceUrl)) return false
@@ -473,6 +489,14 @@ class CalDavClient(
     private data class XmlResult(
         val finalUrl: HttpUrl,
         val doc: Document,
+        val redirected: Boolean = false,
+        val permanentRedirect: Boolean = false,
+    )
+
+    private data class RedirectedResult<T>(
+        val value: T,
+        val redirected: Boolean,
+        val allPermanent: Boolean,
     )
 
     private fun executeXmlDav(
@@ -482,45 +506,53 @@ class CalDavClient(
         body: RequestBody,
         credentials: CalDavCredentials,
         authorizedOrigin: HttpUrl = url,
-    ): XmlResult = executeWithRedirects(
-        initialUrl = url,
-        method = method,
-        body = body,
-        headers = mapOf("Depth" to depth),
-        credentials = credentials,
-        authorizedOrigin = authorizedOrigin,
-    ) { response ->
-        when {
-            response.code == 401 || response.code == 403 -> {
-                val detail = extractServerErrorDetail(response)
-                throw CalDavAuthException(
-                    statusCode = response.code,
-                    message = appendErrorDetail(
-                        "CalDAV authentication failed (${response.code}) at ${response.request.url}",
-                        detail,
-                    ),
-                )
+    ): XmlResult {
+        val tracked = executeWithRedirectsTracked(
+            initialUrl = url,
+            method = method,
+            body = body,
+            headers = mapOf("Depth" to depth),
+            credentials = credentials,
+            authorizedOrigin = authorizedOrigin,
+        ) { response ->
+            when {
+                response.code == 401 || response.code == 403 -> {
+                    val detail = extractServerErrorDetail(response)
+                    throw CalDavAuthException(
+                        statusCode = response.code,
+                        message = appendErrorDetail(
+                            "CalDAV authentication failed (${response.code}) at ${response.request.url}",
+                            detail,
+                        ),
+                    )
+                }
+                response.code == 404 -> {
+                    val detail = extractServerErrorDetail(response)
+                    throw CalDavNotFoundException(
+                        appendErrorDetail("CalDAV resource not found (404): ${response.request.url}", detail),
+                    )
+                }
+                response.code != 207 && !response.isSuccessful -> {
+                    val detail = extractServerErrorDetail(response)
+                    throw CalDavHttpException(
+                        statusCode = response.code,
+                        message = appendErrorDetail("CalDAV $method failed with HTTP ${response.code}", detail),
+                    )
+                }
             }
-            response.code == 404 -> {
-                val detail = extractServerErrorDetail(response)
-                throw CalDavNotFoundException(
-                    appendErrorDetail("CalDAV resource not found (404): ${response.request.url}", detail),
-                )
+            val responseBody = response.body.string()
+            if (responseBody.isBlank()) {
+                throw CalDavParseException("Empty XML response from ${response.request.url}")
             }
-            response.code != 207 && !response.isSuccessful -> {
-                val detail = extractServerErrorDetail(response)
-                throw CalDavHttpException(
-                    statusCode = response.code,
-                    message = appendErrorDetail("CalDAV $method failed with HTTP ${response.code}", detail),
-                )
-            }
+            val doc = parseXml(responseBody)
+            response.request.url to doc
         }
-        val responseBody = response.body.string()
-        if (responseBody.isBlank()) {
-            throw CalDavParseException("Empty XML response from ${response.request.url}")
-        }
-        val doc = parseXml(responseBody)
-        XmlResult(finalUrl = response.request.url, doc = doc)
+        return XmlResult(
+            finalUrl = tracked.value.first,
+            doc = tracked.value.second,
+            redirected = tracked.redirected,
+            permanentRedirect = tracked.redirected && tracked.allPermanent,
+        )
     }
 
     private fun <T> executeWithRedirects(
@@ -532,8 +564,30 @@ class CalDavClient(
         authorizedOrigin: HttpUrl = initialUrl,
         authorizedCollectionUrl: HttpUrl? = null,
         handler: (Response) -> T,
-    ): T {
+    ): T = executeWithRedirectsTracked(
+        initialUrl = initialUrl,
+        method = method,
+        body = body,
+        headers = headers,
+        credentials = credentials,
+        authorizedOrigin = authorizedOrigin,
+        authorizedCollectionUrl = authorizedCollectionUrl,
+        handler = handler,
+    ).value
+
+    private fun <T> executeWithRedirectsTracked(
+        initialUrl: HttpUrl,
+        method: String,
+        body: RequestBody?,
+        headers: Map<String, String>,
+        credentials: CalDavCredentials,
+        authorizedOrigin: HttpUrl = initialUrl,
+        authorizedCollectionUrl: HttpUrl? = null,
+        handler: (Response) -> T,
+    ): RedirectedResult<T> {
         var currentUrl = initialUrl
+        var redirected = false
+        var allPermanent = true
         val basicAuth = Credentials.basic(credentials.username, credentials.password, Charsets.UTF_8)
         val isMutating = method.equals("PUT", ignoreCase = true) ||
             method.equals("DELETE", ignoreCase = true) ||
@@ -599,9 +653,17 @@ class CalDavClient(
                                 "Refusing CalDAV $method redirect outside target collection $authorizedCollectionUrl: $nextUrl",
                             )
                         }
+                        redirected = true
+                        if (response.code != 301 && response.code != 308) {
+                            allPermanent = false
+                        }
                         currentUrl = nextUrl
                     } else {
-                        return handler(response)
+                        return RedirectedResult(
+                            value = handler(response),
+                            redirected = redirected,
+                            allPermanent = allPermanent,
+                        )
                     }
                 }
             } catch (ex: CalDavException) {
@@ -780,6 +842,8 @@ class CalDavClient(
         val items = mutableListOf<CalDavFetchedTask>()
         val allTasks = mutableListOf<TodoTask>()
 
+        val sameCollection = isSameCollectionUrl(targetUrl, xml.finalUrl)
+        val effectiveCollectionId = if (sameCollection) collectionId else xml.finalUrl.toString()
         val normalizedCollectionPath = targetUrl.encodedPath.trimEnd('/')
         val normalizedFinalCollectionPath = xml.finalUrl.encodedPath.trimEnd('/')
 
@@ -792,6 +856,11 @@ class CalDavClient(
             val path = resolvedHttpUrl.encodedPath.trimEnd('/')
             val isCollectionSelf = (resolvedHttpUrl.hasSameOriginAs(targetUrl) && path == normalizedCollectionPath) ||
                 (resolvedHttpUrl.hasSameOriginAs(xml.finalUrl) && path == normalizedFinalCollectionPath)
+            if (!isCollectionSelf && !isWithinCollection(xml.finalUrl, resolvedHttpUrl)) {
+                throw CalDavSecurityException(
+                    "Refusing CalDAV REPORT item outside collection ${xml.finalUrl}: $resolvedHref",
+                )
+            }
 
             val responseStatusText = firstDirectChildText(responseEl, DAV_NS, "status")
             if (!responseStatusText.isNullOrBlank()) {
@@ -853,7 +922,7 @@ class CalDavClient(
                 continue
             }
             val parsedTasks = try {
-                icsCodec.parseTasks(rawIcs, defaultCollectionId = collectionId)
+                icsCodec.parseTasks(rawIcs, defaultCollectionId = effectiveCollectionId)
             } catch (ex: IcsParseException) {
                 val uidHint = UID_HINT_REGEX.find(rawIcs)?.groupValues?.getOrNull(1)?.trim()
                 val contextLabel = if (!uidHint.isNullOrBlank()) {
@@ -868,7 +937,7 @@ class CalDavClient(
             }
             for (parsed in parsedTasks) {
                 val enriched = parsed.copy(
-                    collectionId = collectionId,
+                    collectionId = effectiveCollectionId,
                     etag = etag ?: parsed.etag,
                     remoteHref = resolvedHref,
                     syncState = SyncState.SYNCED,
@@ -885,9 +954,11 @@ class CalDavClient(
         }
 
         return CalDavFetchResult(
-            collectionUrl = collectionId,
+            collectionUrl = effectiveCollectionId,
             tasks = allTasks,
             items = items,
+            redirected = !sameCollection,
+            permanentRedirect = !sameCollection && xml.permanentRedirect,
         )
     }
 

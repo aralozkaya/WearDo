@@ -1946,7 +1946,7 @@ class DefaultSyncCoordinatorDirectCalDavTest {
                 )
             }
 
-            // 1. Matching server copy -> conditional DELETE using fetched strong ETag
+            // 1. Matching server copy -> marks actionable CONFLICT without auto-deleting; Keep Local completes DELETE
             val matchingTask = taskRepository.upsertLocalTask(
                 TodoTask(id = "c-match", uid = "c-match", collectionId = "local", summary = "Original staged"),
             )
@@ -1957,12 +1957,32 @@ class DefaultSyncCoordinatorDirectCalDavTest {
 
             val matchIcs = IcsCodec.exportTasks(listOf(matchingTask.copy(collectionId = colUrl)))
             server.enqueue(MockResponse.Builder().code(200).addHeader("ETag", "\"etag-rec-1\"").body(matchIcs).build())
-            server.enqueue(MockResponse.Builder().code(204).build())
             server.enqueue(MockResponse.Builder().code(207).body("""<D:multistatus xmlns:D="DAV:"/>""").build())
 
             val matchOutcome = coordinator.syncNow(SyncTrigger.PERIODIC)
-            assertThat(matchOutcome).isEqualTo(SyncOutcome.Success(syncedCollections = 1, pulledTasks = 0, pushedMutations = 1))
+            assertThat(matchOutcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
             assertThat(server.takeRequest().method).isEqualTo("GET")
+            assertThat(server.takeRequest().method).isEqualTo("REPORT")
+            assertThat(taskRepository.getTask(matchingTask.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+
+            val matchReport = """
+                <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+                  <D:response>
+                    <D:href>/dav/tasks/c-match.ics</D:href>
+                    <D:propstat>
+                      <D:prop><D:getetag>"etag-rec-1"</D:getetag><C:calendar-data><![CDATA[$matchIcs]]></C:calendar-data></D:prop>
+                      <D:status>HTTP/1.1 200 OK</D:status>
+                    </D:propstat>
+                  </D:response>
+                </D:multistatus>
+            """.trimIndent()
+            server.enqueue(MockResponse.Builder().code(207).body(matchReport).build())
+            server.enqueue(MockResponse.Builder().code(204).build())
+            server.enqueue(MockResponse.Builder().code(207).body("""<D:multistatus xmlns:D="DAV:"/>""").build())
+
+            val keepOutcome = coordinator.resolveConflictKeepLocal(matchingTask.id)
+            assertThat(keepOutcome).isEqualTo(SyncOutcome.Success(syncedCollections = 1, pulledTasks = 0, pushedMutations = 1))
+            assertThat(server.takeRequest().method).isEqualTo("REPORT")
             val delReq = server.takeRequest()
             assertThat(delReq.method).isEqualTo("DELETE")
             assertThat(delReq.target).isEqualTo("/dav/tasks/c-match.ics")
@@ -2116,4 +2136,161 @@ class DefaultSyncCoordinatorDirectCalDavTest {
             assertThat(deleteReq.target).isEqualTo("/dav/colA/u-bound.ics")
             assertThat(deleteReq.headers["If-Match"]).isEqualTo("\"e-staged\"")
         }
+
+    @Test
+    fun directCalDav_createRejectedWith412_clearsStagedFlagSoLocalDeleteRemovesDraft() = runTest(testDispatcher) {
+        val server = serverRule.server
+        val colUrl = server.url("/dav/tasks/").toString()
+        settingsRepository.updateSyncConfig {
+            it.copy(
+                mode = SyncMode.DIRECT_CALDAV,
+                serverUrl = server.url("/dav/").toString(),
+                username = "alice",
+                password = "secret",
+                selectedCollectionUrls = listOf(colUrl),
+            )
+        }
+        val draft = taskRepository.upsertLocalTask(
+            TodoTask(id = "collide-412", uid = "collide-412", collectionId = "local", summary = "Colliding draft"),
+        )
+        server.enqueue(MockResponse.Builder().code(412).build())
+        server.enqueue(MockResponse.Builder().code(207).body("""<D:multistatus xmlns:D="DAV:"/>""").build())
+
+        val outcome = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+        assertThat(outcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+        assertThat(taskRepository.getTask(draft.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+        assertThat(taskRepository.getPendingOperations().single().attemptedCreateHref).isNull()
+
+        // Deleting the draft after confirmed 412 rejection must remove it locally without queueing DELETE.
+        taskRepository.deleteLocalTask(draft.id)
+        assertThat(taskRepository.getTask(draft.id)).isNull()
+        assertThat(taskRepository.getPendingOperations()).isEmpty()
+    }
+
+    @Test
+    fun directCalDav_reportRedirect_acceptsPermanent301AndRejectsTemporary302() = runTest(testDispatcher) {
+        val server = serverRule.server
+        val oldCol = server.url("/old/tasks/").toString()
+        val newCol = server.url("/new/tasks/").toString()
+        val cached = TodoTask(id = "keep-me", uid = "keep-me", collectionId = oldCol, summary = "Cached task")
+        taskRepository.applyRemoteSyncResult(oldCol, listOf(cached))
+
+        settingsRepository.updateSyncConfig {
+            it.copy(
+                mode = SyncMode.DIRECT_CALDAV,
+                serverUrl = server.url("/").toString(),
+                username = "alice",
+                password = "secret",
+                selectedCollectionUrls = listOf(oldCol),
+            )
+        }
+
+        // 302 redirect must be rejected without replacing oldCol's cached task
+        server.enqueue(MockResponse.Builder().code(302).addHeader("Location", "/new/tasks/").build())
+        server.enqueue(MockResponse.Builder().code(207).body("""<D:multistatus xmlns:D="DAV:"/>""").build())
+        val tempOutcome = coordinator.syncNow(SyncTrigger.PERIODIC)
+        assertThat(tempOutcome).isInstanceOf(SyncOutcome.Failure::class.java)
+        assertThat((tempOutcome as SyncOutcome.Failure).retryable).isFalse()
+        assertThat(taskRepository.getTask(cached.id)).isNotNull()
+
+        // Permanent 301 redirect updates canonical collection URL so fetched tasks remain editable
+        val movedIcs = IcsCodec.exportTasks(listOf(TodoTask(id = "moved", uid = "moved", collectionId = newCol, summary = "Moved")))
+        val movedReport = """
+            <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+              <D:response>
+                <D:href>moved.ics</D:href>
+                <D:propstat>
+                  <D:prop><D:getetag>"e-m1"</D:getetag><C:calendar-data><![CDATA[$movedIcs]]></C:calendar-data></D:prop>
+                  <D:status>HTTP/1.1 200 OK</D:status>
+                </D:propstat>
+              </D:response>
+            </D:multistatus>
+        """.trimIndent()
+        server.enqueue(MockResponse.Builder().code(301).addHeader("Location", "/new/tasks/").build())
+        server.enqueue(MockResponse.Builder().code(207).body(movedReport).build())
+
+        val permOutcome = coordinator.syncNow(SyncTrigger.PERIODIC)
+        assertThat(permOutcome).isInstanceOf(SyncOutcome.Success::class.java)
+        assertThat(settingsRepository.getSyncConfig().selectedCollectionUrls).containsExactly(newCol)
+        val fetchedTask = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+            .single { it.uid == "moved" }
+        assertThat(fetchedTask.collectionId).isEqualTo(newCol)
+
+        taskRepository.upsertLocalTask(fetchedTask.copy(summary = "Edited after 301"))
+        server.enqueue(MockResponse.Builder().code(204).addHeader("ETag", "\"e-m2\"").build())
+        server.enqueue(MockResponse.Builder().code(207).body("""<D:multistatus xmlns:D="DAV:"/>""").build())
+        val editOutcome = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+        assertThat(editOutcome).isInstanceOf(SyncOutcome.Success::class.java)
+    }
+
+    @Test
+    fun directCalDav_putRedirectWithinCollection_deletesFinalUrlOnInFlightCancel() = runBlocking {
+        val server = serverRule.server
+        val colUrl = server.url("/dav/tasks/").toString()
+        settingsRepository.updateSyncConfig {
+            it.copy(
+                mode = SyncMode.DIRECT_CALDAV,
+                serverUrl = server.url("/dav/").toString(),
+                username = "alice",
+                password = "secret",
+                selectedCollectionUrls = listOf(colUrl),
+            )
+        }
+        taskRepository.upsertLocalTask(TodoTask(id = "redir-put", uid = "redir-put", collectionId = colUrl, summary = "Redirected"))
+
+        val putArrived = CountDownLatch(1)
+        val releasePut = CountDownLatch(1)
+        val deletedTargets = CopyOnWriteArrayList<String>()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.method) {
+                "PUT" -> if (request.target == "/dav/tasks/redir-put.ics") {
+                    MockResponse.Builder().code(307).addHeader("Location", "/dav/tasks/server-assigned.ics").build()
+                } else {
+                    putArrived.countDown()
+                    releasePut.await(5, TimeUnit.SECONDS)
+                    MockResponse.Builder().code(201).addHeader("ETag", "\"etag-final\"").build()
+                }
+                "DELETE" -> {
+                    deletedTargets += request.target
+                    MockResponse.Builder().code(204).build()
+                }
+                "REPORT" -> MockResponse.Builder().code(207).body("""<D:multistatus xmlns:D="DAV:"/>""").build()
+                else -> MockResponse.Builder().code(404).build()
+            }
+        }
+
+        val sync = async(Dispatchers.Default) { coordinator.syncNow(SyncTrigger.LOCAL_MUTATION) }
+        assertThat(putArrived.await(5, TimeUnit.SECONDS)).isTrue()
+        taskRepository.deleteLocalTask("redir-put")
+        releasePut.countDown()
+
+        assertThat(sync.await()).isInstanceOf(SyncOutcome.Success::class.java)
+        assertThat(deletedTargets).containsExactly("/dav/tasks/server-assigned.ics")
+        assertThat(taskRepository.getTask("redir-put")).isNull()
+    }
+
+    @Test
+    fun directCalDav_unusableExplicitSelection_failsWithoutFallbackToOtherCollection() = runTest(testDispatcher) {
+        val server = serverRule.server
+        val fallbackCol = server.url("/dav/unselected/").toString()
+        settingsRepository.saveDirectories(
+            listOf(CalDavDirectory(fallbackCol, "Unselected", setOf("VTODO"), supportsVTodo = true)),
+        )
+        settingsRepository.updateSyncConfig {
+            it.copy(
+                mode = SyncMode.DIRECT_CALDAV,
+                serverUrl = server.url("/dav/").toString(),
+                username = "alice",
+                password = "secret",
+                selectedCollectionUrls = listOf("https://other-origin.example/dav/tasks/"),
+            )
+        }
+        taskRepository.upsertLocalTask(TodoTask(id = "u-unassigned", uid = "u-unassigned", collectionId = "local", summary = "Stay local"))
+
+        val outcome = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+        assertThat(outcome).isInstanceOf(SyncOutcome.Failure::class.java)
+        assertThat((outcome as SyncOutcome.Failure).retryable).isFalse()
+        assertThat(server.requestCount).isEqualTo(0)
+        assertThat(taskRepository.getPendingOperations().single().collectionId).isEqualTo("local")
+    }
 }

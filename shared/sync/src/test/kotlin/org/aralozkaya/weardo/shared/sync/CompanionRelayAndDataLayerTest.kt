@@ -1472,6 +1472,36 @@ class CompanionRelayAndDataLayerTest {
         assertThat(settingsRepository.observeDirectories().first()).isEmpty()
     }
 
+    @Test
+    fun acceptServerRelay_withdrawnCollection_succeedsEvenWhenAlarmsUnreadable() = runTest(testDispatcher) {
+        val task = TodoTask("w-gone", "w-gone", "dmfs:1", "Withdrawn task")
+        taskRepository.applyRemoteSyncResult(task.collectionId, listOf(task))
+        taskRepository.deleteLocalTask(task.id)
+        taskRepository.markMutationConflict(task.id, "withdrawn")
+
+        val layer = FakeWearDataLayerClient(
+            nodes = listOf(WearNodeInfo("phone", "Phone", true)),
+            snapshot = WearTasksSnapshotPayload(
+                tasks = emptyList(),
+                directories = emptyList(),
+                generatedAtEpochMs = System.currentTimeMillis(),
+                completeCollectionIds = emptySet(),
+                fullDavx5Inventory = true,
+                alarmsReadable = false,
+            ),
+        )
+        settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.COMPANION_RELAY) }
+        val coordinator = DefaultSyncCoordinator(
+            taskRepository, settingsRepository, CalDavClient(ioDispatcher = testDispatcher),
+            wearDataLayerClient = layer, ioDispatcher = testDispatcher,
+        )
+
+        val outcome = coordinator.resolveConflictAcceptServer(task.id)
+        assertThat(outcome).isInstanceOf(SyncOutcome.Success::class.java)
+        assertThat(taskRepository.getTask(task.id)).isNull()
+        assertThat(taskRepository.getPendingOperations()).isEmpty()
+    }
+
     private class FakeWearDataLayerClient(
         var nodes: List<WearNodeInfo>,
         var snapshot: WearTasksSnapshotPayload?,
