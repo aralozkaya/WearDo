@@ -688,9 +688,33 @@ class DmfsTasksBridgeAndDavx5Test {
         taskRepository.deleteLocalTask(task.id)
         assertThat(bridge.deleteTask(task.uid, collection)).isTrue()
         bridge.upsertTask(task.copy(summary = "Replacement"))
-        assertThat(coordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Failure::class.java)
-        assertThat(bridge.fetchAllTasks().tasksByCollectionId.getValue(collection).single().summary).isEqualTo("Replacement")
-        assertThat(taskRepository.getPendingOperations()).hasSize(1)
+        taskRepository.upsertLocalTask(TodoTask("other", "other", collection, "Other"))
+        assertThat(coordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Success::class.java)
+        val rows = bridge.fetchAllTasks().tasksByCollectionId.getValue(collection)
+        assertThat(rows.map { it.summary }).containsExactly("Replacement", "Other")
+        assertThat(taskRepository.getTask(task.id)?.summary).isEqualTo("Replacement")
+        assertThat(taskRepository.getPendingOperations()).isEmpty()
+    }
+
+    @Test
+    fun retainedCategoriesAreRecheckedInsideBatchOnRemovalAndRename() = runTest(testDispatcher) {
+        val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+            .create(DmfsTasksContract.AUTHORITY).get()
+        val collection = ContentResolverDmfsTasksBridge.collectionIdForList(provider.insertTaskList("Concurrent"))
+        val task = TodoTask("race", "race", collection, "Original", categories = listOf("work"))
+        bridge.upsertTask(task)
+        for (remove in listOf(true, false)) {
+            val propertyId = provider.allPropertyRows().single()[DmfsTasksContract.Properties.ID] as Long
+            val uri = ContentUris.withAppendedId(DmfsTasksContract.PROPERTIES_URI, propertyId)
+            provider.beforeNextBatch = {
+                if (remove) provider.delete(uri, null, null)
+                else provider.update(uri, ContentValues().apply { put(DmfsTasksContract.Properties.DATA1, "other") }, null, null)
+            }
+            bridge.upsertTask(task.copy(summary = "Edited"))
+            val stored = bridge.fetchAllTasks().tasksByCollectionId.getValue(collection).single()
+            assertThat(stored.categories).containsExactly("work")
+            assertThat(stored.summary).isEqualTo("Edited")
+        }
     }
 
     @Test
@@ -1012,8 +1036,13 @@ class DmfsTasksBridgeAndDavx5Test {
 
         var lastBatchWrites = 0
             private set
+        var beforeNextBatch: (() -> Unit)? = null
 
         override fun applyBatch(operations: ArrayList<ContentProviderOperation>): Array<ContentProviderResult> {
+            beforeNextBatch?.let { hook ->
+                beforeNextBatch = null
+                hook()
+            }
             var sinceYield = 0
             var writes = 0
             for ((index, operation) in operations.withIndex()) {
@@ -1044,7 +1073,18 @@ class DmfsTasksBridgeAndDavx5Test {
             val (table, id) = resolve(uri) ?: return null
             val idKey = if (table === props) DmfsTasksContract.Properties.ID else "_id"
             val selectedId = if (table === lists && selection == "_id = ?") selectionArgs?.single()?.toLong() else id
-            val rows = if (selectedId == null) table else table.filter { it[idKey] == selectedId }
+            var rows: List<MutableMap<String, Any?>> = if (selectedId == null) table else table.filter { it[idKey] == selectedId }
+            if (table === props && selection?.contains(" IN (") == true && selectionArgs != null) {
+                // Retained-category assertions bind each ID to its expected value.
+                val taskId = selectionArgs[0].toLong()
+                val mimetype = selectionArgs[1]
+                val expected = selectionArgs.drop(2).chunked(2).associate { it[0].toLong() to it[1] }
+                rows = rows.filter { row ->
+                    row[DmfsTasksContract.Properties.TASK_ID] == taskId &&
+                        row[DmfsTasksContract.Properties.MIMETYPE] == mimetype &&
+                        expected[row[idKey]] == (row[DmfsTasksContract.Properties.DATA1] ?: row[DmfsTasksContract.Properties.DATA0])
+                }
+            }
             val cols = projection?.toList()
                 ?: rows.flatMap { it.keys }.distinct().ifEmpty { listOf(idKey) }
             val cursor = MatrixCursor(cols.toTypedArray())

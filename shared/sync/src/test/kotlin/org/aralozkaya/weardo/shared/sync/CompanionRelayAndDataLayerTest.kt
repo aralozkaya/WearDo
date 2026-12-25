@@ -24,6 +24,7 @@ import org.aralozkaya.weardo.shared.model.SyncMode
 import org.aralozkaya.weardo.shared.model.SyncState
 import org.aralozkaya.weardo.shared.model.TaskFilter
 import org.aralozkaya.weardo.shared.model.TaskStatus
+import org.aralozkaya.weardo.shared.model.TaskReminder
 import org.aralozkaya.weardo.shared.model.TodoTask
 import org.junit.After
 import org.junit.Before
@@ -786,7 +787,7 @@ class CompanionRelayAndDataLayerTest {
                     listOf(WearNodeInfo("phone-1", "Pixel 9", isNearby = true))
                 override suspend fun pushSyncConfig(config: SyncConfig): Boolean = true
                 override suspend fun readLatestSyncConfig(): SyncConfig? = null
-                override suspend fun publishTasksSnapshot(tasks: List<TodoTask>, directories: List<CalDavDirectory>, completeCollectionIds: Set<String>, requestId: String?, fullDavx5Inventory: Boolean): Boolean = true
+                override suspend fun publishTasksSnapshot(snapshot: WearTasksSnapshotPayload): Boolean = true
                 private var echoedId: String? = null
                 override suspend fun readLatestTasksSnapshot(nodeId: String) = snapshot.copy(requestId = echoedId)
                 override suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int {
@@ -879,7 +880,7 @@ class CompanionRelayAndDataLayerTest {
                     listOf(WearNodeInfo("phone-1", "Pixel 9", isNearby = true))
                 override suspend fun pushSyncConfig(config: SyncConfig): Boolean = true
                 override suspend fun readLatestSyncConfig(): SyncConfig? = null
-                override suspend fun publishTasksSnapshot(tasks: List<TodoTask>, directories: List<CalDavDirectory>, completeCollectionIds: Set<String>, requestId: String?, fullDavx5Inventory: Boolean): Boolean = true
+                override suspend fun publishTasksSnapshot(snapshot: WearTasksSnapshotPayload): Boolean = true
                 private var echoedId: String? = null
                 override suspend fun readLatestTasksSnapshot(nodeId: String) = snapshot.copy(requestId = echoedId)
                 override suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int {
@@ -1137,6 +1138,35 @@ class CompanionRelayAndDataLayerTest {
     }
 
     @Test
+    fun unreadableRelayAlarmsPreserveSyncedRemindersAndCannotResolveAnEdit() = runTest(testDispatcher) {
+        settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.COMPANION_RELAY) }
+        val reminder = TaskReminder(triggerAt = Instant.parse("2030-01-01T10:00:00Z"))
+        val task = TodoTask("alarm", "alarm", "dmfs:1", "Alarm", reminders = listOf(reminder))
+        taskRepository.applyRemoteSyncResult(task.collectionId, listOf(task))
+        val layer = FakeWearDataLayerClient(
+            listOf(WearNodeInfo("phone", "Phone", true)),
+            WearTasksSnapshotPayload(
+                listOf(task.copy(reminders = emptyList())), generatedAtEpochMs = 1L,
+                completeCollectionIds = setOf(task.collectionId), fullDavx5Inventory = true, alarmsReadable = false,
+            ),
+        )
+        val coordinator = DefaultSyncCoordinator(
+            taskRepository, settingsRepository, CalDavClient(ioDispatcher = testDispatcher),
+            wearDataLayerClient = layer, ioDispatcher = testDispatcher,
+        )
+        coordinator.syncNow(SyncTrigger.COMPANION_RELAY)
+        val stored = checkNotNull(taskRepository.getTask(task.id))
+        assertThat(stored.reminders.single().triggerAt).isEqualTo(reminder.triggerAt)
+        taskRepository.upsertLocalTask(stored.copy(reminders = emptyList()))
+        coordinator.syncNow(SyncTrigger.COMPANION_RELAY)
+        assertThat(taskRepository.getPendingOperations()).hasSize(1)
+        taskRepository.markMutationConflict(task.id, "conflict")
+        assertThat(coordinator.resolveConflictAcceptServer(task.id)).isInstanceOf(SyncOutcome.Failure::class.java)
+        assertThat(taskRepository.getTask(task.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+        assertThat(taskRepository.getPendingOperations()).hasSize(1)
+    }
+
+    @Test
     fun relayRejectsMultiplePeersBeforeDeliveryAndWaitsForDelayedDeleteConfirmation() = runTest(testDispatcher) {
         val task = TodoTask(id = "delayed", uid = "delayed", collectionId = "dmfs:1", summary = "Delete")
         taskRepository.applyRemoteSyncResult(task.collectionId, listOf(task))
@@ -1204,11 +1234,8 @@ class CompanionRelayAndDataLayerTest {
         var reads = 0
         var respondAfterFirstRead = false
         var respond = true
-        override suspend fun publishTasksSnapshot(
-            tasks: List<TodoTask>, directories: List<CalDavDirectory>, completeCollectionIds: Set<String>, requestId: String?,
-            fullDavx5Inventory: Boolean,
-        ): Boolean {
-            snapshot = WearTasksSnapshotPayload(tasks, directories, System.currentTimeMillis(), completeCollectionIds, requestId, fullDavx5Inventory)
+        override suspend fun publishTasksSnapshot(snapshot: WearTasksSnapshotPayload): Boolean {
+            this.snapshot = snapshot
             return true
         }
         override suspend fun readLatestTasksSnapshot(nodeId: String): WearTasksSnapshotPayload? {
