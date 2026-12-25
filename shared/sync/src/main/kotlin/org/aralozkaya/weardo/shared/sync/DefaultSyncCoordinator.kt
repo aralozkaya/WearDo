@@ -86,12 +86,10 @@ class DefaultSyncCoordinator(
     private suspend fun syncNowInternal(trigger: SyncTrigger, requestId: String? = null): SyncOutcome {
         return try {
             val config = settingsRepository.getSyncConfig()
-            if (!enableOutboundRelay || !config.relayFallbackEnabled ||
+            val shouldClear = !enableOutboundRelay || !config.relayFallbackEnabled ||
                 config.mode == SyncMode.LOCAL_ONLY || config.mode == SyncMode.DIRECT_CALDAV
-            ) {
-                clearRetainedConfig()
-            }
-            when (config.mode) {
+            val cleanupFailed = shouldClear && !clearRetainedConfig()
+            val result = when (config.mode) {
                 SyncMode.LOCAL_ONLY -> {
                     if (trigger == SyncTrigger.COMPANION_RELAY) bestEffortRelaySnapshotAndConfig(config, null, requestId)
                     SyncOutcome.Success(syncedCollections = 0, pulledTasks = 0, pushedMutations = 0)
@@ -101,6 +99,9 @@ class DefaultSyncCoordinator(
                 SyncMode.DAVX5_RELAY -> syncDavx5Provider(config, requestId)
                 SyncMode.COMPANION_RELAY -> syncViaCompanionRelay(trigger)
             }
+            if (enableOutboundRelay && cleanupFailed && result is SyncOutcome.Success) {
+                SyncOutcome.Failure("Could not remove previously shared watch data. Retry sync.", retryable = true)
+            } else result
         } catch (ce: CancellationException) {
             throw ce
         } catch (ex: Exception) {
@@ -147,7 +148,7 @@ class DefaultSyncCoordinator(
                     }
 
                     val collectionUrl = task.collectionId
-                        .takeIf { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
+                        .takeUnless { it == "local" }
                         ?: targetCollections.firstOrNull()
                         ?: return@withSyncAccount syncNowInternal(SyncTrigger.LOCAL_MUTATION)
 
@@ -327,7 +328,7 @@ class DefaultSyncCoordinator(
         }
 
         val collectionUrl = task.collectionId
-            .takeIf { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
+            .takeUnless { it == "local" }
             ?: targetCollections.firstOrNull()
             ?: return SyncOutcome.Success(syncedCollections = 0, pulledTasks = 0, pushedMutations = 0)
 
@@ -556,7 +557,7 @@ class DefaultSyncCoordinator(
             return SyncOutcome.Failure("Waiting for a complete companion snapshot.", retryable = true)
         }
         // Match the direct DAVx5 rule: an incomplete reminder read cannot resolve a conflict.
-        if (!snapshot.alarmsReadable) {
+        if (!snapshot.alarmsReadable || (remoteMatch != null && snapshot.hasUnverifiedActiveReminders(remoteMatch))) {
             return SyncOutcome.Failure("Could not verify provider reminders.", retryable = true)
         }
         val acceptedRemote = remoteMatch?.let { snapshot.retainAbsoluteReminders(it, task) }
@@ -655,8 +656,11 @@ class DefaultSyncCoordinator(
                         continue
                     }
                     mutation.collectionId
-                } else {
+                } else if (mutation.collectionId == "local") {
                     defaultCollectionUrl
+                } else {
+                    taskRepository.markMutationRetry(mutation.seqId, "Queued mutation belongs to a different provider.")
+                    continue
                 }
 
                 try {
@@ -678,36 +682,39 @@ class DefaultSyncCoordinator(
                                 etag = mutation.expectedEtag ?: payload.etag,
                                 remoteHref = mutation.remoteHref ?: payload.remoteHref,
                             )
-                            val newEtag = calDavClient.upsertTask(
-                                collectionUrl = collectionUrl,
-                                task = taskForPush,
-                                credentials = credentials,
-                                authorizedOrigin = serverHttpUrl,
-                            )
                             val resolvedHref = resolveTaskUrlString(collectionUrl, taskForPush)
-                            val normalizedNewEtag = newEtag.ifBlank { null }
-                            val cancelledCreate = withContext(NonCancellable) {
-                                taskRepository.markMutationSynced(
-                                    taskId = mutation.taskId,
-                                    newEtag = normalizedNewEtag,
-                                    newRemoteHref = resolvedHref,
-                                    newCollectionId = collectionUrl,
-                                    expectedMutationSeqId = mutation.seqId,
-                                    expectedOperation = mutation.operation,
+                            val (normalizedNewEtag, cancelledCreate) = settingsRepository.withRemoteWrite {
+                                val newEtag = calDavClient.upsertTask(
+                                    collectionUrl = collectionUrl,
+                                    task = taskForPush,
+                                    credentials = credentials,
+                                    authorizedOrigin = serverHttpUrl,
                                 )
-                                if (taskRepository.getTask(mutation.taskId) == null) {
-                                    val tombstoneTask = taskForPush.copy(
-                                        collectionId = collectionUrl,
-                                        etag = normalizedNewEtag,
-                                        remoteHref = resolvedHref,
+                                val normalizedNewEtag = newEtag.ifBlank { null }
+                                val cancelledCreate = withContext(NonCancellable) {
+                                    taskRepository.markMutationSynced(
+                                        taskId = mutation.taskId,
+                                        newEtag = normalizedNewEtag,
+                                        newRemoteHref = resolvedHref,
+                                        newCollectionId = collectionUrl,
+                                        expectedMutationSeqId = mutation.seqId,
+                                        expectedOperation = mutation.operation,
                                     )
-                                    // Persist tombstone BEFORE awaiting remote cleanup so CancellationException
-                                    // or process death cannot lose the pending delete.
-                                    taskRepository.ensurePendingDeleteTombstone(tombstoneTask)
-                                    true
-                                } else {
-                                    false
+                                    if (taskRepository.getTask(mutation.taskId) == null) {
+                                        val tombstoneTask = taskForPush.copy(
+                                            collectionId = collectionUrl,
+                                            etag = normalizedNewEtag,
+                                            remoteHref = resolvedHref,
+                                        )
+                                        // Persist tombstone BEFORE awaiting remote cleanup so CancellationException
+                                        // or process death cannot lose the pending delete.
+                                        taskRepository.ensurePendingDeleteTombstone(tombstoneTask)
+                                        true
+                                    } else {
+                                        false
+                                    }
                                 }
+                                normalizedNewEtag to cancelledCreate
                             }
                             currentCoroutineContext().ensureActive()
                             if (cancelledCreate) {
@@ -1190,9 +1197,7 @@ class DefaultSyncCoordinator(
                 if (fetched.alarmsReadable && active && !reopened) {
                     return@map task
                 }
-                val missing = existing.reminders.filter { cachedReminder ->
-                    cachedReminder.triggerAt != null && task.reminders.none { it.triggerAt == cachedReminder.triggerAt }
-                }
+                val missing = task.missingAbsoluteReminders(existing)
                 if (missing.isEmpty()) return@map task
                 var restoreFailed = false
                 if (active && fetched.alarmsReadable && existing.syncState == SyncState.SYNCED) {
@@ -1258,7 +1263,7 @@ class DefaultSyncCoordinator(
                     mutationSeqId = mutation.seqId,
                 ),
             )
-            if (delivered > 0) {
+            if (delivered == 1) {
                 deliveredMutations += mutation to effectivePayload
                 pushedMutations++
             } else {
@@ -1276,6 +1281,8 @@ class DefaultSyncCoordinator(
                 retryable = true,
             )
 
+        var withdrawnDeletes = 0
+        val withdrawnMessage = "The companion no longer lists the task collection. Deletion could not be verified."
         for ((mutation, effectivePayload) in deliveredMutations) {
             when (mutation.operation) {
                 MutationOperation.DELETE -> {
@@ -1287,7 +1294,13 @@ class DefaultSyncCoordinator(
                     // A complete provider inventory can confirm a cancelled create with no assigned list.
                     val confirmed = mutation.collectionId in snapshot.completeCollectionIds ||
                         (mutation.collectionId == "local" && snapshot.fullDavx5Inventory)
-                    if (!stillInSnapshot && confirmed) {
+                    if (!stillInSnapshot && !confirmed && snapshot.fullDavx5Inventory &&
+                        mutation.collectionId.startsWith(ContentResolverDmfsTasksBridge.COLLECTION_PREFIX) &&
+                        taskRepository.getPendingOperations().any { it.seqId == mutation.seqId }
+                    ) {
+                        taskRepository.markMutationConflict(mutation.taskId, withdrawnMessage)
+                        withdrawnDeletes++
+                    } else if (!stillInSnapshot && confirmed) {
                         taskRepository.markMutationSynced(
                             taskId = mutation.taskId,
                             newEtag = null,
@@ -1317,11 +1330,10 @@ class DefaultSyncCoordinator(
                         }
                     }
                     if (currentLocalTask == null) {
-                        val remoteMatch = candidates.firstOrNull()
-                        val tombstoneCollectionId = remoteMatch?.collectionId?.takeIf { it.isNotBlank() }
-                            ?: mutation.collectionId
-                        val tombstoneEtag = remoteMatch?.etag ?: mutation.expectedEtag
-                        val tombstoneHref = remoteMatch?.remoteHref ?: mutation.remoteHref
+                        // A UID match in another list cannot establish ownership of this create.
+                        val tombstoneCollectionId = mutation.collectionId
+                        val tombstoneEtag = mutation.expectedEtag
+                        val tombstoneHref = mutation.remoteHref
                         val tombstoneTask = (effectivePayload ?: TodoTask(
                             id = mutation.taskId,
                             uid = mutation.taskUid,
@@ -1347,6 +1359,7 @@ class DefaultSyncCoordinator(
                                         task = null,
                                         expectedEtag = tombstoneEtag,
                                         createdAtEpochMs = System.currentTimeMillis(),
+                                        mutationSeqId = mutation.seqId,
                                     ),
                                 )
                             } catch (ce: CancellationException) {
@@ -1358,7 +1371,7 @@ class DefaultSyncCoordinator(
                     } else {
                         val payloadForCheck = effectivePayload ?: currentLocalTask
                         val remoteMatch = candidates.firstOrNull { candidate ->
-                            snapshot.reflects(payloadForCheck, candidate)
+                            snapshot.reflects(payloadForCheck, candidate, mutationCommitted = true)
                         }
                         if (remoteMatch != null && remoteMatch.collectionId.isNotBlank()) {
                             taskRepository.markMutationSynced(
@@ -1376,6 +1389,7 @@ class DefaultSyncCoordinator(
         }
 
         val targetCollections = applyRelaySnapshot(snapshot)
+        if (withdrawnDeletes > 0) return SyncOutcome.PartialConflict(withdrawnDeletes, withdrawnMessage)
         return SyncOutcome.Success(
             syncedCollections = targetCollections.size,
             pulledTasks = snapshot.tasks.size,
@@ -1445,20 +1459,19 @@ class DefaultSyncCoordinator(
         retryable = retryable,
     )
 
-    private suspend fun clearRetainedConfig() {
-        val dataLayer = wearDataLayerClient ?: return
-        try {
-            if (!dataLayer.clearTasksSnapshot()) {
-                Log.w("DefaultSyncCoordinator", "Could not clear retained task snapshot.")
-            }
-            if (!dataLayer.clearSyncConfig()) {
-                Log.w("DefaultSyncCoordinator", "Could not clear retained sync config.")
-            }
+    private suspend fun clearRetainedConfig(): Boolean {
+        val dataLayer = wearDataLayerClient ?: return true
+        suspend fun clear(action: suspend () -> Boolean): Boolean = try {
+            action()
         } catch (ce: CancellationException) {
             throw ce
         } catch (ex: Exception) {
-            Log.w("DefaultSyncCoordinator", "Could not clear retained sync config.", ex)
+            Log.w("DefaultSyncCoordinator", "Could not clear retained watch data.", ex)
+            false
         }
+        val tasksCleared = clear(dataLayer::clearTasksSnapshot)
+        val configCleared = clear(dataLayer::clearSyncConfig)
+        return tasksCleared && configCleared
     }
 
     private suspend fun bestEffortRelaySnapshotAndConfig(

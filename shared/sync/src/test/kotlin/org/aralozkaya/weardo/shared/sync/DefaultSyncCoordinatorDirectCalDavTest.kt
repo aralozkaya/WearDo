@@ -1368,7 +1368,11 @@ class DefaultSyncCoordinatorDirectCalDavTest {
             // Delete PENDING_CREATE locally while PUT is in-flight
             taskRepository.deleteLocalTask("u-create")
             assertThat(taskRepository.getTask("u-create")).isNull()
+            val owner = settingsRepository.getSyncConfig()
+            val switch = runCatching { settingsRepository.updateSyncConfig { it.copy(username = "replacement") } }
             allowPutResponse.countDown()
+            assertThat(switch.exceptionOrNull()).isInstanceOf(IllegalStateException::class.java)
+            assertThat(settingsRepository.getSyncConfig().username).isEqualTo(owner.username)
 
             val outcome = withTimeout(5_000) { syncDeferred.await() }
             assertThat(outcome).isInstanceOf(SyncOutcome.Success::class.java)
@@ -1870,6 +1874,7 @@ class DefaultSyncCoordinatorDirectCalDavTest {
                 selectedCollectionUrls = listOf(currentCol),
             )
         }
+        val providerTask = taskRepository.upsertLocalTask(TodoTask("provider", "provider", "dmfs:42", "Provider"))
         val foreignTask = taskRepository.upsertLocalTask(
             TodoTask(
                 id = "foreign-1",
@@ -1889,6 +1894,7 @@ class DefaultSyncCoordinatorDirectCalDavTest {
         assertThat(outcome).isInstanceOf(SyncOutcome.Success::class.java)
         assertThat(server.requestCount).isEqualTo(1)
         assertThat(server.takeRequest().method).isEqualTo("REPORT")
+        assertThat(taskRepository.getPendingOperations().any { it.taskId == providerTask.id }).isTrue()
         assertThat(taskRepository.getPendingOperations().any { it.taskId == foreignTask.id }).isTrue()
     }
 }

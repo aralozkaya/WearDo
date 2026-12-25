@@ -50,6 +50,7 @@ interface CredentialStore {
 // Room caches one DirectoryDao per database. Share the account switch lock with outbox writers.
 internal class AccountWrites private constructor() {
     val mutex = Mutex()
+    val remoteWrites = java.util.concurrent.atomic.AtomicInteger()
     @Volatile var generation = 0L
 
     // Keep the original owner across dispatcher changes, network suspension and Room transactions.
@@ -102,6 +103,7 @@ class InMemoryCredentialStore(initial: CalDavCredentials? = null) : CredentialSt
 }
 
 interface SettingsRepository {
+    suspend fun <T> withRemoteWrite(block: suspend () -> T): T = block()
     suspend fun <T> withAccountScope(block: suspend () -> T): T = block()
     fun observeSyncConfig(): Flow<SyncConfig>
     suspend fun getSyncConfig(): SyncConfig
@@ -175,6 +177,17 @@ class DataStoreSettingsRepository(
         readConsistentSyncConfig()
     }
 
+    // Cancellation may remove the last queued CREATE before the PUT returns. Keep its owner
+    // until the acknowledgement or cleanup tombstone is durable, without locking out local edits.
+    override suspend fun <T> withRemoteWrite(block: suspend () -> T): T {
+        accountWrites.write { accountWrites.remoteWrites.incrementAndGet() }
+        return try {
+            block()
+        } finally {
+            accountWrites.remoteWrites.decrementAndGet()
+        }
+    }
+
     override suspend fun <T> withAccountScope(block: suspend () -> T): T = accountWrites.scoped(block)
 
     private suspend fun readConsistentSyncConfig(): SyncConfig =
@@ -213,7 +226,7 @@ class DataStoreSettingsRepository(
                         (current.mode == SyncMode.DIRECT_CALDAV || normalized.mode == SyncMode.DIRECT_CALDAV))
                 // Do not reassign queued work (including local creates) to a replacement account.
                 if (accountChanged && current.mode == SyncMode.DIRECT_CALDAV && current.serverUrl.isNotBlank()) {
-                    check(!directoryDao.hasPendingMutations()) {
+                    check(accountWrites.remoteWrites.get() == 0 && !directoryDao.hasPendingMutations()) {
                         "Sync pending changes or resolve conflicts before switching CalDAV accounts."
                     }
                     // Discard only replaceable server cache before exposing the next account.
