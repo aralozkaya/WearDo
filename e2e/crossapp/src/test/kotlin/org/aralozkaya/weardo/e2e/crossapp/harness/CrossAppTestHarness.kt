@@ -594,15 +594,8 @@ class CrossAppTestHarness(
         override suspend fun readLatestSyncConfig(): SyncConfig? =
             delegate.readLatestSyncConfig()
 
-        override suspend fun publishTasksSnapshot(
-            tasks: List<TodoTask>,
-            directories: List<CalDavDirectory>,
-            completeCollectionIds: Set<String>,
-            requestId: String?,
-            fullDavx5Inventory: Boolean,
-        ): Boolean = canReachPeer() && delegate.publishTasksSnapshot(
-            tasks, directories, completeCollectionIds, requestId, fullDavx5Inventory,
-        )
+        override suspend fun publishTasksSnapshot(snapshot: WearTasksSnapshotPayload): Boolean =
+            canReachPeer() && delegate.publishTasksSnapshot(snapshot)
 
         override suspend fun readLatestTasksSnapshot(nodeId: String): WearTasksSnapshotPayload? =
             delegate.readLatestTasksSnapshot(nodeId)

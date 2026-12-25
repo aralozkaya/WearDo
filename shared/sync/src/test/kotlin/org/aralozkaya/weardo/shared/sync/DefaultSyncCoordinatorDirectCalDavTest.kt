@@ -1732,7 +1732,7 @@ class DefaultSyncCoordinatorDirectCalDavTest {
                     return true
                 }
                 override suspend fun readLatestSyncConfig(): SyncConfig? = null
-                override suspend fun publishTasksSnapshot(tasks: List<TodoTask>, directories: List<CalDavDirectory>, completeCollectionIds: Set<String>, requestId: String?, fullDavx5Inventory: Boolean): Boolean {
+                override suspend fun publishTasksSnapshot(snapshot: WearTasksSnapshotPayload): Boolean {
                     publishedSnapshots++
                     return true
                 }

@@ -2269,13 +2269,7 @@ END:VCALENDAR</C:calendar-data>
                     listOf(WearNodeInfo("phone-1", "Pixel 9", isNearby = true))
                 override suspend fun pushSyncConfig(config: SyncConfig): Boolean = true
                 override suspend fun readLatestSyncConfig(): SyncConfig? = null
-                override suspend fun publishTasksSnapshot(
-                    tasks: List<TodoTask>,
-                    directories: List<CalDavDirectory>,
-                    completeCollectionIds: Set<String>,
-                    requestId: String?,
-                    fullDavx5Inventory: Boolean,
-                ): Boolean = true
+                override suspend fun publishTasksSnapshot(snapshot: WearTasksSnapshotPayload): Boolean = true
                 private var echoedId: String? = null
                 override suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int {
                     echoedId = request.requestId

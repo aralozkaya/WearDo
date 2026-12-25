@@ -4,6 +4,7 @@ import android.content.ContentProviderOperation
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.content.OperationApplicationException
 import android.database.Cursor
 import android.net.Uri
 import kotlinx.coroutines.CoroutineDispatcher
@@ -132,6 +133,8 @@ data class DmfsUpsertResult(
 enum class DmfsDeleteResult {
     DELETED,
     ALREADY_ABSENT,
+    /** The expected resource is gone, but a different provider row now carries the same UID. It was kept. */
+    REPLACED,
     FAILED,
 }
 
@@ -149,8 +152,11 @@ interface DmfsTasksBridge {
         return DmfsUpsertResult(rowId = rowId, collectionId = targetCollectionId)
     }
     suspend fun deleteTask(taskUid: String, collectionId: String): Boolean
-    suspend fun deleteTaskResult(taskUid: String, collectionId: String, expectedRemoteHref: String? = null): DmfsDeleteResult =
-        if (deleteTask(taskUid, collectionId)) DmfsDeleteResult.DELETED else DmfsDeleteResult.FAILED
+    // UID-only adapters cannot safely act on a delete bound to a specific provider row.
+    suspend fun deleteTaskResult(taskUid: String, collectionId: String, expectedRemoteHref: String? = null): DmfsDeleteResult {
+        if (expectedRemoteHref != null) return DmfsDeleteResult.FAILED
+        return if (deleteTask(taskUid, collectionId)) DmfsDeleteResult.DELETED else DmfsDeleteResult.FAILED
+    }
     suspend fun resolveTargetCollectionId(collectionId: String): String? = null
 }
 
@@ -310,6 +316,32 @@ class ContentResolverDmfsTasksBridge(
         }
         val targetListId = resolveTargetListId(task.collectionId) ?: return@withContext null
         val resolvedCollectionId = collectionIdForList(targetListId)
+        // A concurrent provider client can invalidate retained rows. The batch asserts them; re-read and retry.
+        var attempt = 1
+        var rowId: Long
+        while (true) {
+            try {
+                rowId = writeTaskRows(task, targetListId)
+                break
+            } catch (ex: OperationApplicationException) {
+                if (attempt++ >= MAX_BATCH_ATTEMPTS) throw ex
+            }
+        }
+        if (absoluteTimes.isNotEmpty()) {
+            val stored = mutableSetOf<Long>()
+            queryAlarms().use { cursor ->
+                while (cursor.moveToNext()) {
+                    if (cursor.getLongOrNull(DmfsTasksContract.Alarms.TASK_ID) == rowId) {
+                        cursor.getLongOrNull(DmfsTasksContract.Alarms.ALARM_TIME)?.let(stored::add)
+                    }
+                }
+            }
+            check(stored.containsAll(absoluteTimes)) { "DAVx5 did not store the absolute reminders." }
+        }
+        DmfsUpsertResult(rowId = rowId.toString(), collectionId = resolvedCollectionId)
+    }
+
+    private fun writeTaskRows(task: TodoTask, targetListId: Long): Long {
         val existingRowId = findTaskRowIdByUid(task.uid, targetListId)
         val parentRowId = task.parentUid?.let {
             findTaskRowIdByUid(it, targetListId) ?: findTaskRowIdByUid(it)
@@ -351,29 +383,18 @@ class ContentResolverDmfsTasksBridge(
         // and is rediscovered on retry rather than leaving orphaned children.
         val categories = TaskValidation.sanitizeCategories(task.categories).toMutableSet()
         val deletes = mutableListOf<ContentProviderOperation>()
+        val asserts = mutableListOf<ContentProviderOperation>()
         val parent = if (existingRowId == null) {
             ContentProviderOperation.newInsert(DmfsTasksContract.TASKS_URI)
         } else {
             val itemUri = ContentUris.withAppendedId(DmfsTasksContract.TASKS_URI, existingRowId)
-            deletes.deleteRelatedPropertiesAndAlarms(existingRowId, categories)
+            deletes.deleteRelatedPropertiesAndAlarms(existingRowId, categories, asserts)
             ContentProviderOperation.newUpdate(itemUri).withExpectedCount(1)
         }
         val children = mutableListOf<ChildInsert>()
         children.insertTaskPropertiesAndAlarms(task, categories)
-        val result = applyTaskBatch(targetListId, existingRowId, children, parent.withValues(values), deletes)
-        val rowId = existingRowId ?: ContentUris.parseId(checkNotNull(result.uri))
-        if (absoluteTimes.isNotEmpty()) {
-            val stored = mutableSetOf<Long>()
-            queryAlarms().use { cursor ->
-                while (cursor.moveToNext()) {
-                    if (cursor.getLongOrNull(DmfsTasksContract.Alarms.TASK_ID) == rowId) {
-                        cursor.getLongOrNull(DmfsTasksContract.Alarms.ALARM_TIME)?.let(stored::add)
-                    }
-                }
-            }
-            check(stored.containsAll(absoluteTimes)) { "DAVx5 did not store the absolute reminders." }
-        }
-        DmfsUpsertResult(rowId = rowId.toString(), collectionId = resolvedCollectionId)
+        val result = applyTaskBatch(targetListId, existingRowId, children, parent.withValues(values), deletes, asserts)
+        return existingRowId ?: ContentUris.parseId(checkNotNull(result.uri))
     }
 
     override suspend fun deleteTask(taskUid: String, collectionId: String): Boolean =
@@ -389,7 +410,8 @@ class ContentResolverDmfsTasksBridge(
             // Let the provider own child cleanup. A rejected parent delete must leave metadata intact.
             val itemUri = ContentUris.withAppendedId(DmfsTasksContract.TASKS_URI, rowId)
             if (expectedRemoteHref != null && itemUri.toString() != expectedRemoteHref) {
-                return@withContext DmfsDeleteResult.FAILED
+                // Never delete a replacement row. The original resource is already absent.
+                return@withContext DmfsDeleteResult.REPLACED
             }
             val deletedRows = resolver.delete(itemUri, null, null)
             if (deletedRows > 0) {
@@ -583,8 +605,10 @@ class ContentResolverDmfsTasksBridge(
         children: List<ChildInsert>,
         parent: ContentProviderOperation.Builder? = null,
         deletes: List<ContentProviderOperation> = emptyList(),
+        asserts: List<ContentProviderOperation> = emptyList(),
     ): android.content.ContentProviderResult {
-        val writes = children.size + deletes.size + if (parent == null) 0 else 1
+        // OpenTasks counts every operation, including reads, toward the yield-point limit.
+        val writes = children.size + deletes.size + asserts.size + if (parent == null) 0 else 1
         if (writes > MAX_ATOMIC_WRITES) throw DmfsBatchTooLargeException()
         val operations = arrayListOf<ContentProviderOperation>()
         // OpenTasks 1.4.2 SQLiteContentProvider.applyBatch increments before checking the
@@ -599,6 +623,8 @@ class ContentResolverDmfsTasksBridge(
         }
         val firstWrite = operations.size
         if (parent != null) operations += parent.withYieldAllowed(atLimit).build()
+        // Retained rows are validated after the yield point, inside the same transaction as the writes.
+        operations.addAll(asserts)
         operations.addAll(deletes)
         for (child in children) {
             val insert = ContentProviderOperation.newInsert(child.uri).withValues(child.values)
@@ -667,8 +693,10 @@ class ContentResolverDmfsTasksBridge(
     private fun MutableList<ContentProviderOperation>.deleteRelatedPropertiesAndAlarms(
         taskRowId: Long,
         categoriesToInsert: MutableSet<String>,
+        retainedAsserts: MutableList<ContentProviderOperation>,
     ) {
         val propIds = mutableListOf<Long>()
+        val retainedCategories = mutableListOf<Pair<Long, String>>()
         checkNotNull(resolver.query(DmfsTasksContract.PROPERTIES_URI, null, null, null, null)).use { cursor ->
             while (cursor.moveToNext()) {
                 val mimetype = cursor.getStringOrNull(DmfsTasksContract.Properties.MIMETYPE)
@@ -681,7 +709,11 @@ class ContentResolverDmfsTasksBridge(
                     // Retain one existing row per requested category, including its provider mapping.
                     val name = cursor.getStringOrNull(DmfsTasksContract.Properties.DATA1)
                         ?.takeIf { it.isNotBlank() } ?: cursor.getStringOrNull(DmfsTasksContract.Properties.DATA0)
-                    if (name != null && categoriesToInsert.remove(name)) continue
+                    val propertyId = cursor.getLongOrNull(DmfsTasksContract.Properties.ID)
+                    if (name != null && propertyId != null && categoriesToInsert.remove(name)) {
+                        retainedCategories += propertyId to name
+                        continue
+                    }
                 }
                 if (mimetype == DmfsTasksContract.Properties.MIMETYPE_RELATION) {
                     val relType = cursor.getStringOrNull(DmfsTasksContract.Properties.DATA2)
@@ -694,6 +726,22 @@ class ContentResolverDmfsTasksBridge(
                     }
                 }
                 cursor.getLongOrNull(DmfsTasksContract.Properties.ID)?.let { propIds += it }
+            }
+        }
+        // Verify both identity and value. A concurrent rename keeps the same property ID.
+        for (rows in retainedCategories.chunked(400)) {
+            val pairs = rows.joinToString(",") { "(?,?)" }
+            val args = listOf(taskRowId.toString(), DmfsTasksContract.Properties.MIMETYPE_CATEGORY) +
+                rows.flatMap { (id, name) -> listOf(id.toString(), name) }
+            with(DmfsTasksContract.Properties) {
+                retainedAsserts += ContentProviderOperation.newAssertQuery(DmfsTasksContract.PROPERTIES_URI)
+                    .withSelection(
+                        "$TASK_ID = ? AND $MIMETYPE = ? AND " +
+                            "($ID, COALESCE(NULLIF($DATA1, ''), $DATA0)) IN (VALUES $pairs)",
+                        args.toTypedArray(),
+                    )
+                    .withExpectedCount(rows.size)
+                    .build()
             }
         }
         // Bound the SQL argument count and delete only the owned rows selected above.
@@ -732,6 +780,7 @@ class ContentResolverDmfsTasksBridge(
     companion object {
         const val COLLECTION_PREFIX = "dmfs:"
         private const val MAX_ATOMIC_WRITES = 500
+        private const val MAX_BATCH_ATTEMPTS = 3
 
         private val OWNED_PROPERTY_MIMETYPES = setOf(
             DmfsTasksContract.Properties.MIMETYPE_CATEGORY,

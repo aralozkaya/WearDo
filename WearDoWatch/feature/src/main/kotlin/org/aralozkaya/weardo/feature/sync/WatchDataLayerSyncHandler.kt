@@ -10,7 +10,6 @@ import org.aralozkaya.weardo.shared.model.SyncMode
 import org.aralozkaya.weardo.shared.model.SyncState
 import org.aralozkaya.weardo.shared.model.TaskFilter
 import org.aralozkaya.weardo.shared.sync.SyncCoordinator
-import org.aralozkaya.weardo.shared.sync.TaskSnapshotMatcher
 import org.aralozkaya.weardo.shared.sync.WearDataLayerCodec
 import java.time.Instant
 
@@ -107,7 +106,7 @@ class WatchDataLayerSyncHandler(
                     }
                     if (remoteCandidates.size != 1) continue
                     val reflectedRemote = remoteCandidates.firstOrNull { candidate ->
-                        TaskSnapshotMatcher.isTaskReflectedInSnapshot(localTask, candidate)
+                        snapshot.reflects(localTask, candidate)
                     }
                     val pending = pendingByTaskId[localTask.id]?.lastOrNull {
                         it.operation != MutationOperation.DELETE
@@ -136,7 +135,7 @@ class WatchDataLayerSyncHandler(
                 }
             }
 
-            val grouped = snapshot.tasks.groupBy { it.collectionId.ifBlank { "local" } }
+            val grouped = snapshot.tasksForReconciliation(taskRepository).groupBy { it.collectionId.ifBlank { "local" } }
             for (collectionId in grouped.keys) {
                 taskRepository.applyRemoteSyncResult(
                     collectionId = collectionId,

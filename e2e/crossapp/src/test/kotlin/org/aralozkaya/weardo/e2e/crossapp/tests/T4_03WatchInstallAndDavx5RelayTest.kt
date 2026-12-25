@@ -60,6 +60,32 @@ class T4_03WatchInstallAndDavx5RelayTest {
     }
 
     @Test
+    fun completedWatchTaskKeepsAbsoluteReminderThroughRelayAndPassivePull(): Unit = runBlocking {
+        setUpDavx5Relay()
+        val list = harness.dmfsProvider.seedTaskList("Reminders")
+        val id = harness.dmfsProvider.seedTask(list, "alarm", "Alarm")
+        val trigger = java.time.Instant.parse("2030-01-01T10:00:00Z")
+        harness.dmfsProvider.seedAlarm(id, trigger.toEpochMilli())
+        val watch = harness.watchContainer
+        val phone = harness.phoneContainer
+        suspend fun pull() {
+            assertThat(watch.syncCoordinator.syncNow(SyncTrigger.COMPANION_RELAY))
+                .isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(watch.taskRepository.getPendingOperations()).isEmpty()
+            assertThat(watch.taskRepository.getTask("alarm")?.reminders?.single()?.triggerAt).isEqualTo(trigger)
+        }
+        pull()
+        watch.taskRepository.toggleComplete("alarm")
+        pull()
+        assertThat(harness.dmfsProvider.allAlarms()).isEmpty()
+        assertThat(phone.syncCoordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Success::class.java)
+        assertThat(watch.taskRepository.getTask("alarm")?.reminders?.single()?.triggerAt).isEqualTo(trigger)
+        watch.taskRepository.toggleComplete("alarm")
+        pull()
+        assertThat(harness.dmfsProvider.allAlarms()).hasSize(1)
+    }
+
+    @Test
     fun watchCreateAndEditAtDavx5BatchLimit(): Unit = runBlocking {
         setUpDavx5Relay()
         val watch = harness.watchContainer
