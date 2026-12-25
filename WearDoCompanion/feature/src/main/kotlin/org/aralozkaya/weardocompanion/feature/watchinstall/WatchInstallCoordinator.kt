@@ -17,7 +17,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import org.aralozkaya.weardo.shared.sync.WearDataLayerContract
-import java.util.Collections
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicInteger
 
 data class WatchNode(
@@ -29,6 +29,7 @@ data class WatchNode(
 interface WatchInstallClient {
     suspend fun getConnectedWatchNodes(): List<WatchNode>
     suspend fun getNodesWithCapability(capability: String): Set<String>
+    suspend fun respondsToPing(nodeId: String): Boolean = false
     suspend fun launchWatchPlayStore(nodeId: String, packageName: String)
 }
 
@@ -50,9 +51,24 @@ class PlayServicesWatchInstallClient(
 
     override suspend fun getNodesWithCapability(capability: String): Set<String> = withContext(ioDispatcher) {
         val info = Wearable.getCapabilityClient(appContext)
-            .getCapability(capability, CapabilityClient.FILTER_REACHABLE)
+            .getCapability(capability, CapabilityClient.FILTER_ALL)
             .await()
         info.nodes.map { it.id }.toSet()
+    }
+
+    override suspend fun respondsToPing(nodeId: String): Boolean {
+        val nonce = kotlin.random.Random.nextBytes(16)
+        return try {
+            withTimeoutOrNull(3_000) {
+                Wearable.getMessageClient(appContext)
+                    .sendRequest(nodeId, WearDataLayerContract.PATH_WATCH_PING, nonce)
+                    .await().contentEquals(nonce)
+            } ?: false
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
     }
 
     override suspend fun launchWatchPlayStore(nodeId: String, packageName: String) {
@@ -103,7 +119,6 @@ class WatchInstallCoordinator(
     val state: StateFlow<WatchInstallState> = _state.asStateFlow()
 
     private val checkMutex = Mutex()
-    private val autoPromptedNodeIds: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
     private val dismissCounter = AtomicInteger(0)
 
     @Volatile
@@ -132,9 +147,8 @@ class WatchInstallCoordinator(
                     }
 
                     val installedNodeIds = client.getNodesWithCapability(WearDataLayerContract.CAPABILITY_WATCH_INSTALLED)
-                    val missingNodes = connectedNodes.filter { it.id !in installedNodeIds }
+                    val missingNodes = connectedNodes.filter { it.id !in installedNodeIds && !client.respondsToPing(it.id) }
                     if (missingNodes.isEmpty()) {
-                        autoPromptedNodeIds.removeAll(installedNodeIds)
                         dismissedInSession = false
                         val state = WatchInstallState.AlreadyInstalled(
                             nodeNames = connectedNodes.map { it.displayName.ifBlank { it.id } },
@@ -148,32 +162,18 @@ class WatchInstallCoordinator(
                         return@withLock WatchInstallState.Idle
                     }
 
-                    val nodesToPrompt = if (forcePrompt) {
-                        missingNodes
-                    } else {
-                        missingNodes.filter { it.id !in autoPromptedNodeIds }
+                    // A missing capability during reconnection is inconclusive. Never launch from lifecycle checks.
+                    if (!forcePrompt) {
+                        _state.value = WatchInstallState.Idle
+                        return@withLock WatchInstallState.Idle
                     }
-
-                    if (nodesToPrompt.isEmpty()) {
-                        val kept = if (previousState is WatchInstallState.PromptTriggered || previousState is WatchInstallState.PromptFailed) {
-                            previousState
-                        } else {
-                            WatchInstallState.PromptTriggered(
-                                targetNodes = missingNodes,
-                                restrictionNotice = SILENT_INSTALL_RESTRICTION_NOTICE,
-                            )
-                        }
-                        _state.value = kept
-                        return@withLock kept
-                    }
-
+                    val nodesToPrompt = missingNodes
                     val errors = mutableListOf<String>()
                     val succeeded = mutableListOf<WatchNode>()
                     val failed = mutableListOf<WatchNode>()
                     for (node in nodesToPrompt) {
                         try {
                             client.launchWatchPlayStore(node.id, watchPackageName)
-                            autoPromptedNodeIds += node.id
                             succeeded += node
                         } catch (ex: CancellationException) {
                             throw ex
@@ -210,7 +210,7 @@ class WatchInstallCoordinator(
                     }
                     throw ex
                 } catch (ex: Exception) {
-                    val nextState = if (dismissCounter.get() != dismissEpoch || (dismissedInSession && !forcePrompt)) {
+                    val nextState = if (dismissCounter.get() != dismissEpoch || !forcePrompt) {
                         WatchInstallState.Idle
                     } else {
                         WatchInstallState.Unavailable(

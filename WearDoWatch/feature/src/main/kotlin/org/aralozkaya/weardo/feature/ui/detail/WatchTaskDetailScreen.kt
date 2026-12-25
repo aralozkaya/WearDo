@@ -285,7 +285,7 @@ fun WatchTaskDetailScreen(
                             contentColor = MaterialTheme.colorScheme.onErrorContainer,
                         ),
                         icon = {
-                            Icon(imageVector = WatchIcons.Delete, contentDescription = null)
+                            Icon(imageVector = WatchIcons.Delete, tint = MaterialTheme.colorScheme.error, contentDescription = null)
                         },
                         label = {
                             Text(

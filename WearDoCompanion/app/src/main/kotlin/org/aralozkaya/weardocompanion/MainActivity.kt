@@ -15,6 +15,7 @@ import org.aralozkaya.weardocompanion.feature.di.WearDoContainerProvider
 import org.aralozkaya.weardocompanion.feature.ui.WearDoCompanionApp
 
 class MainActivity : ComponentActivity() {
+    private var launchSequence by mutableStateOf(0)
     private var initialTaskId by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -31,6 +32,8 @@ class MainActivity : ComponentActivity() {
             WearDoCompanionApp(
                 container = container,
                 initialTaskId = initialTaskId,
+                createTask = intent?.action == org.aralozkaya.weardocompanion.feature.widgets.PhoneWidgets.ADD,
+                launchSequence = launchSequence,
                 showOnboardingIfNeeded = true,
             )
         }
@@ -39,6 +42,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        launchSequence++
         initialTaskId = intent.getStringExtra(ReminderAlarmReceiver.EXTRA_TASK_ID)
     }
 }

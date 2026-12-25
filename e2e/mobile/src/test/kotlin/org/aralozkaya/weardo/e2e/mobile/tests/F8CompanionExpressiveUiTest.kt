@@ -11,6 +11,7 @@ import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.isDialog
+import androidx.compose.ui.test.isOn
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
@@ -24,6 +25,9 @@ import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.longClick
+import androidx.compose.ui.test.swipeRight
+import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeDown
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.unit.dp
@@ -66,6 +70,72 @@ class F8CompanionExpressiveUiTest {
 
     @get:Rule
     val composeRule = createComposeRule()
+
+    @Test
+    fun swipeCompletesReopensAndAsksBeforeDeleting() {
+        val repo = host.container.taskRepository
+        runBlocking {
+            host.container.settingsRepository.updateAppSettings { it.copy(showCompletedTasks = true) }
+            repo.upsertLocalTask(VTodoFixtureFactory.minimalTask(uid = "one", summary = "One"))
+        }
+        composeRule.setContent {
+            WearDoCompanionApp(container = host.container, autoCheckWatchInstallOnStart = false)
+        }
+        val tag = WearDoTestTags.taskItem("one")
+        composeRule.waitUntil(5_000) { composeRule.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty() }
+        val row = composeRule.onNodeWithTag(tag).performScrollTo()
+        fun status() = runBlocking { repo.getTask("one")?.status }
+        row.performTouchInput { swipeRight() }
+        composeRule.waitUntil(5_000) { status() == TaskStatus.COMPLETED }
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodes(hasTestTag(WearDoTestTags.taskCheckbox("one")) and isOn()).fetchSemanticsNodes().isNotEmpty()
+        }
+        row.performTouchInput { swipeRight() }
+        composeRule.waitUntil(5_000) { status() == TaskStatus.NEEDS_ACTION }
+        fun swipeToDelete() {
+            row.performTouchInput { swipeLeft(startX = width * 0.72f, endX = width * 0.03f) }
+            composeRule.waitUntil(5_000) {
+                composeRule.onAllNodesWithTag("task_delete_confirmation").fetchSemanticsNodes().isNotEmpty()
+            }
+        }
+        swipeToDelete()
+        composeRule.onNodeWithTag("cancel_task_delete").performClick()
+        assertThat(status()).isEqualTo(TaskStatus.NEEDS_ACTION)
+        swipeToDelete()
+        composeRule.onNodeWithTag("confirm_task_delete").performClick()
+        composeRule.waitUntil(5_000) { status() == null }
+    }
+
+    @Test
+    fun longPressSelectsTasksForBulkCompletionAndReopening() {
+        val repo = host.container.taskRepository
+        val ids = listOf("one", "two")
+        runBlocking {
+            host.container.settingsRepository.updateAppSettings { it.copy(showCompletedTasks = true) }
+            for (id in ids) repo.upsertLocalTask(VTodoFixtureFactory.minimalTask(uid = id, summary = id))
+        }
+        composeRule.setContent {
+            WearDoCompanionApp(container = host.container, autoCheckWatchInstallOnStart = false)
+        }
+        fun row(id: String) = composeRule.onNodeWithTag(WearDoTestTags.taskItem(id)).performScrollTo()
+        fun awaitAction(status: TaskStatus) {
+            composeRule.waitUntil(5_000) {
+                composeRule.onAllNodesWithTag("selection_close").fetchSemanticsNodes().isEmpty() &&
+                    runBlocking { ids.all { repo.getTask(it)?.status == status } }
+            }
+        }
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag(WearDoTestTags.taskItem("one")).fetchSemanticsNodes().isNotEmpty()
+        }
+        row("one").performTouchInput { longClick() }
+        row("two").performClick()
+        composeRule.onNodeWithTag("selection_complete").performClick()
+        awaitAction(TaskStatus.COMPLETED)
+        row("one").performTouchInput { longClick() }
+        composeRule.onNodeWithTag("selection_all").performClick()
+        composeRule.onNodeWithTag("selection_reopen").performClick()
+        awaitAction(TaskStatus.NEEDS_ACTION)
+    }
 
     @Test
     fun t1_f8_01_launchesMainScreenWithExpressiveChromeAndThreeSeededTasks() {
@@ -238,7 +308,9 @@ class F8CompanionExpressiveUiTest {
         // Open -> 2
         composeRule.onNodeWithTag(WearDoTestTags.TASK_LIST_LAZY_COLUMN).performScrollToNode(hasTestTag(WearDoTestTags.FILTER_OPEN))
         composeRule.onNodeWithTag(WearDoTestTags.FILTER_OPEN).performClick()
-        composeRule.onNodeWithTag(WearDoTestTags.FILTER_OPEN).assertIsOn()
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodes(hasTestTag(WearDoTestTags.FILTER_OPEN) and isOn()).fetchSemanticsNodes().isNotEmpty()
+        }
         composeRule.waitUntil(5_000) {
             composeRule.onAllNodesWithTag(WearDoTestTags.taskItem("done-1")).fetchSemanticsNodes().isEmpty()
         }
@@ -249,7 +321,9 @@ class F8CompanionExpressiveUiTest {
         // Today -> 1
         composeRule.onNodeWithTag(WearDoTestTags.TASK_LIST_LAZY_COLUMN).performScrollToNode(hasTestTag(WearDoTestTags.FILTER_TODAY))
         composeRule.onNodeWithTag(WearDoTestTags.FILTER_TODAY).performClick()
-        composeRule.onNodeWithTag(WearDoTestTags.FILTER_TODAY).assertIsOn()
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodes(hasTestTag(WearDoTestTags.FILTER_TODAY) and isOn()).fetchSemanticsNodes().isNotEmpty()
+        }
         composeRule.waitUntil(5_000) {
             composeRule.onAllNodesWithTag(WearDoTestTags.taskItem("high-1")).fetchSemanticsNodes().isEmpty()
         }
@@ -259,7 +333,9 @@ class F8CompanionExpressiveUiTest {
         // High -> 1
         composeRule.onNodeWithTag(WearDoTestTags.TASK_LIST_LAZY_COLUMN).performScrollToNode(hasTestTag(WearDoTestTags.FILTER_HIGH))
         composeRule.onNodeWithTag(WearDoTestTags.FILTER_HIGH).performClick()
-        composeRule.onNodeWithTag(WearDoTestTags.FILTER_HIGH).assertIsOn()
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodes(hasTestTag(WearDoTestTags.FILTER_HIGH) and isOn()).fetchSemanticsNodes().isNotEmpty()
+        }
         composeRule.waitUntil(5_000) {
             composeRule.onAllNodesWithTag(WearDoTestTags.taskItem("today-1")).fetchSemanticsNodes().isEmpty()
         }

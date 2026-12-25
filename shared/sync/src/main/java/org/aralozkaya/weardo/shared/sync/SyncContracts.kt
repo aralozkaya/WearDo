@@ -62,6 +62,7 @@ fun interface PostSyncHook {
  */
 object WearDataLayerContract {
     const val CAPABILITY_WATCH_INSTALLED = "wear_do_watch_installed"
+    const val PATH_WATCH_PING = "/weardo/watch/ping"
     const val PATH_SYNC_CONFIG = "/weardo/sync_config"
     const val PATH_SYNC_REQUEST = "/weardo/sync_request"
     const val PATH_TASKS_SNAPSHOT = "/weardo/tasks_snapshot"

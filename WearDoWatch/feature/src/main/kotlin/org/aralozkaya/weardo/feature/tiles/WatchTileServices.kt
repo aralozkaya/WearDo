@@ -577,7 +577,6 @@ abstract class BaseWearDoTileService(
         val bottomBarHeight = 28f
         val rowHeight = if (isSmallDisplay) 26f else 28f
         val topSideInsetDp = deviceConfiguration.screenWidthDp * (if (isSmallDisplay) 0.08f else 0.06f)
-        val bottomSideInsetDp = deviceConfiguration.screenWidthDp * 0.12f
 
         return primaryLayout(
             margins = TILE_SIMPLE_LIST_MARGINS,
@@ -822,26 +821,18 @@ abstract class BaseWearDoTileService(
                 val bottomBar = if (visibleTasks.isEmpty()) {
                     null
                 } else {
-                    val bottomLabel = if (overflowCount > 0) "+$overflowCount more" else "Open"
+                    val bottomLabel = if (overflowCount > 0) "+$overflowCount" else "Open"
                     LayoutElementBuilders.Box.Builder()
                         .setWidth(expand())
                         .setHeight(dp(bottomBarHeight))
-                        .setModifiers(
-                            ModifiersBuilders.Modifiers.Builder()
-                                .setPadding(
-                                    ModifiersBuilders.Padding.Builder()
-                                        .setStart(dp(bottomSideInsetDp))
-                                        .setEnd(dp(bottomSideInsetDp))
-                                        .build(),
-                                )
-                                .build(),
-                        )
+                        .setHorizontalAlignment(LayoutElementBuilders.HORIZONTAL_ALIGN_CENTER)
                         .addContent(
                             simpleListPill(
                                 label = bottomLabel,
                                 onClick = openAppClickable(launchComponent),
                                 contentDesc = if (overflowCount > 0) "$overflowCount more tasks. Tap to open WearDo." else bottomLabel,
                                 backgroundColor = colorScheme.primary.prop,
+                                width = dp(if (overflowCount > 0) 48f else 64f),
                                 textColor = colorScheme.onPrimary,
                                 heightDp = bottomBarHeight,
                             ),

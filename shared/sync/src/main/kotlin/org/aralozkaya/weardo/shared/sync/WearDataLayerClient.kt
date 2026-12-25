@@ -193,7 +193,7 @@ class PlayServicesWearDataLayerClient(
     override suspend fun isWatchAppInstalled(): Boolean = withContext(ioDispatcher) {
         runSafeDataLayer(defaultValue = false) {
             val info = Wearable.getCapabilityClient(appContext)
-                .getCapability(WearDataLayerContract.CAPABILITY_WATCH_INSTALLED, CapabilityClient.FILTER_REACHABLE)
+                .getCapability(WearDataLayerContract.CAPABILITY_WATCH_INSTALLED, CapabilityClient.FILTER_ALL)
                 .await()
             info.nodes.isNotEmpty()
         }

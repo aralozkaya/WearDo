@@ -1,0 +1,9 @@
+<resources>
+    <string name="widget_open_tasks">Open tasks</string>
+    <string name="widget_today">Today</string>
+    <string name="widget_add">Add task</string>
+    <string name="widget_empty">No open tasks</string>
+    <string name="widget_empty_today">Nothing due today</string>
+    <string name="widget_bridge">Manage tasks in your DAVx⁵ task app</string>
+    <string name="widget_complete">Complete %1$s</string>
+</resources>

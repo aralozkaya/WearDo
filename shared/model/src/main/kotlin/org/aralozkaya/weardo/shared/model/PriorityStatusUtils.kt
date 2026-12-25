@@ -10,7 +10,7 @@ object PriorityStatusUtils {
         status == TaskStatus.COMPLETED || status == TaskStatus.CANCELLED
 
     fun nextStatusOnToggle(current: TaskStatus): TaskStatus =
-        if (current == TaskStatus.COMPLETED) TaskStatus.NEEDS_ACTION else TaskStatus.COMPLETED
+        if (isDone(current)) TaskStatus.NEEDS_ACTION else TaskStatus.COMPLETED
 
     fun toggleCompletion(task: TodoTask, now: Instant = Instant.now()): TodoTask {
         val nextStatus = nextStatusOnToggle(task.status)

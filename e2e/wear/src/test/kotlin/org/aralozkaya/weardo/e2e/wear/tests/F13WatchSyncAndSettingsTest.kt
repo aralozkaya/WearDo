@@ -231,17 +231,16 @@ class F13WatchSyncAndSettingsTest {
         composeRule.onNode(hasScrollToNodeAction())
             .performScrollToNode(hasTestTag(WearDoWatchTestTags.WATCH_SETTING_HAPTICS))
         composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_SETTING_HAPTICS).performClick()
-        // Open Sort Order radio sub-screen and select Priority
-        composeRule.onNode(hasScrollToNodeAction())
-            .performScrollToNode(hasTestTag(WearDoWatchTestTags.WATCH_SETTING_SORT_ORDER))
+        composeRule.runOnUiThread { backDispatcher.onBackPressed() }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_TASK_LIST)
+            .performScrollToNode(hasTestTag(WearDoWatchTestTags.WATCH_FILTER_BUTTON))
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_FILTER_BUTTON).performClick()
         composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_SETTING_SORT_ORDER).performClick()
-        composeRule.waitUntil(5_000) {
-            composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_SETTINGS_SUBSCREEN).fetchSemanticsNodes().isNotEmpty()
-        }
+        composeRule.onNodeWithTag("watch_sort_list")
+            .performScrollToNode(hasTestTag(WearDoWatchTestTags.watchOption("sort_priority")))
         composeRule.onNodeWithTag(WearDoWatchTestTags.watchOption("sort_priority")).performClick()
-        composeRule.waitUntil(5_000) {
-            composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_SETTINGS_SCREEN).fetchSemanticsNodes().isNotEmpty()
-        }
+        composeRule.waitForIdle()
 
         composeRule.waitUntil(5_000) {
             runBlocking {

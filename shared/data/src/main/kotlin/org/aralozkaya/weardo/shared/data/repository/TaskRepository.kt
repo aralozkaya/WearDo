@@ -39,7 +39,10 @@ data class PendingMutation(
     val lastError: String?,
 )
 
+enum class TaskAction { COMPLETE, REOPEN, DELETE }
+
 interface TaskRepository {
+    suspend fun applyTaskAction(ids: Set<String>, action: TaskAction)
     fun observeTasks(filter: TaskFilter = TaskFilter()): Flow<List<TodoTask>>
     fun observeTask(id: String): Flow<TodoTask?>
     fun observeTaskByUid(uid: String): Flow<TodoTask?> =
@@ -163,41 +166,60 @@ class RoomTaskRepository(
         }
     }
 
-    override suspend fun deleteLocalTask(id: String) = withContext(ioDispatcher) {
-        val now = clockNow()
+    override suspend fun deleteLocalTask(id: String) = applyTaskAction(setOf(id), TaskAction.DELETE)
+
+    override suspend fun applyTaskAction(ids: Set<String>, action: TaskAction) = withContext(ioDispatcher) {
         accountWrites.write {
             database.withTransaction {
-                val existing = taskDao.getTaskById(id) ?: return@withTransaction
-                val mutations = outboxDao.getForTask(id)
-                val isUnsyncedCreate = existing.task.syncState == SyncState.PENDING_CREATE ||
-                    (mutations.any { it.operation == MutationOperation.CREATE } && existing.task.etag == null)
-
-                if (isUnsyncedCreate) {
-                    outboxDao.deleteForTask(id)
-                    taskDao.deleteTaskById(id)
-                } else {
-                    outboxDao.deleteForTask(id)
-                    taskDao.updateSyncMetadata(
-                        id = id,
-                        syncState = SyncState.PENDING_DELETE,
-                        etag = existing.task.etag,
-                        remoteHref = existing.task.remoteHref,
-                        updatedAt = now,
-                    )
-                    outboxDao.upsert(
-                        PendingMutationEntity(
-                            taskId = id,
-                            taskUid = existing.task.uid,
-                            collectionId = existing.task.collectionId,
-                            operation = MutationOperation.DELETE,
-                            expectedEtag = existing.task.etag,
-                            remoteHref = existing.task.remoteHref,
-                            payloadJson = null,
-                            createdAt = now,
-                        ),
-                    )
+                val now = clockNow()
+                for (id in ids) {
+                    val existing = taskDao.getTaskById(id) ?: continue
+                    if (existing.task.syncState == SyncState.PENDING_DELETE) continue
+                    val mutations = outboxDao.getForTask(id)
+                    if (mutations.any { it.operation == MutationOperation.DELETE }) continue
+                    if (action == TaskAction.DELETE) {
+                        deleteInTransaction(existing, mutations, now)
+                    } else if (PriorityStatusUtils.isDone(existing.task.status) != (action == TaskAction.COMPLETE)) {
+                        upsertLocalTaskInTransaction(PriorityStatusUtils.toggleCompletion(existing.toDomain(), now))
+                    }
                 }
             }
+        }
+    }
+
+    private suspend fun deleteInTransaction(
+        existing: org.aralozkaya.weardo.shared.data.db.TaskWithReminders,
+        mutations: List<PendingMutationEntity>,
+        now: Instant,
+    ) {
+        val id = existing.task.id
+        val isUnsyncedCreate = existing.task.syncState == SyncState.PENDING_CREATE ||
+            (mutations.any { it.operation == MutationOperation.CREATE } && existing.task.etag == null)
+
+        if (isUnsyncedCreate) {
+            outboxDao.deleteForTask(id)
+            taskDao.deleteTaskById(id)
+        } else {
+            outboxDao.deleteForTask(id)
+            taskDao.updateSyncMetadata(
+                id = id,
+                syncState = SyncState.PENDING_DELETE,
+                etag = existing.task.etag,
+                remoteHref = existing.task.remoteHref,
+                updatedAt = now,
+            )
+            outboxDao.upsert(
+                PendingMutationEntity(
+                    taskId = id,
+                    taskUid = existing.task.uid,
+                    collectionId = existing.task.collectionId,
+                    operation = MutationOperation.DELETE,
+                    expectedEtag = existing.task.etag,
+                    remoteHref = existing.task.remoteHref,
+                    payloadJson = null,
+                    createdAt = now,
+                ),
+            )
         }
     }
 

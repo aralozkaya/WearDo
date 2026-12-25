@@ -115,6 +115,8 @@ data class AppSettings(
     val fullTileSortOrder: TaskSortOrder? = null,
     val simpleListTileSortOrder: TaskSortOrder? = null,
     val onboardingCompleted: Boolean = false,
+    val listFilter: WidgetTaskFilter? = null,
+    val listCategory: String? = null,
 ) {
     fun widgetFilterFor(layout: TileLayoutOption): WidgetTaskFilter = when (layout) {
         TileLayoutOption.COMPACT_SUMMARY -> compactTileFilter

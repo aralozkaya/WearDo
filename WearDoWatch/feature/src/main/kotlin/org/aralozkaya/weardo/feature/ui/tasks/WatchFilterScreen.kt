@@ -1,6 +1,16 @@
 package org.aralozkaya.weardo.feature.ui.tasks
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.platform.testTag
+import androidx.wear.compose.material3.FilledTonalButton
+import androidx.wear.compose.material3.Text
+import org.aralozkaya.weardo.shared.model.DisplayFormatters
+import org.aralozkaya.weardo.shared.model.TaskSortOrder
 import androidx.compose.ui.Modifier
 import org.aralozkaya.weardo.feature.ui.WearDoWatchTestTags
 import org.aralozkaya.weardo.feature.ui.components.WatchOptionListScreen
@@ -22,12 +32,37 @@ fun watchQuickFilterLabel(filter: WatchQuickFilter): String = when (filter) {
 
 @Composable
 fun WatchFilterScreen(
+    sortOrder: TaskSortOrder,
+    onSelectSort: (TaskSortOrder) -> Unit,
     selectedFilter: WatchQuickFilter,
     onSelectFilter: (WatchQuickFilter) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    var sorting by rememberSaveable { mutableStateOf(false) }
+    BackHandler(enabled = sorting) { sorting = false }
+    if (sorting) {
+        WatchOptionListScreen(
+            title = "Sort order",
+            options = TaskSortOrder.entries.map { order ->
+                WatchRadioOption(order, DisplayFormatters.formatSortOrderLabel(order),
+                    WearDoWatchTestTags.watchOption("sort_${order.name.lowercase()}"), order.name)
+            },
+            selectedValue = sortOrder,
+            onSelect = { onSelectSort(it); sorting = false },
+            screenTestTag = "watch_sort_screen",
+            listTestTag = "watch_sort_list",
+        )
+        return
+    }
     WatchOptionListScreen(
-        title = "Filter tasks",
+        title = "Sort & Filter",
+        headerAction = { buttonModifier, transformation ->
+            FilledTonalButton(
+                onClick = { sorting = true },
+                transformation = transformation,
+                modifier = buttonModifier.testTag(WearDoWatchTestTags.WATCH_SETTING_SORT_ORDER),
+            ) { Text("Sort: ${DisplayFormatters.formatSortOrderLabel(sortOrder)}") }
+        },
         options = watchFilterOptions,
         selectedValue = selectedFilter,
         onSelect = onSelectFilter,

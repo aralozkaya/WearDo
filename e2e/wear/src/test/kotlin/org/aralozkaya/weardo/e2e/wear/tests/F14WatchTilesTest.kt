@@ -595,11 +595,9 @@ class F14WatchTilesTest {
     }
 
     @Test
-    fun r2_watchTiles_useWatchMaterialAndDynamicColorInsteadOfHardcodedPurple() {
-        val expressive = expressiveWatchTileColorScheme()
-        assertThat(expressive.primary.staticArgb).isEqualTo(0xFFB4C8FF.toInt())
-        assertThat(expressive.surfaceContainer.staticArgb).isEqualTo(0xFF1B1E26.toInt())
-        assertThat(expressive.primary.staticArgb).isNotEqualTo(0xFFE9DDFF.toInt())
+    fun r2_watchTiles_useMaterialTokensAndHonorDynamicColor() {
+        val expressive = androidx.wear.protolayout.material3.ColorScheme()
+        assertThat(expressiveWatchTileColorScheme().primary.staticArgb).isEqualTo(expressive.primary.staticArgb)
 
         val previousDynamicSetting = Settings.Global.getInt(
             host.context.contentResolver,
@@ -621,8 +619,12 @@ class F14WatchTilesTest {
                 val tile = awaitFuture(client.requestTile(tileRequest(227)))
                 val bgColors = mutableListOf<Int>()
                 collectBackgroundColors(tile.tileTimeline!!.timelineEntries.first().layout!!.root, bgColors)
-                assertThat(bgColors).doesNotContain(0xFFE9DDFF.toInt())
-                assertThat(bgColors).doesNotContain(0xFFE9DEFC.toInt())
+                val materialBackgrounds = listOf(
+                    expressive.primary, expressive.secondary, expressive.primaryContainer,
+                    expressive.secondaryContainer, expressive.surfaceContainer, expressive.surfaceContainerLow,
+                    expressive.surfaceContainerHigh, expressive.background, expressive.tertiaryContainer,
+                ).map { it.staticArgb }
+                assertThat(bgColors - materialBackgrounds.toSet()).isEmpty()
             }
 
             Settings.Global.putInt(host.context.contentResolver, "dynamic_color_theme_enabled", 1)
@@ -647,7 +649,7 @@ class F14WatchTilesTest {
             val staticBg = mutableListOf<Int>()
             collectBackgroundColors(staticTile.tileTimeline!!.timelineEntries.first().layout!!.root, staticBg)
             assertThat(staticBg).contains(expressive.primary.staticArgb)
-            assertThat(staticBg).doesNotContain(0xFFE9DDFF.toInt())
+            assertThat(staticBg).contains(expressive.secondaryContainer.staticArgb)
         } finally {
             Settings.Global.putInt(host.context.contentResolver, "dynamic_color_theme_enabled", previousDynamicSetting)
         }
