@@ -836,10 +836,15 @@ class CompanionRelayAndDataLayerTest {
             assertThat(taskRepository.getTask("w-relay-ghost")?.syncState).isEqualTo(SyncState.PENDING_DELETE)
             assertThat(taskRepository.getPendingOperations().single().operation).isEqualTo(MutationOperation.DELETE)
 
-            // Subsequent snapshot confirms deletion -> tombstone cleared cleanly
+            val cleanup = gatedDataLayer.sentMutations.last()
+            assertThat(cleanup.collectionId).isEqualTo("local")
+            assertThat(cleanup.expectedEtag).isNull()
+            assertThat(taskRepository.getTask("w-relay-ghost")?.remoteHref).isNull()
+            // A complete inventory confirms deletion of an unassigned task.
             gatedDataLayer.snapshot = WearTasksSnapshotPayload(
                 tasks = emptyList(),
                 directories = listOf(remoteDir),
+                fullDavx5Inventory = true,
                 completeCollectionIds = setOf(remoteDir.url),
                 generatedAtEpochMs = System.currentTimeMillis() + 5_000L,
             )
@@ -1162,8 +1167,46 @@ class CompanionRelayAndDataLayerTest {
         assertThat(taskRepository.getPendingOperations()).hasSize(1)
         taskRepository.markMutationConflict(task.id, "conflict")
         assertThat(coordinator.resolveConflictAcceptServer(task.id)).isInstanceOf(SyncOutcome.Failure::class.java)
+        layer.snapshot = layer.snapshot!!.copy(
+            alarmsReadable = true, absoluteRemindersUnverified = setOf(WearTaskRef.of(task)),
+        )
+        assertThat(coordinator.resolveConflictAcceptServer(task.id)).isInstanceOf(SyncOutcome.Failure::class.java)
         assertThat(taskRepository.getTask(task.id)?.syncState).isEqualTo(SyncState.CONFLICT)
         assertThat(taskRepository.getPendingOperations()).hasSize(1)
+    }
+
+    @Test
+    fun completedReminderEditRequiresMatchingMutationReceipt() = runTest(testDispatcher) {
+        settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.COMPANION_RELAY) }
+        val first = TaskReminder(id = "first", triggerAt = Instant.parse("2030-01-01T10:00:00Z"), description = "One")
+        val second = first.copy(id = "second", description = "Two")
+        val task = TodoTask("done", "done", "dmfs:1", "Done", status = TaskStatus.COMPLETED, percentComplete = 100,
+            completedAt = Instant.parse("2029-01-01T10:00:00Z"), reminders = listOf(first))
+        taskRepository.applyRemoteSyncResult(task.collectionId, listOf(task))
+        val edited = taskRepository.upsertLocalTask(task.copy(reminders = listOf(first, second)))
+        val remote = edited.copy(reminders = listOf(first.copy(id = "provider")))
+        val snapshot = WearTasksSnapshotPayload(listOf(remote), generatedAtEpochMs = 1L, fullDavx5Inventory = true,
+            completeCollectionIds = setOf(task.collectionId))
+        assertThat(snapshot.reflects(edited, remote)).isFalse()
+        assertThat(snapshot.retainAbsoluteReminders(remote, edited).reminders.map { it.description })
+            .containsExactly("One", "Two")
+        val layer = FakeWearDataLayerClient(listOf(WearNodeInfo("phone", "Phone", true)), snapshot)
+        val coordinator = DefaultSyncCoordinator(
+            taskRepository, settingsRepository, CalDavClient(ioDispatcher = testDispatcher),
+            wearDataLayerClient = layer, ioDispatcher = testDispatcher,
+        )
+        layer.commit = false
+        assertThat(coordinator.syncNow(SyncTrigger.COMPANION_RELAY)).isInstanceOf(SyncOutcome.Failure::class.java)
+        assertThat(taskRepository.getPendingOperations().single().operation).isEqualTo(MutationOperation.UPDATE)
+        layer.commit = true
+        coordinator.syncNow(SyncTrigger.COMPANION_RELAY)
+        assertThat(taskRepository.getPendingOperations()).isEmpty()
+        assertThat(taskRepository.getTask(task.id)?.reminders).hasSize(2)
+        taskRepository.deleteLocalTask(task.id)
+        layer.snapshot = snapshot.copy(tasks = emptyList(), completeCollectionIds = emptySet())
+        assertThat(coordinator.syncNow(SyncTrigger.COMPANION_RELAY)).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+        assertThat(taskRepository.getTask(task.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+        assertThat(taskRepository.getPendingOperations().single().operation).isEqualTo(MutationOperation.DELETE)
     }
 
     @Test
@@ -1192,6 +1235,21 @@ class CompanionRelayAndDataLayerTest {
         assertThat(layer.sentMutations.single().operation).isEqualTo("DELETE")
         assertThat(taskRepository.getPendingOperations()).isEmpty()
         assertThat(taskRepository.getTask(task.id)).isNull()
+    }
+
+    @Test
+    fun failedWithdrawalReportsRetryAndAttemptsBothPaths() = runTest(testDispatcher) {
+        val layer = FakeWearDataLayerClient(emptyList(), null)
+        layer.canClearTasks = false
+        val coordinator = DefaultSyncCoordinator(
+            taskRepository, settingsRepository, CalDavClient(ioDispatcher = testDispatcher),
+            wearDataLayerClient = layer, ioDispatcher = testDispatcher,
+        )
+        val outcome = coordinator.syncNow(SyncTrigger.PERIODIC)
+        assertThat((outcome as SyncOutcome.Failure).retryable).isTrue()
+        assertThat(layer.configCleared).isTrue()
+        layer.canClearTasks = true
+        assertThat(coordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Success::class.java)
     }
 
     @Test
@@ -1233,6 +1291,14 @@ class CompanionRelayAndDataLayerTest {
         override suspend fun readLatestSyncConfig(): SyncConfig? = null
         var reads = 0
         var respondAfterFirstRead = false
+        var canClearTasks = true
+        var configCleared = false
+        override suspend fun clearTasksSnapshot() = canClearTasks
+        override suspend fun clearSyncConfig(): Boolean {
+            configCleared = true
+            return true
+        }
+        var commit = true
         var respond = true
         override suspend fun publishTasksSnapshot(snapshot: WearTasksSnapshotPayload): Boolean {
             this.snapshot = snapshot
@@ -1255,7 +1321,7 @@ class CompanionRelayAndDataLayerTest {
         }
         override suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int {
             sentMutations += mutation
-            return nodes.size
+            return if (commit) nodes.size else 0
         }
     }
 }

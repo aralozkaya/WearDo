@@ -90,10 +90,13 @@ data class WearTasksSnapshotPayload(
         !alarmsReadable || WearTaskRef.of(task) in absoluteRemindersUnverified ||
             (fullDavx5Inventory && !ReminderTriggerCalculator.isTaskEligibleForReminders(task))
 
-    fun reflects(local: TodoTask, remote: TodoTask): Boolean {
+    internal fun hasUnverifiedActiveReminders(task: TodoTask): Boolean =
+        incomplete(task) && ReminderTriggerCalculator.isTaskEligibleForReminders(task)
+
+    fun reflects(local: TodoTask, remote: TodoTask, mutationCommitted: Boolean = false): Boolean {
         val verified = !incomplete(remote)
         // An active task needs positive alarm evidence before retiring a reminder edit.
-        if (!verified && ReminderTriggerCalculator.isTaskEligibleForReminders(remote)) return false
+        if (!verified && (!mutationCommitted || hasUnverifiedActiveReminders(remote))) return false
         return TaskSnapshotMatcher.isTaskReflectedInSnapshot(local, remote, absoluteRemindersVerified = verified)
     }
 
@@ -106,9 +109,7 @@ data class WearTasksSnapshotPayload(
     internal fun retainAbsoluteReminders(remote: TodoTask, cached: TodoTask?): TodoTask {
         if (!incomplete(remote) || cached == null) return remote
         if (cached.remoteHref != null && cached.remoteHref != remote.remoteHref) return remote
-        val missing = cached.reminders.filter { known ->
-            known.triggerAt != null && remote.reminders.none { it.triggerAt == known.triggerAt }
-        }
+        val missing = remote.missingAbsoluteReminders(cached)
         return if (missing.isEmpty()) remote else remote.copy(reminders = remote.reminders + missing)
     }
 }
@@ -160,7 +161,7 @@ interface WearDataLayerClient {
     suspend fun publishTasksSnapshot(snapshot: WearTasksSnapshotPayload): Boolean
     suspend fun readLatestTasksSnapshot(nodeId: String): WearTasksSnapshotPayload?
     suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int
-    /** A DELETE succeeds only after the selected peer confirms processing this exact mutation. */
+    /** A mutation succeeds only after the selected peer confirms processing this exact mutation. */
     suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int
 }
 
@@ -267,14 +268,10 @@ class PlayServicesWearDataLayerClient(
     override suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int = withContext(ioDispatcher) {
         runSafeDataLayer(defaultValue = 0) {
             val bytes = WearDataLayerCodec.encodeTaskMutation(mutation).toByteArray(StandardCharsets.UTF_8)
-            if (mutation.operation == "DELETE") {
-                // A delivered message is not a commit receipt. Older peers fail closed.
-                val receipt = Wearable.getMessageClient(appContext)
-                    .sendRequest(nodeId, WearDataLayerContract.PATH_TASK_MUTATION, bytes).await()
-                if (bytes.contentEquals(receipt)) 1 else 0
-            } else {
-                sendMessage(nodeId, WearDataLayerContract.PATH_TASK_MUTATION, bytes)
-            }
+            // A delivered message is not a commit receipt. Older peers fail closed.
+            val receipt = Wearable.getMessageClient(appContext)
+                .sendRequest(nodeId, WearDataLayerContract.PATH_TASK_MUTATION, bytes).await()
+            if (bytes.contentEquals(receipt)) 1 else 0
         }
     }
 

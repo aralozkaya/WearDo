@@ -777,6 +777,22 @@ class DmfsTasksBridgeAndDavx5Test {
     }
 
     @Test
+    fun coincidentAbsoluteAlarmsSurviveProviderRoundTrip() = runTest(testDispatcher) {
+        val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+            .create(DmfsTasksContract.AUTHORITY).get()
+        val collection = ContentResolverDmfsTasksBridge.collectionIdForList(provider.insertTaskList("Tasks"))
+        settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+        val alarm = TaskReminder(id = "one", triggerAt = Instant.parse("2030-01-01T10:00:00Z"), description = "One")
+        val task = TodoTask("pair", "pair", collection, "Pair", reminders = listOf(
+            alarm, alarm.copy(id = "two", description = "Two", action = ReminderAction.AUDIO),
+        ))
+        taskRepository.upsertLocalTask(task)
+        assertThat(coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)).isInstanceOf(SyncOutcome.Success::class.java)
+        assertThat(provider.allAlarmRows()).hasSize(2)
+        assertThat(taskRepository.getTask(task.id)?.reminders?.map { it.description }).containsExactly("One", "Two")
+    }
+
+    @Test
     fun unreadableAlarmTable_preservesSyncedAbsoluteRemindersAndKeepsEditsPending() = runTest(testDispatcher) {
         val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
             .create(DmfsTasksContract.AUTHORITY).get()

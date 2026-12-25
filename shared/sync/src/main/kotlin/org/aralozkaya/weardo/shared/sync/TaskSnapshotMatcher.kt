@@ -61,3 +61,16 @@ object TaskSnapshotMatcher {
             ).joinToString("|")
         }.sorted()
 }
+
+// Provider row IDs can change. Consume one occurrence per match, including identical VALARMs.
+internal fun TodoTask.missingAbsoluteReminders(cached: TodoTask): List<TaskReminder> {
+    fun TaskReminder.key(title: String) = Triple(triggerAt, action, description ?: title)
+    val available = reminders.filter { it.triggerAt != null }.groupingBy { it.key(summary) }.eachCount().toMutableMap()
+    return cached.reminders.filter { reminder ->
+        if (reminder.triggerAt == null) return@filter false
+        val key = reminder.key(cached.summary)
+        val count = available[key] ?: 0
+        if (count > 0) available[key] = count - 1
+        count == 0
+    }
+}

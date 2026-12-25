@@ -328,7 +328,7 @@ class ContentResolverDmfsTasksBridge(
             }
         }
         if (absoluteTimes.isNotEmpty()) {
-            val stored = mutableSetOf<Long>()
+            val stored = mutableListOf<Long>()
             queryAlarms().use { cursor ->
                 while (cursor.moveToNext()) {
                     if (cursor.getLongOrNull(DmfsTasksContract.Alarms.TASK_ID) == rowId) {
@@ -336,7 +336,7 @@ class ContentResolverDmfsTasksBridge(
                     }
                 }
             }
-            check(stored.containsAll(absoluteTimes)) { "DAVx5 did not store the absolute reminders." }
+            check(absoluteTimes.all { stored.remove(it) }) { "DAVx5 did not store the absolute reminders." }
         }
         DmfsUpsertResult(rowId = rowId.toString(), collectionId = resolvedCollectionId)
     }
@@ -509,6 +509,7 @@ class ContentResolverDmfsTasksBridge(
         remindersByTaskRowId: MutableMap<Long, MutableList<TaskReminder>>,
         rawTasksByRowId: Map<Long, RawDmfsTaskRow>,
     ) {
+        val unmatched = remindersByTaskRowId.mapValues { (_, rows) -> rows.toMutableList() }
         queryAlarms().use { cursor ->
             while (cursor.moveToNext()) {
                 val taskId = cursor.getLongOrNull(DmfsTasksContract.Alarms.TASK_ID) ?: continue
@@ -530,14 +531,14 @@ class ContentResolverDmfsTasksBridge(
                         dtStart = rawTask.dtStart,
                         due = rawTask.due,
                     )
-                    val alreadyCoveredByExisting = existing.any { rem ->
-                        rem.triggerAt == triggerAt ||
-                            (
-                                rem.triggerAt == null &&
-                                    ReminderTriggerCalculator.computeTriggerInstant(stubTask, rem) == triggerAt
-                                )
+                    val property = unmatched[taskId]?.firstOrNull { rem ->
+                        rem.triggerAt == null && rem.action == alarmActionFromDmfs(actionInt) &&
+                            (rem.description ?: rawTask.summary) == (description ?: rawTask.summary) &&
+                            ReminderTriggerCalculator.computeTriggerInstant(stubTask, rem) == triggerAt
                     }
-                    if (!alreadyCoveredByExisting) {
+                    if (property != null) {
+                        unmatched[taskId]?.remove(property)
+                    } else {
                         existing.add(
                             TaskReminder(
                                 id = "dmfs-$taskId-alarm-${existing.size}",
