@@ -50,3 +50,9 @@ data class CalDavFetchResult(
     val ctag: String? = null,
     val syncToken: String? = null,
 )
+
+sealed interface CalDavTaskLookup {
+    data object NotFound : CalDavTaskLookup
+    data class Found(val fetched: CalDavFetchedTask) : CalDavTaskLookup
+    data object AmbiguousOrNonTask : CalDavTaskLookup
+}

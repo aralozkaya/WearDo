@@ -19,6 +19,7 @@ import org.aralozkaya.weardo.shared.caldav.CalDavException
 import org.aralozkaya.weardo.shared.caldav.CalDavNotFoundException
 import org.aralozkaya.weardo.shared.caldav.CalDavParseException
 import org.aralozkaya.weardo.shared.caldav.CalDavSecurityException
+import org.aralozkaya.weardo.shared.caldav.CalDavTaskLookup
 import org.aralozkaya.weardo.shared.caldav.IcsParseException
 import android.util.Log
 import java.net.URLEncoder
@@ -160,8 +161,10 @@ class DefaultSyncCoordinator(
                         return@withSyncAccount failureFromException(ex, "CalDAV discovery failed.", retryable = true)
                     }
 
-                    val collectionUrl = task.collectionId
-                        .takeUnless { it == "local" }
+                    val pendingUpdate = pendingForTask.lastOrNull { it.operation != MutationOperation.DELETE }
+                    val collectionUrl = (if (isDeleteConflict) pendingDelete?.collectionId else pendingUpdate?.collectionId)
+                        ?.takeUnless { it == "local" }
+                        ?: task.collectionId.takeUnless { it == "local" }
                         ?: targetCollections.firstOrNull()
                         ?: return@withSyncAccount syncNowInternal(SyncTrigger.LOCAL_MUTATION)
 
@@ -174,8 +177,21 @@ class DefaultSyncCoordinator(
                             credentials = credentials,
                             authorizedOrigin = serverHttpUrl,
                         ).tasks
-                        val serverMatch = latestServerTasks.firstOrNull {
-                            it.uid == task.uid && it.recurrenceId.orEmpty() == task.recurrenceId.orEmpty()
+                        val expectedHref = if (isDeleteConflict) {
+                            pendingDelete?.remoteHref?.takeIf { it.isNotBlank() }
+                                ?: task.remoteHref?.takeIf { it.isNotBlank() }
+                        } else {
+                            null
+                        }
+                        val expectedResolvedUrl = expectedHref?.let {
+                            resolveTaskUrlString(collectionUrl, task.copy(remoteHref = it))
+                        }
+                        val serverMatch = latestServerTasks.firstOrNull { candidate ->
+                            candidate.uid == task.uid &&
+                                candidate.recurrenceId.orEmpty() == task.recurrenceId.orEmpty() &&
+                                (expectedResolvedUrl == null || candidate.remoteHref?.let {
+                                    resolveTaskUrlString(collectionUrl, candidate.copy(remoteHref = it))
+                                } == expectedResolvedUrl)
                         }
                         if (isDeleteConflict) {
                             if (serverMatch != null) {
@@ -197,6 +213,7 @@ class DefaultSyncCoordinator(
                                         etag = latestEtag,
                                         credentials = credentials,
                                         authorizedOrigin = serverHttpUrl,
+                                        authorizedCollectionUrl = collectionUrl.toHttpUrlOrNull(),
                                     )
                                 } catch (_: CalDavNotFoundException) {
                                     // Already removed remotely; finalize local deletion cleanly.
@@ -213,7 +230,6 @@ class DefaultSyncCoordinator(
                                 else -> outcome
                             }
                         } else {
-                            val pendingUpdate = pendingForTask.lastOrNull { it.operation != MutationOperation.DELETE }
                             val taskForPush = task.copy(
                                 collectionId = collectionUrl,
                                 etag = serverMatch?.etag,
@@ -317,10 +333,9 @@ class DefaultSyncCoordinator(
         val serverHttpUrl = serverUrl.toHttpUrlOrNull()
         val credentials = CalDavCredentials(config.username, config.password)
         val expectedUpdatedAt = task.updatedAt
-        val expectedMutationSeqIds = taskRepository.getPendingOperations()
-            .filter { it.taskId == task.id }
-            .map { it.seqId }
-            .toSet()
+        val pendingForTask = taskRepository.getPendingOperations().filter { it.taskId == task.id }
+        val pendingDelete = pendingForTask.lastOrNull { it.operation == MutationOperation.DELETE }
+        val expectedMutationSeqIds = pendingForTask.map { it.seqId }.toSet()
 
         val targetCollections = try {
             resolveTargetCollections(config, serverUrl, credentials)
@@ -340,8 +355,9 @@ class DefaultSyncCoordinator(
             return failureFromException(ex, "CalDAV discovery failed.", retryable = true)
         }
 
-        val collectionUrl = task.collectionId
-            .takeUnless { it == "local" }
+        val collectionUrl = (pendingDelete?.collectionId ?: pendingForTask.lastOrNull()?.collectionId)
+            ?.takeUnless { it == "local" }
+            ?: task.collectionId.takeUnless { it == "local" }
             ?: targetCollections.firstOrNull()
             ?: return SyncOutcome.Success(syncedCollections = 0, pulledTasks = 0, pushedMutations = 0)
 
@@ -370,8 +386,27 @@ class DefaultSyncCoordinator(
             return failureFromException(ex, "Failed fetching tasks from $collectionUrl.", retryable = true)
         }
 
-        val remoteMatch = fetchResult.tasks.firstOrNull {
-            it.uid == task.uid && it.recurrenceId.orEmpty() == task.recurrenceId.orEmpty()
+        val expectedResolvedUrl = if (pendingDelete != null) {
+            val expectedHref = pendingDelete.remoteHref?.takeIf { it.isNotBlank() }
+                ?: task.remoteHref?.takeIf { it.isNotBlank() }
+            try {
+                expectedHref?.let { resolveTaskUrlString(collectionUrl, task.copy(remoteHref = it)) }
+            } catch (sec: CalDavSecurityException) {
+                return failureFromException(sec, "Insecure CalDAV task href rejected.", retryable = false)
+            }
+        } else {
+            null
+        }
+        val remoteMatch = try {
+            fetchResult.tasks.firstOrNull { candidate ->
+                candidate.uid == task.uid &&
+                    candidate.recurrenceId.orEmpty() == task.recurrenceId.orEmpty() &&
+                    (expectedResolvedUrl == null || candidate.remoteHref?.let {
+                        resolveTaskUrlString(collectionUrl, candidate.copy(remoteHref = it))
+                    } == expectedResolvedUrl)
+            }
+        } catch (sec: CalDavSecurityException) {
+            return failureFromException(sec, "Insecure CalDAV task href rejected.", retryable = false)
         }
         val accepted = taskRepository.acceptServerConflictResolution(
             taskId = task.id,
@@ -420,10 +455,12 @@ class DefaultSyncCoordinator(
             DmfsAvailability.Available -> Unit
         }
         val expectedUpdatedAt = task.updatedAt
-        val expectedMutationSeqIds = taskRepository.getPendingOperations()
-            .filter { it.taskId == task.id }
-            .map { it.seqId }
-            .toSet()
+        val pendingForTask = taskRepository.getPendingOperations().filter { it.taskId == task.id }
+        val pendingDelete = pendingForTask.lastOrNull { it.operation == MutationOperation.DELETE }
+        val expectedMutationSeqIds = pendingForTask.map { it.seqId }.toSet()
+        val effectiveCollectionId = (pendingDelete?.collectionId ?: pendingForTask.lastOrNull()?.collectionId)
+            ?.takeUnless { it == "local" }
+            ?: task.collectionId
         val fetched = try {
             fetchProviderTasks(bridge)
         } catch (_: SecurityException) {
@@ -436,19 +473,19 @@ class DefaultSyncCoordinator(
             return SyncOutcome.Failure("Could not verify provider reminders.", retryable = true)
         }
 
-        if (task.collectionId != "local" && task.collectionId !in fetched.tasksByCollectionId) {
+        if (effectiveCollectionId != "local" && effectiveCollectionId !in fetched.tasksByCollectionId) {
             return SyncOutcome.Failure("The task list is unavailable.", retryable = true)
         }
-        val remoteEntry = if (task.collectionId != "local") {
-            val collectionMatches = fetched.tasksByCollectionId[task.collectionId]
+        val remoteEntry = if (effectiveCollectionId != "local") {
+            val collectionMatches = fetched.tasksByCollectionId[effectiveCollectionId]
                 .orEmpty()
                 .filter {
                     it.uid == task.uid && it.recurrenceId.orEmpty() == task.recurrenceId.orEmpty()
                 }
-                .map { task.collectionId to it }
+                .map { effectiveCollectionId to it }
             if (collectionMatches.size > 1) {
                 return SyncOutcome.Failure(
-                    reason = "Multiple server tasks matched this conflict in collection ${task.collectionId}.",
+                    reason = "Multiple server tasks matched this conflict in collection $effectiveCollectionId.",
                     retryable = false,
                 )
             }
@@ -471,7 +508,7 @@ class DefaultSyncCoordinator(
             taskId = task.id,
             expectedUpdatedAt = expectedUpdatedAt,
             expectedMutationSeqIds = expectedMutationSeqIds,
-            collectionId = remoteEntry?.first ?: task.collectionId,
+            collectionId = remoteEntry?.first ?: effectiveCollectionId,
             remoteTask = remoteEntry?.second,
         )
         if (!accepted) {
@@ -731,7 +768,11 @@ class DefaultSyncCoordinator(
                                         taskRepository.ensurePendingDeleteTombstone(tombstoneTask)
                                         true
                                     } else {
-                                        mutation.operation == MutationOperation.CREATE && remaining.syncState == SyncState.PENDING_DELETE
+                                        val hasPendingDelete = remaining.syncState == SyncState.PENDING_DELETE ||
+                                            taskRepository.getPendingOperations().any {
+                                                it.taskId == mutation.taskId && it.operation == MutationOperation.DELETE
+                                            }
+                                        mutation.operation == MutationOperation.CREATE && hasPendingDelete
                                     }
                                 }
                                 normalizedNewEtag to cancelledCreate
@@ -751,6 +792,7 @@ class DefaultSyncCoordinator(
                                         etag = strongNewEtag,
                                         credentials = credentials,
                                         authorizedOrigin = serverHttpUrl,
+                                        authorizedCollectionUrl = collectionUrl.toHttpUrlOrNull(),
                                     )
                                     taskRepository.markMutationSynced(
                                         taskId = mutation.taskId,
@@ -825,8 +867,63 @@ class DefaultSyncCoordinator(
                                 ),
                             )
                             // A later REPORT cannot prove which version the original PUT wrote.
+                            // For a staged create cancelled before recording a response ETag, a validated GET
+                            // matching the staged payload allows safe conditional DELETE recovery.
                             val strongExpectedEtag = EtagUtils.normalizeStrongEtag(mutation.expectedEtag)
+                            val authorizedCollection = collectionUrl.toHttpUrlOrNull()
                             if (strongExpectedEtag == null) {
+                                val stagedPayload = mutation.payload?.takeIf { !mutation.attemptedCreateHref.isNullOrBlank() }
+                                if (stagedPayload != null) {
+                                    when (
+                                        val lookup = calDavClient.fetchTask(
+                                            taskUrl = targetUrl,
+                                            collectionId = collectionUrl,
+                                            credentials = credentials,
+                                            authorizedOrigin = serverHttpUrl,
+                                            authorizedCollectionUrl = authorizedCollection,
+                                        )
+                                    ) {
+                                        CalDavTaskLookup.NotFound -> {
+                                            taskRepository.markMutationSynced(
+                                                taskId = mutation.taskId,
+                                                newEtag = null,
+                                                expectedMutationSeqId = mutation.seqId,
+                                                expectedOperation = mutation.operation,
+                                            )
+                                            pushedCount++
+                                            continue
+                                        }
+                                        is CalDavTaskLookup.Found -> {
+                                            val lookupStrongEtag = EtagUtils.normalizeStrongEtag(lookup.fetched.etag)
+                                            val matchesStaged = lookupStrongEtag != null &&
+                                                lookup.fetched.task.uid == stagedPayload.uid &&
+                                                lookup.fetched.task.recurrenceId.orEmpty() == stagedPayload.recurrenceId.orEmpty() &&
+                                                TaskSnapshotMatcher.isTaskReflectedInSnapshot(stagedPayload, lookup.fetched.task)
+                                            if (matchesStaged) {
+                                                try {
+                                                    calDavClient.deleteTask(
+                                                        taskUrl = targetUrl,
+                                                        etag = lookupStrongEtag,
+                                                        credentials = credentials,
+                                                        authorizedOrigin = serverHttpUrl,
+                                                        authorizedCollectionUrl = authorizedCollection,
+                                                    )
+                                                } catch (_: CalDavNotFoundException) {
+                                                    // Already deleted remotely; finalize local tombstone cleanup.
+                                                }
+                                                taskRepository.markMutationSynced(
+                                                    taskId = mutation.taskId,
+                                                    newEtag = null,
+                                                    expectedMutationSeqId = mutation.seqId,
+                                                    expectedOperation = mutation.operation,
+                                                )
+                                                pushedCount++
+                                                continue
+                                            }
+                                        }
+                                        CalDavTaskLookup.AmbiguousOrNonTask -> Unit
+                                    }
+                                }
                                 val reason = "Cannot safely delete the remote task without its original strong ETag."
                                 if (taskRepository.markMutationConflict(mutation.taskId, reason, mutation)) {
                                     conflictCount++
@@ -840,6 +937,7 @@ class DefaultSyncCoordinator(
                                     etag = strongExpectedEtag,
                                     credentials = credentials,
                                     authorizedOrigin = serverHttpUrl,
+                                    authorizedCollectionUrl = authorizedCollection,
                                 )
                             } catch (_: CalDavNotFoundException) {
                                 // Already deleted remotely; finalize local tombstone cleanup.
@@ -990,6 +1088,8 @@ class DefaultSyncCoordinator(
         }
 
         var pushedCount = 0
+        var conflictCount = 0
+        var lastConflictMessage: String? = null
         val unresolvedPushedUids = mutableMapOf<String, String>()
         // A task the provider cannot accept atomically stays queued without withholding unrelated work.
         var blockedFailure: SyncOutcome.Failure? = null
@@ -1021,41 +1121,111 @@ class DefaultSyncCoordinator(
                             )
                             continue
                         }
-                        if (payload.collectionId != mutation.collectionId) {
+                        val effectivePayload = if (
+                            payload.collectionId == "local" &&
+                            mutation.collectionId.startsWith(ContentResolverDmfsTasksBridge.COLLECTION_PREFIX) &&
+                            mutation.attemptedCreateHref != null
+                        ) {
+                            payload.copy(collectionId = mutation.collectionId)
+                        } else {
+                            payload
+                        }
+                        if (effectivePayload.collectionId != mutation.collectionId) {
                             taskRepository.markMutationRetry(mutation.seqId, "Task and queued collection differ.")
                             continue
                         }
-                        val upsertResult = bridge.upsertTaskWithCollection(payload)
+                        val upsertResult = if (mutation.operation == MutationOperation.CREATE) {
+                            val stagedCollectionId = if (effectivePayload.collectionId == "local") {
+                                bridge.resolveTargetCollectionId("local") ?: "local"
+                            } else {
+                                effectivePayload.collectionId
+                            }
+                            if (stagedCollectionId.startsWith(ContentResolverDmfsTasksBridge.COLLECTION_PREFIX) &&
+                                !taskRepository.stagePendingCreate(mutation.taskId, mutation.seqId, stagedCollectionId, attemptedHref = "")
+                            ) continue
+                            val payloadForBridge = if (stagedCollectionId != effectivePayload.collectionId) {
+                                effectivePayload.copy(collectionId = stagedCollectionId)
+                            } else {
+                                effectivePayload
+                            }
+                            bridge.createTaskWithCollection(payloadForBridge)
+                        } else {
+                            bridge.upsertTaskWithCollection(effectivePayload)
+                        }
                         if (upsertResult != null) {
                             val rowId = upsertResult.rowId
                             val resolvedCollectionId = upsertResult.collectionId
+                            val resolvedHref = "${DmfsTasksContract.TASKS_URI}/$rowId"
+                            if (mutation.operation == MutationOperation.CREATE && !upsertResult.created) {
+                                val cancelled = withContext(NonCancellable) {
+                                    val remaining = taskRepository.getTask(mutation.taskId)
+                                    val pendingDeleteSeqId = taskRepository.getPendingOperations()
+                                        .lastOrNull {
+                                            it.taskId == mutation.taskId && it.operation == MutationOperation.DELETE
+                                        }?.seqId
+                                    when {
+                                        remaining == null -> {
+                                            taskRepository.markMutationSynced(
+                                                taskId = mutation.taskId,
+                                                newEtag = null,
+                                                expectedMutationSeqId = mutation.seqId,
+                                                expectedOperation = mutation.operation,
+                                            )
+                                            true
+                                        }
+                                        pendingDeleteSeqId != null -> {
+                                            taskRepository.markMutationSynced(
+                                                taskId = mutation.taskId,
+                                                newEtag = null,
+                                                expectedMutationSeqId = pendingDeleteSeqId,
+                                                expectedOperation = MutationOperation.DELETE,
+                                            )
+                                            true
+                                        }
+                                        else -> false
+                                    }
+                                }
+                                if (!cancelled) {
+                                    val reason = "A task with UID ${mutation.taskUid} already exists in DAVx5 list $resolvedCollectionId."
+                                    if (taskRepository.markMutationConflict(mutation.taskId, reason, mutation)) {
+                                        conflictCount++
+                                        lastConflictMessage = reason
+                                    }
+                                }
+                                continue
+                            }
                             val cancelledCreate = withContext(NonCancellable) {
                                 taskRepository.markMutationSynced(
                                     taskId = mutation.taskId,
-                                    newEtag = payload.etag,
-                                    newRemoteHref = "${DmfsTasksContract.TASKS_URI}/$rowId",
+                                    newEtag = effectivePayload.etag,
+                                    newRemoteHref = resolvedHref,
                                     newCollectionId = resolvedCollectionId,
                                     expectedMutationSeqId = mutation.seqId,
                                     expectedOperation = mutation.operation,
                                 )
-                                if (taskRepository.getTask(mutation.taskId) == null) {
+                                val remaining = taskRepository.getTask(mutation.taskId)
+                                if (remaining == null) {
                                     unresolvedPushedUids.remove(mutation.taskId)
-                                    val tombstoneTask = payload.copy(
+                                    val tombstoneTask = effectivePayload.copy(
                                         collectionId = resolvedCollectionId,
-                                        remoteHref = "${DmfsTasksContract.TASKS_URI}/$rowId",
+                                        remoteHref = resolvedHref,
                                     )
                                     // Persist tombstone BEFORE awaiting cleanup delete so CancellationException
                                     // cannot drop the pending delete.
                                     taskRepository.ensurePendingDeleteTombstone(tombstoneTask)
                                     true
                                 } else {
-                                    false
+                                    val hasPendingDelete = remaining.syncState == SyncState.PENDING_DELETE ||
+                                        taskRepository.getPendingOperations().any {
+                                            it.taskId == mutation.taskId && it.operation == MutationOperation.DELETE
+                                        }
+                                    mutation.operation == MutationOperation.CREATE && hasPendingDelete
                                 }
                             }
                             currentCoroutineContext().ensureActive()
                             if (cancelledCreate) {
                                 try {
-                                    when (bridge.deleteTaskResult(mutation.taskUid, resolvedCollectionId, "${DmfsTasksContract.TASKS_URI}/$rowId")) {
+                                    when (bridge.deleteTaskResult(mutation.taskUid, resolvedCollectionId, resolvedHref)) {
                                         DmfsDeleteResult.DELETED,
                                         DmfsDeleteResult.ALREADY_ABSENT,
                                         DmfsDeleteResult.REPLACED -> {
@@ -1104,7 +1274,59 @@ class DefaultSyncCoordinator(
                         }
                     }
                     MutationOperation.DELETE -> {
-                        when (bridge.deleteTaskResult(mutation.taskUid, mutation.collectionId, mutation.remoteHref)) {
+                        val targetRemoteHref = if (mutation.remoteHref == null && mutation.attemptedCreateHref != null) {
+                            val stagedPayload = mutation.payload
+                            if (stagedPayload == null ||
+                                !mutation.collectionId.startsWith(ContentResolverDmfsTasksBridge.COLLECTION_PREFIX)
+                            ) {
+                                val reason = "Cannot safely verify cancelled DAVx5 create without its staged payload."
+                                if (taskRepository.markMutationConflict(mutation.taskId, reason, mutation)) {
+                                    conflictCount++
+                                    lastConflictMessage = reason
+                                }
+                                continue
+                            }
+                            val probe = bridge.fetchAllTasks()
+                            val matches = probe.tasksByCollectionId[mutation.collectionId]
+                                .orEmpty()
+                                .filter {
+                                    it.uid == mutation.taskUid &&
+                                        it.recurrenceId.orEmpty() == stagedPayload.recurrenceId.orEmpty()
+                                }
+                            if (matches.isEmpty()) {
+                                taskRepository.markMutationSynced(
+                                    taskId = mutation.taskId,
+                                    newEtag = null,
+                                    expectedMutationSeqId = mutation.seqId,
+                                    expectedOperation = mutation.operation,
+                                )
+                                pushedCount++
+                                continue
+                            }
+                            val candidate = matches.singleOrNull()
+                            val absoluteRemindersVerified = candidate != null &&
+                                probe.alarmsReadable &&
+                                ReminderTriggerCalculator.isTaskEligibleForReminders(candidate)
+                            val matchesStaged = candidate != null &&
+                                candidate.remoteHref != null &&
+                                TaskSnapshotMatcher.isTaskReflectedInSnapshot(
+                                    stagedPayload,
+                                    candidate,
+                                    absoluteRemindersVerified = absoluteRemindersVerified,
+                                )
+                            if (!matchesStaged) {
+                                val reason = "Cannot safely delete DAVx5 task ${mutation.taskUid} without matching the cancelled create."
+                                if (taskRepository.markMutationConflict(mutation.taskId, reason, mutation)) {
+                                    conflictCount++
+                                    lastConflictMessage = reason
+                                }
+                                continue
+                            }
+                            candidate.remoteHref
+                        } else {
+                            mutation.remoteHref
+                        }
+                        when (bridge.deleteTaskResult(mutation.taskUid, mutation.collectionId, targetRemoteHref)) {
                             DmfsDeleteResult.DELETED,
                             DmfsDeleteResult.ALREADY_ABSENT,
                             // The deleted resource no longer exists. Retire its intent and pull the replacement
@@ -1206,6 +1428,12 @@ class DefaultSyncCoordinator(
         bestEffortRelaySnapshotAndConfig(config, fetched, requestId)
 
         blockedFailure?.let { return it }
+        if (conflictCount > 0) {
+            return SyncOutcome.PartialConflict(
+                conflictCount = conflictCount,
+                message = lastConflictMessage ?: "$conflictCount task(s) had DAVx5 sync conflicts.",
+            )
+        }
         return SyncOutcome.Success(
             syncedCollections = fetched.tasksByCollectionId.size,
             pulledTasks = pulledCount,

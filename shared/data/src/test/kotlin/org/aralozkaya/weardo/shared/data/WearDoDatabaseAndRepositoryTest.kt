@@ -1132,4 +1132,64 @@ class WearDoDatabaseAndRepositoryTest {
             assertThat(cleanup.collectionId).isEqualTo(colA)
             assertThat(cleanup.remoteHref).isEqualTo(stagedHref)
         }
+
+    @Test
+    fun deleteLocalTask_stagedCreateWithSyncedCollision_preservesSyncedTaskAndReminders(): Unit =
+        runTest(testDispatcher) {
+            val colA = "https://cal.example.com/dav/colA/"
+            val existingHref = "${colA}existing.ics"
+            val syncedRemote = TodoTask(
+                id = "remote-synced",
+                uid = "u-sync-collide",
+                collectionId = colA,
+                summary = "Synced remote task",
+                etag = "\"etag-sync-1\"",
+                remoteHref = existingHref,
+                reminders = listOf(
+                    TaskReminder(
+                        id = "rem-sync-1",
+                        offsetMinutes = -15,
+                        relation = ReminderRelation.END,
+                        action = ReminderAction.DISPLAY,
+                    ),
+                ),
+                syncState = SyncState.SYNCED,
+                updatedAt = now,
+            )
+            repository.applyRemoteSyncResult(colA, listOf(syncedRemote))
+
+            val stagedLocal = repository.upsertLocalTask(
+                TodoTask(
+                    id = "local-staged-sync",
+                    uid = "u-sync-collide",
+                    collectionId = "local",
+                    summary = "Staged local draft",
+                    updatedAt = now,
+                ),
+            )
+            val createSeqId = repository.getPendingOperations()
+                .single { it.taskId == stagedLocal.id }
+                .seqId
+            val stagedHref = "${colA}u-sync-collide.ics"
+            assertThat(repository.stagePendingCreate(stagedLocal.id, createSeqId, colA, stagedHref)).isTrue()
+
+            repository.deleteLocalTask(stagedLocal.id)
+
+            val preservedSynced = repository.getTask(syncedRemote.id)!!
+            assertThat(preservedSynced.summary).isEqualTo("Synced remote task")
+            assertThat(preservedSynced.syncState).isEqualTo(SyncState.SYNCED)
+            assertThat(preservedSynced.remoteHref).isEqualTo(existingHref)
+            assertThat(preservedSynced.reminders).hasSize(1)
+
+            val draftAfter = repository.getTask(stagedLocal.id)!!
+            assertThat(draftAfter.collectionId).isEqualTo("local")
+            assertThat(draftAfter.syncState).isEqualTo(SyncState.PENDING_DELETE)
+
+            val cleanup = repository.getPendingOperations().single { it.taskId == stagedLocal.id }
+            assertThat(cleanup.operation).isEqualTo(MutationOperation.DELETE)
+            assertThat(cleanup.collectionId).isEqualTo(colA)
+            assertThat(cleanup.remoteHref).isEqualTo(stagedHref)
+            assertThat(cleanup.attemptedCreateHref).isEqualTo(stagedHref)
+            assertThat(cleanup.payload?.summary).isEqualTo("Staged local draft")
+        }
 }

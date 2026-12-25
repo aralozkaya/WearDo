@@ -94,6 +94,77 @@ class CalDavClient(
         parseCalendarQueryResult(xml, targetUrl, collectionUrl)
     }
 
+    suspend fun fetchTask(
+        taskUrl: String,
+        collectionId: String,
+        credentials: CalDavCredentials,
+        authorizedOrigin: HttpUrl? = null,
+        authorizedCollectionUrl: HttpUrl? = null,
+    ): CalDavTaskLookup = withContext(ioDispatcher) {
+        val targetUrl = taskUrl.toHttpUrlOrNull()
+            ?: throw CalDavParseException("Invalid task URL: $taskUrl")
+        val trustedOrigin = authorizedOrigin ?: targetUrl
+        if (authorizedCollectionUrl != null && !isWithinCollection(authorizedCollectionUrl, targetUrl)) {
+            throw CalDavSecurityException(
+                "Refusing CalDAV GET outside target collection $authorizedCollectionUrl: $targetUrl",
+            )
+        }
+
+        executeWithRedirects(
+            initialUrl = targetUrl,
+            method = "GET",
+            body = null,
+            headers = emptyMap(),
+            credentials = credentials,
+            authorizedOrigin = trustedOrigin,
+            authorizedCollectionUrl = authorizedCollectionUrl,
+        ) { response ->
+            when {
+                response.code == 404 || response.code == 410 -> CalDavTaskLookup.NotFound
+                response.code == 401 || response.code == 403 -> {
+                    val detail = extractServerErrorDetail(response)
+                    throw CalDavAuthException(
+                        statusCode = response.code,
+                        message = appendErrorDetail("Authentication failed (${response.code}) while fetching $taskUrl", detail),
+                    )
+                }
+                !response.isSuccessful -> {
+                    val detail = extractServerErrorDetail(response)
+                    throw CalDavHttpException(
+                        statusCode = response.code,
+                        message = appendErrorDetail("GET failed with HTTP ${response.code}", detail),
+                    )
+                }
+                else -> {
+                    val etag = EtagUtils.normalizeEtag(response.header("ETag"))
+                    val body = response.body.string()
+                    val finalUrl = response.request.url.toString()
+                    val parsed = runCatching {
+                        icsCodec.parseTasks(body, defaultCollectionId = collectionId)
+                    }.getOrNull()
+                    val single = parsed?.singleOrNull()
+                    if (single != null) {
+                        val enriched = single.copy(
+                            collectionId = collectionId,
+                            etag = etag ?: single.etag,
+                            remoteHref = finalUrl,
+                            syncState = SyncState.SYNCED,
+                        )
+                        CalDavTaskLookup.Found(
+                            CalDavFetchedTask(
+                                task = enriched,
+                                href = finalUrl,
+                                etag = etag,
+                            ),
+                        )
+                    } else {
+                        CalDavTaskLookup.AmbiguousOrNonTask
+                    }
+                }
+            }
+        }
+    }
+
     suspend fun upsertTask(
         collectionUrl: String,
         task: TodoTask,
@@ -132,6 +203,7 @@ class CalDavClient(
             headers = headers,
             credentials = credentials,
             authorizedOrigin = trustedOrigin,
+            authorizedCollectionUrl = baseUrl,
         ) { response ->
             when {
                 response.code == 412 -> {
@@ -173,10 +245,16 @@ class CalDavClient(
         etag: String?,
         credentials: CalDavCredentials,
         authorizedOrigin: HttpUrl? = null,
+        authorizedCollectionUrl: HttpUrl? = null,
     ) = withContext(ioDispatcher) {
         val targetUrl = taskUrl.toHttpUrlOrNull()
             ?: throw CalDavParseException("Invalid task URL: $taskUrl")
         val trustedOrigin = authorizedOrigin ?: targetUrl
+        if (authorizedCollectionUrl != null && !isWithinCollection(authorizedCollectionUrl, targetUrl)) {
+            throw CalDavSecurityException(
+                "Refusing CalDAV DELETE outside target collection $authorizedCollectionUrl: $targetUrl",
+            )
+        }
 
         val headers = mutableMapOf<String, String>()
         val normalizedEtag = EtagUtils.normalizeEtag(etag)
@@ -199,6 +277,7 @@ class CalDavClient(
             headers = headers,
             credentials = credentials,
             authorizedOrigin = trustedOrigin,
+            authorizedCollectionUrl = authorizedCollectionUrl,
         ) { response ->
             when {
                 response.code == 412 -> {
@@ -232,10 +311,29 @@ class CalDavClient(
         }
     }
 
+    internal fun isWithinCollection(collectionUrl: HttpUrl, resourceUrl: HttpUrl): Boolean {
+        if (!collectionUrl.hasSameOriginAs(resourceUrl)) return false
+        val prefix = collectionUrl.encodedPath.let { if (it.endsWith("/")) it else "$it/" }
+        val targetPath = resourceUrl.encodedPath
+        return targetPath.startsWith(prefix) && targetPath.length > prefix.length
+    }
+
     fun resolveTaskUrl(collectionUrl: HttpUrl, task: TodoTask): HttpUrl {
         val remoteHref = task.remoteHref?.trim()?.takeIf { it.isNotEmpty() }
         if (remoteHref != null) {
-            collectionUrl.resolve(remoteHref)?.let { return it }
+            val baseForRelative = if (collectionUrl.encodedPath.endsWith("/")) {
+                collectionUrl
+            } else {
+                collectionUrl.newBuilder().addPathSegment("").build()
+            }
+            val resolved = baseForRelative.resolve(remoteHref)
+                ?: throw CalDavParseException("Invalid task href '$remoteHref' for collection $collectionUrl")
+            if (!isWithinCollection(collectionUrl, resolved)) {
+                throw CalDavSecurityException(
+                    "Refusing CalDAV task href outside target collection $collectionUrl: $resolved",
+                )
+            }
+            return resolved
         }
         return collectionUrl.newBuilder()
             .apply {
@@ -432,6 +530,7 @@ class CalDavClient(
         headers: Map<String, String>,
         credentials: CalDavCredentials,
         authorizedOrigin: HttpUrl = initialUrl,
+        authorizedCollectionUrl: HttpUrl? = null,
         handler: (Response) -> T,
     ): T {
         var currentUrl = initialUrl
@@ -445,6 +544,11 @@ class CalDavClient(
             val sendAuth = shouldSendAuth(authorizedOrigin, currentUrl)
             if (isMutating && !currentUrl.hasSameOriginAs(authorizedOrigin)) {
                 throw CalDavSecurityException("Refusing cross-origin $method request to ${currentUrl.host}.")
+            }
+            if (authorizedCollectionUrl != null && !isWithinCollection(authorizedCollectionUrl, currentUrl)) {
+                throw CalDavSecurityException(
+                    "Refusing CalDAV $method outside target collection $authorizedCollectionUrl: $currentUrl",
+                )
             }
             if (sendAuth && !currentUrl.isHttps && !allowInsecureHttp) {
                 throw CalDavSecurityException(
@@ -488,6 +592,11 @@ class CalDavClient(
                         if (isMutating && !nextUrl.hasSameOriginAs(authorizedOrigin)) {
                             throw CalDavSecurityException(
                                 "Refusing cross-origin redirect for $method request to ${nextUrl.host}.",
+                            )
+                        }
+                        if (authorizedCollectionUrl != null && !isWithinCollection(authorizedCollectionUrl, nextUrl)) {
+                            throw CalDavSecurityException(
+                                "Refusing CalDAV $method redirect outside target collection $authorizedCollectionUrl: $nextUrl",
                             )
                         }
                         currentUrl = nextUrl

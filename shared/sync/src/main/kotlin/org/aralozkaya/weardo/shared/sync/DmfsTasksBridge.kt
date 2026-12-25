@@ -128,6 +128,7 @@ data class DmfsFetchResult(
 data class DmfsUpsertResult(
     val rowId: String,
     val collectionId: String,
+    val created: Boolean = true,
 )
 
 enum class DmfsDeleteResult {
@@ -151,6 +152,8 @@ interface DmfsTasksBridge {
             ?: return DmfsUpsertResult(rowId = rowId, collectionId = task.collectionId)
         return DmfsUpsertResult(rowId = rowId, collectionId = targetCollectionId)
     }
+    suspend fun createTaskWithCollection(task: TodoTask): DmfsUpsertResult? =
+        upsertTaskWithCollection(task)
     suspend fun deleteTask(taskUid: String, collectionId: String): Boolean
     // UID-only adapters cannot safely act on a delete bound to a specific provider row.
     suspend fun deleteTaskResult(taskUid: String, collectionId: String, expectedRemoteHref: String? = null): DmfsDeleteResult {
@@ -306,7 +309,13 @@ class ContentResolverDmfsTasksBridge(
     override suspend fun upsertTask(task: TodoTask): String? =
         upsertTaskWithCollection(task)?.rowId
 
-    override suspend fun upsertTaskWithCollection(task: TodoTask): DmfsUpsertResult? = withContext(ioDispatcher) {
+    override suspend fun upsertTaskWithCollection(task: TodoTask): DmfsUpsertResult? =
+        writeTaskInternal(task, createOnly = false)
+
+    override suspend fun createTaskWithCollection(task: TodoTask): DmfsUpsertResult? =
+        writeTaskInternal(task, createOnly = true)
+
+    private suspend fun writeTaskInternal(task: TodoTask, createOnly: Boolean): DmfsUpsertResult? = withContext(ioDispatcher) {
         val absoluteTimes = if (ReminderTriggerCalculator.isTaskEligibleForReminders(task)) {
             task.reminders.mapNotNull { it.triggerAt?.toEpochMilli() }
         } else emptyList()
@@ -319,13 +328,23 @@ class ContentResolverDmfsTasksBridge(
         // A concurrent provider client can invalidate retained rows. The batch asserts them; re-read and retry.
         var attempt = 1
         var rowId: Long
+        var inserted: Boolean
         while (true) {
             try {
-                rowId = writeTaskRows(task, targetListId)
+                val written = writeTaskRows(task, targetListId, createOnly)
+                rowId = written.first
+                inserted = written.second
                 break
             } catch (ex: OperationApplicationException) {
                 if (attempt++ >= MAX_BATCH_ATTEMPTS) throw ex
             }
+        }
+        if (createOnly && !inserted) {
+            return@withContext DmfsUpsertResult(
+                rowId = rowId.toString(),
+                collectionId = resolvedCollectionId,
+                created = false,
+            )
         }
         if (absoluteTimes.isNotEmpty()) {
             val stored = mutableListOf<Long>()
@@ -338,11 +357,14 @@ class ContentResolverDmfsTasksBridge(
             }
             check(absoluteTimes.all { stored.remove(it) }) { "DAVx5 did not store the absolute reminders." }
         }
-        DmfsUpsertResult(rowId = rowId.toString(), collectionId = resolvedCollectionId)
+        DmfsUpsertResult(rowId = rowId.toString(), collectionId = resolvedCollectionId, created = inserted)
     }
 
-    private fun writeTaskRows(task: TodoTask, targetListId: Long): Long {
+    private fun writeTaskRows(task: TodoTask, targetListId: Long, createOnly: Boolean): Pair<Long, Boolean> {
         val existingRowId = findTaskRowIdByUid(task.uid, targetListId)
+        if (createOnly && existingRowId != null) {
+            return existingRowId to false
+        }
         val parentRowId = task.parentUid?.let {
             findTaskRowIdByUid(it, targetListId) ?: findTaskRowIdByUid(it)
         }
@@ -394,7 +416,11 @@ class ContentResolverDmfsTasksBridge(
         val children = mutableListOf<ChildInsert>()
         children.insertTaskPropertiesAndAlarms(task, categories)
         val result = applyTaskBatch(targetListId, existingRowId, children, parent.withValues(values), deletes, asserts)
-        return existingRowId ?: ContentUris.parseId(checkNotNull(result.uri))
+        return if (existingRowId == null) {
+            ContentUris.parseId(checkNotNull(result.uri)) to true
+        } else {
+            existingRowId to false
+        }
     }
 
     override suspend fun deleteTask(taskUid: String, collectionId: String): Boolean =

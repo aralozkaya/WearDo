@@ -1930,4 +1930,190 @@ class DefaultSyncCoordinatorDirectCalDavTest {
         assertThat(taskRepository.getPendingOperations().any { it.taskId == providerTask.id }).isTrue()
         assertThat(taskRepository.getPendingOperations().any { it.taskId == foreignTask.id }).isTrue()
     }
+
+    @Test
+    fun directCalDav_cancelledStagedCreateAfterCrash_recoversMatchingServerCopy_andProtectsModifiedCopy() =
+        runTest(testDispatcher) {
+            val server = serverRule.server
+            val colUrl = server.url("/dav/tasks/").toString()
+            settingsRepository.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = server.url("/dav/").toString(),
+                    username = "alice",
+                    password = "secret",
+                    selectedCollectionUrls = listOf(colUrl),
+                )
+            }
+
+            // 1. Matching server copy -> conditional DELETE using fetched strong ETag
+            val matchingTask = taskRepository.upsertLocalTask(
+                TodoTask(id = "c-match", uid = "c-match", collectionId = "local", summary = "Original staged"),
+            )
+            val matchSeq = taskRepository.getPendingOperations().single { it.taskId == matchingTask.id }.seqId
+            val matchHref = "${colUrl}c-match.ics"
+            assertThat(taskRepository.stagePendingCreate(matchingTask.id, matchSeq, colUrl, matchHref)).isTrue()
+            taskRepository.deleteLocalTask(matchingTask.id)
+
+            val matchIcs = IcsCodec.exportTasks(listOf(matchingTask.copy(collectionId = colUrl)))
+            server.enqueue(MockResponse.Builder().code(200).addHeader("ETag", "\"etag-rec-1\"").body(matchIcs).build())
+            server.enqueue(MockResponse.Builder().code(204).build())
+            server.enqueue(MockResponse.Builder().code(207).body("""<D:multistatus xmlns:D="DAV:"/>""").build())
+
+            val matchOutcome = coordinator.syncNow(SyncTrigger.PERIODIC)
+            assertThat(matchOutcome).isEqualTo(SyncOutcome.Success(syncedCollections = 1, pulledTasks = 0, pushedMutations = 1))
+            assertThat(server.takeRequest().method).isEqualTo("GET")
+            val delReq = server.takeRequest()
+            assertThat(delReq.method).isEqualTo("DELETE")
+            assertThat(delReq.target).isEqualTo("/dav/tasks/c-match.ics")
+            assertThat(delReq.headers["If-Match"]).isEqualTo("\"etag-rec-1\"")
+            assertThat(server.takeRequest().method).isEqualTo("REPORT")
+            assertThat(taskRepository.getTask(matchingTask.id)).isNull()
+            assertThat(taskRepository.getPendingOperations()).isEmpty()
+
+            // 2. Modified server copy -> marks CONFLICT without issuing DELETE
+            val modTask = taskRepository.upsertLocalTask(
+                TodoTask(id = "c-mod", uid = "c-mod", collectionId = "local", summary = "Original staged"),
+            )
+            val modSeq = taskRepository.getPendingOperations().single { it.taskId == modTask.id }.seqId
+            val modHref = "${colUrl}c-mod.ics"
+            assertThat(taskRepository.stagePendingCreate(modTask.id, modSeq, colUrl, modHref)).isTrue()
+            taskRepository.deleteLocalTask(modTask.id)
+
+            val modIcs = IcsCodec.exportTasks(listOf(modTask.copy(collectionId = colUrl, summary = "Modified on server")))
+            server.enqueue(MockResponse.Builder().code(200).addHeader("ETag", "\"etag-mod-1\"").body(modIcs).build())
+            server.enqueue(MockResponse.Builder().code(207).body("""<D:multistatus xmlns:D="DAV:"/>""").build())
+
+            val modOutcome = coordinator.syncNow(SyncTrigger.PERIODIC)
+            assertThat(modOutcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            assertThat(server.takeRequest().method).isEqualTo("GET")
+            assertThat(server.takeRequest().method).isEqualTo("REPORT")
+            assertThat(taskRepository.getTask(modTask.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+            taskRepository.markMutationSynced(modTask.id, newEtag = null, expectedOperation = MutationOperation.DELETE)
+
+            // 3. 404 on server -> retires cleanly with no DELETE
+            val goneTask = taskRepository.upsertLocalTask(
+                TodoTask(id = "c-gone", uid = "c-gone", collectionId = "local", summary = "Never reached server"),
+            )
+            val goneSeq = taskRepository.getPendingOperations().single { it.taskId == goneTask.id }.seqId
+            val goneHref = "${colUrl}c-gone.ics"
+            assertThat(taskRepository.stagePendingCreate(goneTask.id, goneSeq, colUrl, goneHref)).isTrue()
+            taskRepository.deleteLocalTask(goneTask.id)
+
+            server.enqueue(MockResponse.Builder().code(404).build())
+            server.enqueue(MockResponse.Builder().code(207).body("""<D:multistatus xmlns:D="DAV:"/>""").build())
+
+            val goneOutcome = coordinator.syncNow(SyncTrigger.PERIODIC)
+            assertThat(goneOutcome).isEqualTo(SyncOutcome.Success(syncedCollections = 1, pulledTasks = 0, pushedMutations = 1))
+            assertThat(server.takeRequest().method).isEqualTo("GET")
+            assertThat(server.takeRequest().method).isEqualTo("REPORT")
+            assertThat(taskRepository.getTask(goneTask.id)).isNull()
+            assertThat(taskRepository.getPendingOperations()).isEmpty()
+        }
+
+    @Test
+    fun directCalDav_rejectsTaskHrefOutsideSelectedCollection() = runTest(testDispatcher) {
+        val server = serverRule.server
+        val colA = server.url("/dav/colA/").toString()
+        val otherHref = server.url("/dav/colB/escape.ics").toString()
+        settingsRepository.updateSyncConfig {
+            it.copy(
+                mode = SyncMode.DIRECT_CALDAV,
+                serverUrl = server.url("/dav/").toString(),
+                username = "alice",
+                password = "secret",
+                selectedCollectionUrls = listOf(colA),
+            )
+        }
+        taskRepository.upsertLocalTask(
+            TodoTask(
+                id = "esc-1",
+                uid = "esc-1",
+                collectionId = colA,
+                summary = "Must not escape",
+                remoteHref = otherHref,
+            ),
+        )
+
+        val outcome = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+        assertThat(outcome).isInstanceOf(SyncOutcome.Failure::class.java)
+        assertThat((outcome as SyncOutcome.Failure).retryable).isFalse()
+        assertThat(server.requestCount).isEqualTo(0)
+    }
+
+    @Test
+    fun directCalDav_stagedDeleteConflict_staysBoundToStagedCollectionAndHrefAfterCalendarSwitch() =
+        runTest(testDispatcher) {
+            val server = serverRule.server
+            val colA = server.url("/dav/colA/").toString()
+            val colB = server.url("/dav/colB/").toString()
+            settingsRepository.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = server.url("/dav/").toString(),
+                    username = "alice",
+                    password = "secret",
+                    selectedCollectionUrls = listOf(colA),
+                )
+            }
+            val dirtyA = taskRepository.upsertLocalTask(
+                TodoTask(id = "dirty-a", uid = "u-bound", collectionId = colA, summary = "Dirty in A", etag = "\"e-dirty\""),
+            )
+            val draft = taskRepository.upsertLocalTask(
+                TodoTask(id = "draft-local", uid = "u-bound", collectionId = "local", summary = "Draft"),
+            )
+            val draftSeq = taskRepository.getPendingOperations().single { it.taskId == draft.id }.seqId
+            val stagedHref = "${colA}u-bound.ics"
+            assertThat(taskRepository.stagePendingCreate(draft.id, draftSeq, colA, stagedHref)).isTrue()
+            taskRepository.deleteLocalTask(draft.id)
+            assertThat(taskRepository.getTask(draft.id)?.collectionId).isEqualTo("local")
+            assertThat(taskRepository.getTask(draft.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+
+            // Switch selected calendar to colB: neither Keep Local nor Accept Server may redirect to colB
+            settingsRepository.updateSyncConfig { it.copy(selectedCollectionUrls = listOf(colB)) }
+            val keepAfterSwitch = coordinator.resolveConflictKeepLocal(draft.id)
+            assertThat(keepAfterSwitch).isInstanceOf(SyncOutcome.Failure::class.java)
+            assertThat((keepAfterSwitch as SyncOutcome.Failure).retryable).isFalse()
+            assertThat((keepAfterSwitch).reason).contains("no longer selected")
+
+            val acceptAfterSwitch = coordinator.resolveConflictAcceptServer(draft.id)
+            assertThat(acceptAfterSwitch).isInstanceOf(SyncOutcome.Failure::class.java)
+            assertThat((acceptAfterSwitch as SyncOutcome.Failure).retryable).isFalse()
+            assertThat((acceptAfterSwitch).reason).contains("no longer selected")
+            assertThat(server.requestCount).isEqualTo(0)
+
+            // With colA selected again, Keep Local must delete only stagedHref and leave existing.ics untouched
+            settingsRepository.updateSyncConfig { it.copy(selectedCollectionUrls = listOf(colA)) }
+            val existingIcs = IcsCodec.exportTasks(listOf(dirtyA.copy(summary = "Existing in A")))
+            val stagedIcs = IcsCodec.exportTasks(listOf(draft.copy(collectionId = colA, summary = "Staged in A")))
+            val reportBoth = """
+                <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+                  <D:response>
+                    <D:href>/dav/colA/existing.ics</D:href>
+                    <D:propstat>
+                      <D:prop><D:getetag>"e-existing"</D:getetag><C:calendar-data><![CDATA[$existingIcs]]></C:calendar-data></D:prop>
+                      <D:status>HTTP/1.1 200 OK</D:status>
+                    </D:propstat>
+                  </D:response>
+                  <D:response>
+                    <D:href>/dav/colA/u-bound.ics</D:href>
+                    <D:propstat>
+                      <D:prop><D:getetag>"e-staged"</D:getetag><C:calendar-data><![CDATA[$stagedIcs]]></C:calendar-data></D:prop>
+                      <D:status>HTTP/1.1 200 OK</D:status>
+                    </D:propstat>
+                  </D:response>
+                </D:multistatus>
+            """.trimIndent()
+            server.enqueue(MockResponse.Builder().code(207).body(reportBoth).build())
+            server.enqueue(MockResponse.Builder().code(204).build())
+            // Follow-up sync: dirty-a fails with 404/412 so we only verify the DELETE sent by resolveConflictKeepLocal
+            server.enqueue(MockResponse.Builder().code(500).build())
+
+            coordinator.resolveConflictKeepLocal(draft.id)
+            assertThat(server.takeRequest().method).isEqualTo("REPORT")
+            val deleteReq = server.takeRequest()
+            assertThat(deleteReq.method).isEqualTo("DELETE")
+            assertThat(deleteReq.target).isEqualTo("/dav/colA/u-bound.ics")
+            assertThat(deleteReq.headers["If-Match"]).isEqualTo("\"e-staged\"")
+        }
 }

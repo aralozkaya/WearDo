@@ -52,6 +52,73 @@ class CalDavClientTest {
     }
 
     @Test
+    fun sameOriginHrefOutsideTargetCollectionIsRejectedBeforeSendingAnyRequest() = runTest(testDispatcher) {
+        val server = serverRule.server
+        val collectionUrl = server.url("/dav/tasks/").toString()
+        val collectionHttpUrl = collectionUrl.toHttpUrl()
+        val origin = server.url("/").toString().toHttpUrl()
+        val escapes = listOf(
+            "../other/t.ics",
+            "/dav/other/t.ics",
+            "/dav/tasks2/t.ics",
+            "/dav/tasks/",
+            server.url("/dav/other/t.ics").toString(),
+        )
+        for (href in escapes) {
+            val task = TodoTask(id = "esc", uid = "esc", collectionId = collectionUrl, summary = "Escape", remoteHref = href)
+            assertThat(runCatching { client.resolveTaskUrl(collectionHttpUrl, task) }.exceptionOrNull())
+                .isInstanceOf(CalDavSecurityException::class.java)
+            assertThat(runCatching { client.upsertTask(collectionUrl, task, creds, origin) }.exceptionOrNull())
+                .isInstanceOf(CalDavSecurityException::class.java)
+        }
+        val otherUrl = server.url("/dav/other/t.ics").toString()
+        assertThat(runCatching { client.deleteTask(otherUrl, "\"e1\"", creds, origin, collectionHttpUrl) }.exceptionOrNull())
+            .isInstanceOf(CalDavSecurityException::class.java)
+        assertThat(runCatching { client.fetchTask(otherUrl, collectionUrl, creds, origin, collectionHttpUrl) }.exceptionOrNull())
+            .isInstanceOf(CalDavSecurityException::class.java)
+        assertThat(server.requestCount).isEqualTo(0)
+
+        // Same-origin redirect escaping collection must also fail
+        val validUrl = server.url("/dav/tasks/redir.ics").toString()
+        server.enqueue(MockResponse.Builder().code(307).addHeader("Location", "/dav/other/redir.ics").build())
+        val redirTask = TodoTask(id = "redir", uid = "redir", collectionId = collectionUrl, summary = "Redir")
+        assertThat(runCatching { client.upsertTask(collectionUrl, redirTask, creds, origin) }.exceptionOrNull())
+            .isInstanceOf(CalDavSecurityException::class.java)
+        assertThat(server.requestCount).isEqualTo(1)
+        assertThat(server.takeRequest().target).isEqualTo("/dav/tasks/redir.ics")
+    }
+
+    @Test
+    fun fetchTask_distinguishesFoundNotFoundAndAmbiguousOrNonTask() = runTest(testDispatcher) {
+        val server = serverRule.server
+        val collectionUrl = server.url("/dav/tasks/").toString()
+        val collectionHttpUrl = collectionUrl.toHttpUrl()
+        val taskUrl = server.url("/dav/tasks/item.ics").toString()
+        val ics = IcsCodec.exportTasks(
+            listOf(TodoTask(id = "item", uid = "item", collectionId = collectionUrl, summary = "Fetched item")),
+        )
+        server.enqueue(MockResponse.Builder().code(200).addHeader("ETag", "\"etag-f1\"").body(ics).build())
+        server.enqueue(MockResponse.Builder().code(404).build())
+        server.enqueue(
+            MockResponse.Builder().code(200).body(
+                "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:ev1\r\nSUMMARY:Event\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            ).build(),
+        )
+
+        val found = client.fetchTask(taskUrl, collectionUrl, creds, collectionHttpUrl, collectionHttpUrl)
+        assertThat(found).isInstanceOf(CalDavTaskLookup.Found::class.java)
+        val fetched = (found as CalDavTaskLookup.Found).fetched
+        assertThat(fetched.etag).isEqualTo("\"etag-f1\"")
+        assertThat(fetched.task.uid).isEqualTo("item")
+        assertThat(fetched.task.summary).isEqualTo("Fetched item")
+
+        assertThat(client.fetchTask(taskUrl, collectionUrl, creds, collectionHttpUrl, collectionHttpUrl))
+            .isEqualTo(CalDavTaskLookup.NotFound)
+        assertThat(client.fetchTask(taskUrl, collectionUrl, creds, collectionHttpUrl, collectionHttpUrl))
+            .isEqualTo(CalDavTaskLookup.AmbiguousOrNonTask)
+    }
+
+    @Test
     fun statusOnlyReportItemCannotConfirmAbsence() = runTest(testDispatcher) {
         val server = serverRule.server
         val xml = """<D:multistatus xmlns:D="DAV:"><D:response><D:href>/tasks/missing.ics</D:href>

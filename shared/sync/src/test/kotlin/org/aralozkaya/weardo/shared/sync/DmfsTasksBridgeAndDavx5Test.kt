@@ -446,8 +446,8 @@ class DmfsTasksBridgeAndDavx5Test {
         settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
         val created = taskRepository.upsertLocalTask(TodoTask("cancel", "cancel", collection, "Temporary"))
         val racing = object : DmfsTasksBridge by bridge {
-            override suspend fun upsertTaskWithCollection(task: TodoTask): DmfsUpsertResult? {
-                val result = bridge.upsertTaskWithCollection(task)
+            override suspend fun createTaskWithCollection(task: TodoTask): DmfsUpsertResult? {
+                val result = bridge.createTaskWithCollection(task)
                 taskRepository.deleteLocalTask(task.id)
                 kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]!!.cancel()
                 return result
@@ -486,8 +486,8 @@ class DmfsTasksBridgeAndDavx5Test {
             )
 
             val racingBridge = object : DmfsTasksBridge by bridge {
-                override suspend fun upsertTaskWithCollection(task: TodoTask): DmfsUpsertResult? {
-                    val result = bridge.upsertTaskWithCollection(task)
+                override suspend fun createTaskWithCollection(task: TodoTask): DmfsUpsertResult? {
+                    val result = bridge.createTaskWithCollection(task)
                     // Simulate user deleting the PENDING_CREATE task while upsertTask was in-flight
                     taskRepository.deleteLocalTask(task.id)
                     return result
@@ -530,8 +530,8 @@ class DmfsTasksBridgeAndDavx5Test {
 
             var throwOnDelete = true
             val racingBridge = object : DmfsTasksBridge by bridge {
-                override suspend fun upsertTaskWithCollection(task: TodoTask): DmfsUpsertResult? {
-                    val result = bridge.upsertTaskWithCollection(task)
+                override suspend fun createTaskWithCollection(task: TodoTask): DmfsUpsertResult? {
+                    val result = bridge.createTaskWithCollection(task)
                     taskRepository.deleteLocalTask(task.id)
                     return result
                 }
@@ -788,6 +788,113 @@ class DmfsTasksBridgeAndDavx5Test {
         assertThat(provider.allTaskRows()).isEmpty()
         assertThat(taskRepository.getPendingOperations().single().collectionId).isEqualTo(task.collectionId)
     }
+
+    @Test
+    fun davx5_cancelledCreateWithExistingSameUidInTargetList_doesNotOverwriteOrDeleteExistingRow() =
+        runTest(testDispatcher) {
+            val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+                .create(DmfsTasksContract.AUTHORITY).get()
+            val listId = provider.insertTaskList("Tasks")
+            val collection = ContentResolverDmfsTasksBridge.collectionIdForList(listId)
+            provider.insertRawTask(
+                ContentValues().apply {
+                    put(DmfsTasksContract.Tasks.LIST_ID, listId)
+                    put(DmfsTasksContract.Tasks.UID, "shared-uid")
+                    put(DmfsTasksContract.Tasks.SYNC_ID, "shared-uid")
+                    put(DmfsTasksContract.Tasks.TITLE, "Pre-existing task")
+                    put(DmfsTasksContract.Tasks.STATUS, DmfsTasksContract.STATUS_NEEDS_ACTION)
+                },
+            )
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+
+            // 1. Non-cancelled colliding CREATE marks CONFLICT without overwriting existing row
+            val localCreate = taskRepository.upsertLocalTask(
+                TodoTask(id = "local-dup-1", uid = "shared-uid", collectionId = collection, summary = "Attempted create"),
+            )
+            val conflictOutcome = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+            assertThat(conflictOutcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            assertThat(taskRepository.getTask(localCreate.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+            assertThat(provider.allTaskRows().single()[DmfsTasksContract.Tasks.TITLE]).isEqualTo("Pre-existing task")
+
+            // 2. Cancelled colliding CREATE retires locally without deleting or overwriting existing row
+            taskRepository.markMutationSynced(localCreate.id, newEtag = null, expectedOperation = MutationOperation.CREATE)
+            val cancelCreate = taskRepository.upsertLocalTask(
+                TodoTask(id = "local-dup-2", uid = "shared-uid", collectionId = "local", summary = "Cancelled create"),
+            )
+            val racingBridge = object : DmfsTasksBridge by bridge {
+                override suspend fun createTaskWithCollection(task: TodoTask): DmfsUpsertResult? {
+                    val result = bridge.createTaskWithCollection(task)
+                    taskRepository.deleteLocalTask(task.id)
+                    return result
+                }
+            }
+            val racingCoordinator = DefaultSyncCoordinator(
+                taskRepository, settingsRepository, CalDavClient(ioDispatcher = testDispatcher),
+                dmfsTasksBridge = racingBridge, ioDispatcher = testDispatcher,
+            )
+            val cancelOutcome = racingCoordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+            assertThat(cancelOutcome).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(provider.allTaskRows()).hasSize(1)
+            assertThat(provider.allTaskRows().single()[DmfsTasksContract.Tasks.TITLE]).isEqualTo("Pre-existing task")
+            assertThat(taskRepository.getTask(cancelCreate.id)).isNull()
+            assertThat(taskRepository.getPendingOperations()).isEmpty()
+        }
+
+    @Test
+    fun davx5_cancelledStagedCreateAfterProcessExit_deletesMatchingRowAndProtectsModifiedRow() =
+        runTest(testDispatcher) {
+            val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+                .create(DmfsTasksContract.AUTHORITY).get()
+            val listId = provider.insertTaskList("Tasks")
+            val collection = ContentResolverDmfsTasksBridge.collectionIdForList(listId)
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+
+            // 1. Matching row written before crash -> deleted cleanly on next sync
+            val matchTask = taskRepository.upsertLocalTask(
+                TodoTask(id = "stage-match", uid = "stage-match", collectionId = "local", summary = "Staged DAVx5"),
+            )
+            val matchSeq = taskRepository.getPendingOperations().single { it.taskId == matchTask.id }.seqId
+            assertThat(taskRepository.stagePendingCreate(matchTask.id, matchSeq, collection, attemptedHref = "")).isTrue()
+            provider.insertRawTask(
+                ContentValues().apply {
+                    put(DmfsTasksContract.Tasks.LIST_ID, listId)
+                    put(DmfsTasksContract.Tasks.UID, "stage-match")
+                    put(DmfsTasksContract.Tasks.SYNC_ID, "stage-match")
+                    put(DmfsTasksContract.Tasks.TITLE, "Staged DAVx5")
+                    put(DmfsTasksContract.Tasks.STATUS, DmfsTasksContract.STATUS_NEEDS_ACTION)
+                },
+            )
+            taskRepository.deleteLocalTask(matchTask.id)
+
+            val matchOutcome = coordinator.syncNow(SyncTrigger.PERIODIC)
+            assertThat(matchOutcome).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(provider.allTaskRows()).isEmpty()
+            assertThat(taskRepository.getTask(matchTask.id)).isNull()
+            assertThat(taskRepository.getPendingOperations()).isEmpty()
+
+            // 2. Modified row -> marks CONFLICT and keeps provider row untouched
+            val modTask = taskRepository.upsertLocalTask(
+                TodoTask(id = "stage-mod", uid = "stage-mod", collectionId = "local", summary = "Staged DAVx5"),
+            )
+            val modSeq = taskRepository.getPendingOperations().single { it.taskId == modTask.id }.seqId
+            assertThat(taskRepository.stagePendingCreate(modTask.id, modSeq, collection, attemptedHref = "")).isTrue()
+            provider.insertRawTask(
+                ContentValues().apply {
+                    put(DmfsTasksContract.Tasks.LIST_ID, listId)
+                    put(DmfsTasksContract.Tasks.UID, "stage-mod")
+                    put(DmfsTasksContract.Tasks.SYNC_ID, "stage-mod")
+                    put(DmfsTasksContract.Tasks.TITLE, "Modified in provider")
+                    put(DmfsTasksContract.Tasks.STATUS, DmfsTasksContract.STATUS_NEEDS_ACTION)
+                },
+            )
+            taskRepository.deleteLocalTask(modTask.id)
+
+            val modOutcome = coordinator.syncNow(SyncTrigger.PERIODIC)
+            assertThat(modOutcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            assertThat(provider.allTaskRows()).hasSize(1)
+            assertThat(provider.allTaskRows().single()[DmfsTasksContract.Tasks.TITLE]).isEqualTo("Modified in provider")
+            assertThat(taskRepository.getTask(modTask.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+        }
 
     @Test
     fun coincidentAbsoluteAlarmsSurviveProviderRoundTrip() = runTest(testDispatcher) {

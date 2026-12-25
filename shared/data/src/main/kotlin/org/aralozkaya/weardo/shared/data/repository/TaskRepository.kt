@@ -37,6 +37,7 @@ data class PendingMutation(
     val createdAt: Instant,
     val retryCount: Int,
     val lastError: String?,
+    val attemptedCreateHref: String? = null,
 )
 
 interface TaskRepository {
@@ -67,7 +68,14 @@ interface TaskRepository {
         expectedMutationSeqId: Long? = null,
         expectedOperation: MutationOperation? = null,
     )
-    suspend fun stageCalDavCreate(taskId: String, seqId: Long, collectionUrl: String, href: String): Boolean
+    suspend fun stagePendingCreate(
+        taskId: String,
+        seqId: Long,
+        collectionId: String,
+        attemptedHref: String = "",
+    ): Boolean
+    suspend fun stageCalDavCreate(taskId: String, seqId: Long, collectionUrl: String, href: String): Boolean =
+        stagePendingCreate(taskId, seqId, collectionUrl, href)
     suspend fun markMutationConflict(
         taskId: String, errorMessage: String? = null, expectedMutation: PendingMutation? = null,
     ): Boolean
@@ -182,11 +190,39 @@ class RoomTaskRepository(
                 } else {
                     outboxDao.deleteForTask(id)
                     val collection = attempted?.collectionId ?: existing.task.collectionId
-                    val href = attempted?.attemptedCreateHref ?: existing.task.remoteHref
+                    val href = if (attempted != null) {
+                        attempted.attemptedCreateHref?.takeIf { it.isNotBlank() } ?: existing.task.remoteHref
+                    } else {
+                        existing.task.remoteHref
+                    }
                     val etag = if (attempted == null) existing.task.etag else null
-                    updateTaskMetadataPreservingReminders(
-                        existing, collection, SyncState.PENDING_DELETE, etag, href, now,
-                    )
+                    val colliding = if (attempted != null && collection != existing.task.collectionId) {
+                        taskDao.getTaskByCollectionUidAndRecurrenceId(
+                            collection,
+                            existing.task.uid,
+                            existing.task.recurrenceId,
+                        )?.takeIf { it.task.id != existing.task.id }
+                    } else {
+                        null
+                    }
+                    if (colliding != null) {
+                        val collidingHasPending = colliding.task.syncState != SyncState.SYNCED ||
+                            outboxDao.getForTask(colliding.task.id).isNotEmpty()
+                        val sameHref = href != null && colliding.task.remoteHref == href
+                        val nextState = if (collidingHasPending || sameHref) SyncState.CONFLICT else SyncState.PENDING_DELETE
+                        // Never evict a colliding row (synced or dirty) on an unacknowledged staged create.
+                        taskDao.updateSyncMetadata(
+                            id = id,
+                            syncState = nextState,
+                            etag = etag,
+                            remoteHref = href,
+                            updatedAt = now,
+                        )
+                    } else {
+                        updateTaskMetadataPreservingReminders(
+                            existing, collection, SyncState.PENDING_DELETE, etag, href, now,
+                        )
+                    }
                     outboxDao.upsert(
                         PendingMutationEntity(
                             taskId = id,
@@ -195,8 +231,9 @@ class RoomTaskRepository(
                             operation = MutationOperation.DELETE,
                             expectedEtag = etag,
                             remoteHref = href,
-                            payloadJson = null,
+                            payloadJson = attempted?.payloadJson,
                             createdAt = now,
+                            attemptedCreateHref = attempted?.attemptedCreateHref,
                         ),
                     )
                 }
@@ -371,6 +408,7 @@ class RoomTaskRepository(
                 createdAt = entity.createdAt,
                 retryCount = entity.retryCount,
                 lastError = entity.lastError,
+                attemptedCreateHref = entity.attemptedCreateHref,
             )
         }
     }
@@ -410,14 +448,33 @@ class RoomTaskRepository(
 
                     when {
                         hasDeleteTombstone -> {
-                            updateTaskMetadataPreservingReminders(
-                                existing = existing,
-                                targetCollectionId = targetCollectionId,
-                                syncState = SyncState.PENDING_DELETE,
-                                etag = normalizedEtag,
-                                remoteHref = resolvedHref,
-                                updatedAt = existing.task.updatedAt,
-                            )
+                            val colliding = if (targetCollectionId != existing.task.collectionId) {
+                                taskDao.getTaskByCollectionUidAndRecurrenceId(
+                                    targetCollectionId,
+                                    existing.task.uid,
+                                    existing.task.recurrenceId,
+                                )?.takeIf { it.task.id != existing.task.id }
+                            } else {
+                                null
+                            }
+                            if (colliding != null) {
+                                taskDao.updateSyncMetadata(
+                                    id = existing.task.id,
+                                    syncState = existing.task.syncState,
+                                    etag = normalizedEtag,
+                                    remoteHref = resolvedHref,
+                                    updatedAt = existing.task.updatedAt,
+                                )
+                            } else {
+                                updateTaskMetadataPreservingReminders(
+                                    existing = existing,
+                                    targetCollectionId = targetCollectionId,
+                                    syncState = SyncState.PENDING_DELETE,
+                                    etag = normalizedEtag,
+                                    remoteHref = resolvedHref,
+                                    updatedAt = existing.task.updatedAt,
+                                )
+                            }
                             for (mutation in currentMutations) {
                                 if (mutation.operation == MutationOperation.DELETE) {
                                     outboxDao.upsert(
@@ -581,17 +638,26 @@ class RoomTaskRepository(
         return true
     }
 
-    // Persist the destination before network I/O. If a DELETE races an uncertain PUT,
+    // Persist the destination before external I/O. If a DELETE races an uncertain write,
     // Room can retain a tombstone even if the process never sees a response.
-    override suspend fun stageCalDavCreate(
-        taskId: String, seqId: Long, collectionUrl: String, href: String,
+    override suspend fun stagePendingCreate(
+        taskId: String,
+        seqId: Long,
+        collectionId: String,
+        attemptedHref: String,
     ): Boolean = withContext(ioDispatcher) {
         accountWrites.write {
             database.withTransaction {
                 val create = outboxDao.getForTask(taskId).singleOrNull {
                     it.seqId == seqId && it.operation == MutationOperation.CREATE
                 } ?: return@withTransaction false
-                outboxDao.upsert(create.copy(collectionId = collectionUrl, attemptedCreateHref = href, remoteHref = href))
+                outboxDao.upsert(
+                    create.copy(
+                        collectionId = collectionId,
+                        attemptedCreateHref = attemptedHref,
+                        remoteHref = attemptedHref.takeIf { it.isNotBlank() } ?: create.remoteHref,
+                    ),
+                )
                 true
             }
         }
