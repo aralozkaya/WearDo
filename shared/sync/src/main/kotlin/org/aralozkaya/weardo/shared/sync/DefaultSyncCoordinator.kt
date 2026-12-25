@@ -1483,10 +1483,16 @@ class DefaultSyncCoordinator(
             val directories = if (providerTasks == null) emptyList() else settingsRepository.observeDirectories().first()
                 .filter { it.url in complete }
             // A reopened task can still be missing its alarm in the pre-repair provider read.
-            val unverified = fetched?.tasksByCollectionId.orEmpty().values.flatten()
-                .filter { it.pendingAlarmRestore || !ReminderTriggerCalculator.isTaskEligibleForReminders(it) }
-                .map(WearTaskRef::of)
-                .toSet()
+            val unverified = mutableSetOf<WearTaskRef>()
+            if (fetched != null) {
+                val raw = tasks.associateBy(WearTaskRef::of)
+                for (local in fetched.tasksByCollectionId.values.flatten()) {
+                    val ref = WearTaskRef.of(local)
+                    if (!ReminderTriggerCalculator.isTaskEligibleForReminders(local) ||
+                        local.reminders != raw[ref]?.reminders
+                    ) unverified += ref
+                }
+            }
             val published = dataLayer.publishTasksSnapshot(
                 WearTasksSnapshotPayload(
                     tasks = tasks,
