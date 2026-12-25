@@ -10,11 +10,18 @@ import java.time.temporal.ChronoUnit
  */
 object TaskSnapshotMatcher {
 
+    /**
+     * @param absoluteRemindersVerified false when the snapshot marks [remoteTask]'s absolute reminders as
+     * missing evidence (inactive task or unreadable alarms). Only relative reminders are compared then.
+     */
     fun isTaskReflectedInSnapshot(
         localOrPayload: TodoTask?,
         remoteTask: TodoTask,
+        absoluteRemindersVerified: Boolean = true,
     ): Boolean {
         if (localOrPayload == null) return true
+        fun comparable(reminders: List<TaskReminder>) =
+            if (absoluteRemindersVerified) reminders else reminders.filter { it.triggerAt == null }
         return remoteTask.summary == localOrPayload.summary &&
             remoteTask.description == localOrPayload.description &&
             remoteTask.status == localOrPayload.status &&
@@ -31,7 +38,8 @@ object TaskSnapshotMatcher {
             remoteTask.rDates.map { it.truncatedTo(ChronoUnit.SECONDS) } ==
             localOrPayload.rDates.map { it.truncatedTo(ChronoUnit.SECONDS) } &&
             remoteTask.parentUid == localOrPayload.parentUid &&
-            normalizedReminderKeys(remoteTask.reminders) == normalizedReminderKeys(localOrPayload.reminders)
+            normalizedReminderKeys(comparable(remoteTask.reminders)) ==
+            normalizedReminderKeys(comparable(localOrPayload.reminders))
     }
 
     private fun Instant?.truncateToSeconds(): Instant? = this?.truncatedTo(ChronoUnit.SECONDS)

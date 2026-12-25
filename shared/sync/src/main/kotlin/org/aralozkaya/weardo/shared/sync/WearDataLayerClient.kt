@@ -1,6 +1,9 @@
 package org.aralozkaya.weardo.shared.sync
 
 import android.content.Context
+import kotlinx.coroutines.flow.first
+import org.aralozkaya.weardo.shared.data.repository.TaskRepository
+import org.aralozkaya.weardo.shared.model.TaskFilter
 import android.net.Uri
 import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.wearable.Asset
@@ -77,7 +80,50 @@ data class WearTasksSnapshotPayload(
     val completeCollectionIds: Set<String> = emptySet(),
     val requestId: String? = null,
     val fullDavx5Inventory: Boolean = false,
-)
+    // False when the provider's absolute alarm rows could not be read. Legacy snapshots default to readable.
+    val alarmsReadable: Boolean = true,
+    // Tasks whose absolute reminders are absent from provider evidence rather than authoritatively empty:
+    // inactive tasks have no scheduled alarm rows. Failed repairs are also marked individually.
+    val absoluteRemindersUnverified: Set<WearTaskRef> = emptySet(),
+) {
+    private fun incomplete(task: TodoTask): Boolean =
+        !alarmsReadable || WearTaskRef.of(task) in absoluteRemindersUnverified ||
+            (fullDavx5Inventory && !ReminderTriggerCalculator.isTaskEligibleForReminders(task))
+
+    fun reflects(local: TodoTask, remote: TodoTask): Boolean {
+        val verified = !incomplete(remote)
+        // An active task needs positive alarm evidence before retiring a reminder edit.
+        if (!verified && ReminderTriggerCalculator.isTaskEligibleForReminders(remote)) return false
+        return TaskSnapshotMatcher.isTaskReflectedInSnapshot(local, remote, absoluteRemindersVerified = verified)
+    }
+
+    suspend fun tasksForReconciliation(repository: TaskRepository): List<TodoTask> {
+        if (tasks.none(::incomplete)) return tasks
+        val cached = repository.observeTasks(TaskFilter(includeCompleted = true)).first().associateBy(WearTaskRef::of)
+        return tasks.map { retainAbsoluteReminders(it, cached[WearTaskRef.of(it)]) }
+    }
+
+    internal fun retainAbsoluteReminders(remote: TodoTask, cached: TodoTask?): TodoTask {
+        if (!incomplete(remote) || cached == null) return remote
+        if (cached.remoteHref != null && cached.remoteHref != remote.remoteHref) return remote
+        val missing = cached.reminders.filter { known ->
+            known.triggerAt != null && remote.reminders.none { it.triggerAt == known.triggerAt }
+        }
+        return if (missing.isEmpty()) remote else remote.copy(reminders = remote.reminders + missing)
+    }
+}
+
+@Serializable
+data class WearTaskRef(
+    val collectionId: String,
+    val uid: String,
+    val recurrenceId: String = "",
+) {
+    companion object {
+        fun of(task: TodoTask): WearTaskRef =
+            WearTaskRef(task.collectionId.ifBlank { "local" }, task.uid, task.recurrenceId.orEmpty())
+    }
+}
 
 @Serializable
 data class WearTaskMutationPayload(
@@ -108,7 +154,10 @@ interface WearDataLayerClient {
         tasks: List<TodoTask>, directories: List<CalDavDirectory>, completeCollectionIds: Set<String>,
         requestId: String? = null,
         fullDavx5Inventory: Boolean = false,
-    ): Boolean
+    ): Boolean = publishTasksSnapshot(
+        WearTasksSnapshotPayload(tasks, directories, System.currentTimeMillis(), completeCollectionIds, requestId, fullDavx5Inventory),
+    )
+    suspend fun publishTasksSnapshot(snapshot: WearTasksSnapshotPayload): Boolean
     suspend fun readLatestTasksSnapshot(nodeId: String): WearTasksSnapshotPayload?
     suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int
     /** A DELETE succeeds only after the selected peer confirms processing this exact mutation. */
@@ -191,23 +240,10 @@ class PlayServicesWearDataLayerClient(
         }
     }
 
-    override suspend fun publishTasksSnapshot(
-        tasks: List<TodoTask>,
-        directories: List<CalDavDirectory>,
-        completeCollectionIds: Set<String>,
-        requestId: String?,
-        fullDavx5Inventory: Boolean,
-    ): Boolean = withContext(ioDispatcher) {
+    override suspend fun publishTasksSnapshot(snapshot: WearTasksSnapshotPayload): Boolean = withContext(ioDispatcher) {
         runSafeDataLayer(defaultValue = false) {
             val now = System.currentTimeMillis()
-            val payload = WearTasksSnapshotPayload(
-                tasks = tasks,
-                directories = directories,
-                generatedAtEpochMs = now,
-                completeCollectionIds = completeCollectionIds,
-                requestId = requestId,
-                fullDavx5Inventory = fullDavx5Inventory,
-            )
+            val payload = snapshot.copy(generatedAtEpochMs = now)
             val jsonString = WearDataLayerCodec.encodeTasksSnapshot(payload)
             putJsonDataItem(WearDataLayerContract.PATH_TASKS_SNAPSHOT, jsonString, now)
             true
