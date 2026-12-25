@@ -492,7 +492,7 @@ class DefaultSyncCoordinator(
                 deleteMissingSyncedTasks = true,
             )
         }
-        bestEffortRelaySnapshotAndConfig(config, fetched.providerTasks)
+        bestEffortRelaySnapshotAndConfig(config, fetched)
         return SyncOutcome.Success(
             syncedCollections = fetched.tasksByCollectionId.size,
             pulledTasks = pulledCount,
@@ -555,12 +555,17 @@ class DefaultSyncCoordinator(
         if (remoteMatch == null && task.collectionId !in snapshot.completeCollectionIds) {
             return SyncOutcome.Failure("Waiting for a complete companion snapshot.", retryable = true)
         }
+        // Match the direct DAVx5 rule: an incomplete reminder read cannot resolve a conflict.
+        if (!snapshot.alarmsReadable) {
+            return SyncOutcome.Failure("Could not verify provider reminders.", retryable = true)
+        }
+        val acceptedRemote = remoteMatch?.let { snapshot.retainAbsoluteReminders(it, task) }
         val accepted = taskRepository.acceptServerConflictResolution(
             taskId = task.id,
             expectedUpdatedAt = expectedUpdatedAt,
             expectedMutationSeqIds = expectedMutationSeqIds,
             collectionId = remoteMatch?.collectionId?.takeIf { it.isNotBlank() } ?: task.collectionId,
-            remoteTask = remoteMatch,
+            remoteTask = acceptedRemote,
         )
         if (!accepted) {
             return SyncOutcome.Failure(
@@ -958,8 +963,12 @@ class DefaultSyncCoordinator(
 
         var pushedCount = 0
         val unresolvedPushedUids = mutableMapOf<String, String>()
+        // A task the provider cannot accept atomically stays queued without withholding unrelated work.
+        var blockedFailure: SyncOutcome.Failure? = null
+        val blockedTaskIds = mutableSetOf<String>()
         val pending = taskRepository.getPendingOperations()
         for (mutation in pending) {
+            if (mutation.taskId in blockedTaskIds) continue
             val currentTask = taskRepository.getTask(mutation.taskId)
             if (currentTask?.syncState == SyncState.CONFLICT) {
                 continue
@@ -1010,7 +1019,9 @@ class DefaultSyncCoordinator(
                                 try {
                                     when (bridge.deleteTaskResult(mutation.taskUid, resolvedCollectionId, "${DmfsTasksContract.TASKS_URI}/$rowId")) {
                                         DmfsDeleteResult.DELETED,
-                                        DmfsDeleteResult.ALREADY_ABSENT -> {
+                                        DmfsDeleteResult.ALREADY_ABSENT,
+                                        DmfsDeleteResult.REPLACED -> {
+                                            // REPLACED: the created row is gone; keep the newer resource that reuses its UID.
                                             taskRepository.markMutationSynced(
                                                 taskId = mutation.taskId,
                                                 newEtag = null,
@@ -1057,7 +1068,10 @@ class DefaultSyncCoordinator(
                     MutationOperation.DELETE -> {
                         when (bridge.deleteTaskResult(mutation.taskUid, mutation.collectionId, mutation.remoteHref)) {
                             DmfsDeleteResult.DELETED,
-                            DmfsDeleteResult.ALREADY_ABSENT -> {
+                            DmfsDeleteResult.ALREADY_ABSENT,
+                            // The deleted resource no longer exists. Retire its intent and pull the replacement
+                            // as a new server version instead of deleting it or retrying forever.
+                            DmfsDeleteResult.REPLACED -> {
                                 taskRepository.markMutationSynced(
                                     taskId = mutation.taskId,
                                     newEtag = null,
@@ -1077,7 +1091,8 @@ class DefaultSyncCoordinator(
             } catch (ex: DmfsBatchTooLargeException) {
                 val reason = checkNotNull(ex.message)
                 taskRepository.markMutationRetry(mutation.seqId, reason)
-                return SyncOutcome.Failure(reason, retryable = false)
+                blockedTaskIds += mutation.taskId
+                blockedFailure = SyncOutcome.Failure(reason, retryable = false)
             } catch (_: SecurityException) {
                 return SyncOutcome.Failure(
                     reason = "Permission denied writing to org.dmfs.tasks provider.",
@@ -1150,8 +1165,9 @@ class DefaultSyncCoordinator(
             )
         }
 
-        bestEffortRelaySnapshotAndConfig(config, fetched.providerTasks, requestId)
+        bestEffortRelaySnapshotAndConfig(config, fetched, requestId)
 
+        blockedFailure?.let { return it }
         return SyncOutcome.Success(
             syncedCollections = fetched.tasksByCollectionId.size,
             pulledTasks = pulledCount,
@@ -1178,12 +1194,21 @@ class DefaultSyncCoordinator(
                     cachedReminder.triggerAt != null && task.reminders.none { it.triggerAt == cachedReminder.triggerAt }
                 }
                 if (missing.isEmpty()) return@map task
+                var restoreFailed = false
                 if (active && fetched.alarmsReadable && existing.syncState == SyncState.SYNCED) {
-                    bridge.restoreReopenedAlarms(task, missing)
+                    // A refused repair stays pending and must not withhold the authoritative read.
+                    try {
+                        bridge.restoreReopenedAlarms(task, missing)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (ex: Exception) {
+                        Log.w("DefaultSyncCoordinator", "Could not restore reopened task alarms.", ex)
+                        restoreFailed = true
+                    }
                 }
                 task.copy(
                     reminders = task.reminders + missing,
-                    pendingAlarmRestore = reopened && !fetched.alarmsReadable,
+                    pendingAlarmRestore = reopened && (!fetched.alarmsReadable || restoreFailed),
                 )
             }
         })
@@ -1333,7 +1358,7 @@ class DefaultSyncCoordinator(
                     } else {
                         val payloadForCheck = effectivePayload ?: currentLocalTask
                         val remoteMatch = candidates.firstOrNull { candidate ->
-                            TaskSnapshotMatcher.isTaskReflectedInSnapshot(payloadForCheck, candidate)
+                            snapshot.reflects(payloadForCheck, candidate)
                         }
                         if (remoteMatch != null && remoteMatch.collectionId.isNotBlank()) {
                             taskRepository.markMutationSynced(
@@ -1378,7 +1403,7 @@ class DefaultSyncCoordinator(
         if (snapshot.directories.isNotEmpty()) {
             settingsRepository.saveDirectories(snapshot.directories)
         }
-        val grouped = snapshot.tasks.groupBy { it.collectionId.ifBlank { "local" } }
+        val grouped = snapshot.tasksForReconciliation(taskRepository).groupBy { it.collectionId.ifBlank { "local" } }
         val withdrawn = if (snapshot.fullDavx5Inventory) {
             taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
                 .map { it.collectionId }
@@ -1438,9 +1463,12 @@ class DefaultSyncCoordinator(
 
     private suspend fun bestEffortRelaySnapshotAndConfig(
         config: SyncConfig,
-        providerTasks: Map<String, List<TodoTask>>?,
+        fetched: DmfsFetchResult?,
         requestId: String? = null,
     ) {
+        // Publish provider evidence only. Cached recovery reminders travel as explicit unverified markers.
+        val providerTasks = fetched?.providerTasks
+        val alarmsReadable = fetched?.alarmsReadable ?: true
         if (!enableOutboundRelay || !config.relayFallbackEnabled) return
         val dataLayer = wearDataLayerClient ?: return
         runCatching {
@@ -1454,8 +1482,22 @@ class DefaultSyncCoordinator(
                     .filter { it.collectionId.ifBlank { "local" } == "local" }
             val directories = if (providerTasks == null) emptyList() else settingsRepository.observeDirectories().first()
                 .filter { it.url in complete }
+            // A reopened task can still be missing its alarm in the pre-repair provider read.
+            val unverified = fetched?.tasksByCollectionId.orEmpty().values.flatten()
+                .filter { it.pendingAlarmRestore || !ReminderTriggerCalculator.isTaskEligibleForReminders(it) }
+                .map(WearTaskRef::of)
+                .toSet()
             val published = dataLayer.publishTasksSnapshot(
-                tasks, directories, complete, requestId, fullDavx5Inventory = providerTasks != null,
+                WearTasksSnapshotPayload(
+                    tasks = tasks,
+                    directories = directories,
+                    generatedAtEpochMs = System.currentTimeMillis(),
+                    completeCollectionIds = complete,
+                    requestId = requestId,
+                    fullDavx5Inventory = providerTasks != null,
+                    alarmsReadable = alarmsReadable,
+                    absoluteRemindersUnverified = unverified,
+                ),
             )
             if (!published) {
                 Log.w("DefaultSyncCoordinator", "Failed publishing tasks snapshot to Wear Data Layer.")
