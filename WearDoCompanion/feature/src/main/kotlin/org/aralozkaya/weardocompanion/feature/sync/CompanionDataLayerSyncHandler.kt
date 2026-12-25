@@ -34,6 +34,10 @@ class CompanionDataLayerSyncHandler(
                         val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
                         val byId = taskRepository.getTask(incoming.id)
                             ?.takeIf { incoming.uid.isBlank() || it.uid == incoming.uid }
+                        // A retried CREATE can follow migration to a provider list, but must still own the row.
+                        if (mutation.operation == MutationOperation.CREATE.name && mutation.mutationSeqId != null &&
+                            allTasks.any { it.uid == incoming.uid && it.id != incoming.id }
+                        ) return@withLock false
                         val existing = allTasks.firstOrNull {
                             incoming.uid.isNotBlank() &&
                                 it.uid == incoming.uid &&
@@ -64,6 +68,15 @@ class CompanionDataLayerSyncHandler(
                     val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
                     val allowCrossCollectionFallback =
                         mutation.collectionId.isBlank() || mutation.collectionId == "local"
+                    // Sequenced local deletes include compensation for a cancelled CREATE. Migration
+                    // preserves its Room ID. Never substitute an unrelated provider row by UID.
+                    if (allowCrossCollectionFallback && mutation.mutationSeqId != null) {
+                        val owned = taskRepository.getTask(mutation.taskId)
+                            ?: return@withLock allTasks.none { it.uid == mutation.taskUid }
+                        if (mutation.taskUid.isBlank() || owned.uid != mutation.taskUid) return@withLock false
+                        taskRepository.deleteLocalTask(owned.id)
+                        return@withLock true
+                    }
                     // A watch-local ID may have been migrated on the phone. Never guess between lists.
                     if (allowCrossCollectionFallback && mutation.taskUid.isNotBlank() &&
                         allTasks.count { it.uid == mutation.taskUid } > 1
