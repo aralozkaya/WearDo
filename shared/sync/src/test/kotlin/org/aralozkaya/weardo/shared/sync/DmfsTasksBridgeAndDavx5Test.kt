@@ -754,6 +754,18 @@ class DmfsTasksBridgeAndDavx5Test {
             assertThat(provider.allAlarmRows()).isEmpty()
         }
         provider.rejectAlarmsQuery = false
+        val denied = object : DmfsTasksBridge by bridge {
+            override suspend fun restoreReopenedAlarms(task: TodoTask, reminders: List<TaskReminder>) {
+                throw SecurityException("Read only")
+            }
+        }
+        val readOnly = DefaultSyncCoordinator(
+            taskRepository, settingsRepository, CalDavClient(ioDispatcher = testDispatcher),
+            dmfsTasksBridge = denied, ioDispatcher = testDispatcher,
+        )
+        assertThat(readOnly.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Success::class.java)
+        assertThat(taskRepository.getTask(task.id)?.pendingAlarmRestore).isTrue()
+        assertThat(provider.allAlarmRows()).isEmpty()
         repeat(2) {
             assertThat(coordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Success::class.java)
             assertThat(taskRepository.getTask(task.id)?.reminders?.single()?.triggerAt).isEqualTo(trigger)
