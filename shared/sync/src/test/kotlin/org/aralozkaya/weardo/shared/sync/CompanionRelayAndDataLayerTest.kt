@@ -1245,11 +1245,17 @@ class CompanionRelayAndDataLayerTest {
             taskRepository, settingsRepository, CalDavClient(ioDispatcher = testDispatcher),
             wearDataLayerClient = layer, ioDispatcher = testDispatcher,
         )
+        assertThat(coordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Success::class.java)
+        settingsRepository.updateSyncConfig { it.copy(relayFallbackEnabled = true) }
+        settingsRepository.updateSyncConfig { it.copy(relayFallbackEnabled = false) }
+        layer.configCleared = false
         val outcome = coordinator.syncNow(SyncTrigger.PERIODIC)
         assertThat((outcome as SyncOutcome.Failure).retryable).isTrue()
+        assertThat(settingsRepository.pendingRelayWithdrawal()).isNotNull()
         assertThat(layer.configCleared).isTrue()
         layer.canClearTasks = true
         assertThat(coordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Success::class.java)
+        assertThat(settingsRepository.pendingRelayWithdrawal()).isNull()
     }
 
     @Test

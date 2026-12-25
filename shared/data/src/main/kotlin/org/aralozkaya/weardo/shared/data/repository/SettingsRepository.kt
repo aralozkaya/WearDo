@@ -103,6 +103,8 @@ class InMemoryCredentialStore(initial: CalDavCredentials? = null) : CredentialSt
 }
 
 interface SettingsRepository {
+    suspend fun pendingRelayWithdrawal(): String? = null
+    suspend fun confirmRelayWithdrawal(token: String) {}
     suspend fun <T> withRemoteWrite(block: suspend () -> T): T = block()
     suspend fun <T> withAccountScope(block: suspend () -> T): T = block()
     fun observeSyncConfig(): Flow<SyncConfig>
@@ -135,6 +137,7 @@ class DataStoreSettingsRepository(
         val selectedCollections = stringSetPreferencesKey("sync_selected_collections")
         val periodicIntervalMinutes = intPreferencesKey("sync_periodic_interval_minutes")
         val periodicSyncEnabled = booleanPreferencesKey("sync_periodic_enabled")
+        val relayWithdrawal = stringPreferencesKey("sync_relay_withdrawal")
         val relayFallbackEnabled = booleanPreferencesKey("sync_relay_fallback_enabled")
         val directoriesInvalidationPending = booleanPreferencesKey("sync_directories_invalidation_pending")
 
@@ -198,6 +201,17 @@ class DataStoreSettingsRepository(
             )
         }
 
+    override suspend fun pendingRelayWithdrawal(): String? =
+        preferencesDataStore.data.first()[Keys.relayWithdrawal]
+
+    override suspend fun confirmRelayWithdrawal(token: String) {
+        preferencesDataStore.updateDataWithMoveRetry { prefs ->
+            if (prefs[Keys.relayWithdrawal] == token) {
+                prefs.toMutablePreferences().apply { remove(Keys.relayWithdrawal) }
+            } else prefs
+        }
+    }
+
     override suspend fun updateSyncConfig(transform: (SyncConfig) -> SyncConfig) {
         withContext(ioDispatcher) {
             writeMutex.withLock {
@@ -249,6 +263,13 @@ class DataStoreSettingsRepository(
                             this[Keys.periodicIntervalMinutes] = normalized.periodicIntervalMinutes
                             this[Keys.periodicSyncEnabled] = normalized.periodicSyncEnabled
                             this[Keys.relayFallbackEnabled] = normalized.relayFallbackEnabled
+                            // Persist opt-out with the settings change. An older cleanup must never
+                            // acknowledge a later opt-out after sharing has been enabled again.
+                            if (normalized.relayFallbackEnabled && normalized.mode != SyncMode.DIRECT_CALDAV) {
+                                remove(Keys.relayWithdrawal)
+                            } else if (current.relayFallbackEnabled && current.mode != SyncMode.DIRECT_CALDAV) {
+                                this[Keys.relayWithdrawal] = java.util.UUID.randomUUID().toString()
+                            }
                             if (accountChanged) {
                                 this[Keys.directoriesInvalidationPending] = true
                             }
