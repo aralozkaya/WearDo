@@ -59,14 +59,8 @@ class FakeWearDataLayerClient : WearDataLayerClient {
 
     override suspend fun readLatestSyncConfig(): SyncConfig? = pushedConfigs.lastOrNull()
 
-    override suspend fun publishTasksSnapshot(
-        tasks: List<TodoTask>,
-        directories: List<CalDavDirectory>,
-        completeCollectionIds: Set<String>,
-        requestId: String?,
-        fullDavx5Inventory: Boolean,
-    ): Boolean {
-        publishedSnapshots += WearTasksSnapshotPayload(tasks, directories, System.currentTimeMillis(), completeCollectionIds, requestId, fullDavx5Inventory)
+    override suspend fun publishTasksSnapshot(snapshot: WearTasksSnapshotPayload): Boolean {
+        publishedSnapshots += snapshot
         return true
     }
 

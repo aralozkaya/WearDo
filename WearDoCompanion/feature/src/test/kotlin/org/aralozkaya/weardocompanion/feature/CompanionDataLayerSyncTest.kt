@@ -19,6 +19,7 @@ import org.aralozkaya.weardo.shared.sync.DmfsAvailability
 import org.aralozkaya.weardo.shared.sync.DmfsFetchResult
 import org.aralozkaya.weardo.shared.sync.DmfsTaskList
 import org.aralozkaya.weardo.shared.sync.DmfsTasksBridge
+import org.aralozkaya.weardo.shared.sync.DmfsDeleteResult
 import org.aralozkaya.weardo.shared.sync.SyncOutcome
 import org.aralozkaya.weardo.shared.sync.SyncTrigger
 import org.aralozkaya.weardo.shared.sync.WearDataLayerCodec
@@ -96,6 +97,14 @@ class CompanionDataLayerSyncTest {
                 )
                 dmfsTasks[task.uid] = stored
                 return task.uid
+            }
+
+            override suspend fun deleteTaskResult(
+                taskUid: String, collectionId: String, expectedRemoteHref: String?,
+            ): DmfsDeleteResult {
+                val current = dmfsTasks[taskUid] ?: return DmfsDeleteResult.ALREADY_ABSENT
+                if (expectedRemoteHref != null && current.remoteHref != expectedRemoteHref) return DmfsDeleteResult.REPLACED
+                return if (dmfsTasks.remove(taskUid, current)) DmfsDeleteResult.DELETED else DmfsDeleteResult.FAILED
             }
 
             override suspend fun deleteTask(taskUid: String, collectionId: String): Boolean {
