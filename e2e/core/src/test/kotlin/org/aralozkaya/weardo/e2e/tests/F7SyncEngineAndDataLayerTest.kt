@@ -39,6 +39,7 @@ import org.aralozkaya.weardo.shared.sync.DefaultSyncCoordinator
 import org.aralozkaya.weardo.shared.sync.DmfsTasksContract
 import org.aralozkaya.weardo.shared.sync.SyncOutcome
 import org.aralozkaya.weardo.shared.sync.SyncTrigger
+import org.aralozkaya.weardo.shared.sync.WearDataLayerCodec
 import org.aralozkaya.weardo.shared.sync.WearDataLayerContract
 import org.aralozkaya.weardo.shared.sync.WearDoSyncRuntime
 import org.aralozkaya.weardo.shared.sync.WearDoSyncWorker
@@ -340,6 +341,11 @@ class F7SyncEngineAndDataLayerTest {
                 ),
             )
 
+            dataLayer.mutationReceiver = { json ->
+                val mutation = WearDataLayerCodec.decodeTaskMutation(json)
+                storage.taskRepository.upsertLocalTask(checkNotNull(mutation.task))
+                true
+            }
             dataLayer.replyToSyncRequests(checkNotNull(dataLayerClient.readLatestTasksSnapshot("watch-1")))
             val watchCoordinator = newCoordinator(localStorage = watchStorage)
             val relayOutcome = watchCoordinator.syncNow(SyncTrigger.COMPANION_RELAY)

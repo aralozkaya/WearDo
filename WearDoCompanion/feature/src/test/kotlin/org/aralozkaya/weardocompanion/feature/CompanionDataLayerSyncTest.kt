@@ -155,21 +155,18 @@ class CompanionDataLayerSyncTest {
                 syncState = SyncState.PENDING_CREATE,
                 updatedAt = fixedNow,
             )
-            service.onMessageReceived(
-                fakeMessageEvent(
-                    path = WearDataLayerContract.PATH_TASK_MUTATION,
-                    data = WearDataLayerCodec.encodeTaskMutation(
-                        WearTaskMutationPayload(
-                            operation = MutationOperation.CREATE.name,
-                            taskId = watchTask.id,
-                            taskUid = watchTask.uid,
-                            collectionId = watchTask.collectionId,
-                            task = watchTask,
-                            createdAtEpochMs = fixedNow.toEpochMilli(),
-                        ),
-                    ).toByteArray(StandardCharsets.UTF_8),
+            val createBytes = WearDataLayerCodec.encodeTaskMutation(
+                WearTaskMutationPayload(
+                    operation = MutationOperation.CREATE.name,
+                    taskId = watchTask.id,
+                    taskUid = watchTask.uid,
+                    collectionId = watchTask.collectionId,
+                    task = watchTask,
+                    createdAtEpochMs = fixedNow.toEpochMilli(),
+                    mutationSeqId = 1L,
                 ),
-            )
+            ).toByteArray(StandardCharsets.UTF_8)
+            val createReceipt = service.onRequest("watch-1", WearDataLayerContract.PATH_TASK_MUTATION, createBytes)
             service.onMessageReceived(
                 fakeMessageEvent(
                     path = WearDataLayerContract.PATH_SYNC_REQUEST,
@@ -183,6 +180,7 @@ class CompanionDataLayerSyncTest {
             )
             customContainer.awaitIdleReceivers()
 
+            assertThat(createReceipt.result).isEqualTo(createBytes)
             assertThat(dmfsTasks.keys).containsExactly("uid-watch-1")
             assertThat(dmfsTasks["uid-watch-1"]?.summary).isEqualTo("Buy Bread")
             val snapAfterCreate = customContainer.fakeWearDataLayerClient.publishedSnapshots.lastOrNull()
@@ -412,7 +410,17 @@ class CompanionDataLayerSyncTest {
             assertThat(remainingAfterExplicit.single().syncState).isEqualTo(SyncState.SYNCED)
             assertThat(container.taskRepository.getPendingOperations()).isEmpty()
 
-            // Local-collection DELETE fallback still resolves matching UID across remote collection
+            val cleanup = WearTaskMutationPayload(
+                operation = MutationOperation.DELETE.name, taskId = "watch-local-id", taskUid = "shared-uid",
+                collectionId = "local", createdAtEpochMs = fixedNow.toEpochMilli(), mutationSeqId = 42L,
+            )
+            assertThat(container.dataLayerSyncHandler.onTaskMutationReceived(
+                WearDataLayerCodec.encodeTaskMutation(cleanup),
+            )).isFalse()
+            assertThat(container.taskRepository.getTask("id-a")?.syncState).isEqualTo(SyncState.SYNCED)
+            assertThat(container.taskRepository.getPendingOperations()).isEmpty()
+
+            // Legacy local-collection DELETE fallback still resolves matching UID across remote collection
             val handledLocal = container.dataLayerSyncHandler.onTaskMutationReceived(
                 WearDataLayerCodec.encodeTaskMutation(
                     WearTaskMutationPayload(

@@ -41,7 +41,7 @@ class FakeWearDataLayerHarness {
         val intent: Intent,
     )
 
-    var deleteReceiver: (suspend (String) -> Boolean)? = null
+    var mutationReceiver: (suspend (String) -> Boolean)? = null
     private val nodes = ConcurrentHashMap<String, WearNode>()
     private val latestDataItems = ConcurrentHashMap<String, ByteArray>()
     private val _sentPayloads = CopyOnWriteArrayList<TransmittedPayload>()
@@ -58,7 +58,7 @@ class FakeWearDataLayerHarness {
     val remoteInstallAttempts: List<RemoteInstallAttempt> get() = _remoteInstallAttempts.toList()
 
     fun reset() {
-        deleteReceiver = null
+        mutationReceiver = null
         nodes.clear()
         latestDataItems.clear()
         _sentPayloads.clear()
@@ -196,12 +196,9 @@ class FakeWearDataLayerHarness {
 
         override suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int {
             val bytes = WearDataLayerCodec.encodeTaskMutation(mutation).toByteArray(StandardCharsets.UTF_8)
-            if (mutation.operation == "DELETE") {
-                if (!nodes.containsKey(nodeId)) return 0
-                _sentPayloads += TransmittedPayload(nodeId, WearDataLayerContract.PATH_TASK_MUTATION, bytes)
-                return if (deleteReceiver?.invoke(bytes.toString(StandardCharsets.UTF_8)) == true) 1 else 0
-            }
-            return if (sendMessage(nodeId, WearDataLayerContract.PATH_TASK_MUTATION, bytes)) 1 else 0
+            if (!nodes.containsKey(nodeId)) return 0
+            _sentPayloads += TransmittedPayload(nodeId, WearDataLayerContract.PATH_TASK_MUTATION, bytes)
+            return if (mutationReceiver?.invoke(bytes.toString(StandardCharsets.UTF_8)) == true) 1 else 0
         }
     }
 }
