@@ -20,8 +20,12 @@ object TaskSnapshotMatcher {
         absoluteRemindersVerified: Boolean = true,
     ): Boolean {
         if (localOrPayload == null) return true
-        fun comparable(reminders: List<TaskReminder>) =
-            if (absoluteRemindersVerified) reminders else reminders.filter { it.triggerAt == null }
+        val davx5 = remoteTask.collectionId.startsWith(ContentResolverDmfsTasksBridge.COLLECTION_PREFIX)
+        fun comparable(task: TodoTask): List<TaskReminder> {
+            val reminders = if (absoluteRemindersVerified) task.reminders else task.reminders.filter { it.triggerAt == null }
+            // The DAVx5 bridge substitutes the task summary for a missing alarm description.
+            return if (davx5) reminders.map { it.copy(description = it.description ?: task.summary) } else reminders
+        }
         return remoteTask.summary == localOrPayload.summary &&
             remoteTask.description == localOrPayload.description &&
             remoteTask.status == localOrPayload.status &&
@@ -38,8 +42,8 @@ object TaskSnapshotMatcher {
             remoteTask.rDates.map { it.truncatedTo(ChronoUnit.SECONDS) } ==
             localOrPayload.rDates.map { it.truncatedTo(ChronoUnit.SECONDS) } &&
             remoteTask.parentUid == localOrPayload.parentUid &&
-            normalizedReminderKeys(comparable(remoteTask.reminders)) ==
-            normalizedReminderKeys(comparable(localOrPayload.reminders))
+            normalizedReminderKeys(comparable(remoteTask)) ==
+            normalizedReminderKeys(comparable(localOrPayload))
     }
 
     private fun Instant?.truncateToSeconds(): Instant? = this?.truncatedTo(ChronoUnit.SECONDS)
