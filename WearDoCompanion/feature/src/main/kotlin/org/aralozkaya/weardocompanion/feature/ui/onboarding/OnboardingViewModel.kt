@@ -236,10 +236,13 @@ class OnboardingViewModel(
                 )
                 settingsRepository.updateSyncConfig { newConfig }
                 if (!newConfig.relayFallbackEnabled) {
+                    val withdrawal = settingsRepository.pendingRelayWithdrawal()
                     val configCleared = wearDataLayerClient.clearSyncConfig()
                     val tasksCleared = wearDataLayerClient.clearTasksSnapshot()
                     if (!configCleared || !tasksCleared) {
                         _uiState.update { it.copy(errorMessage = "Sharing is off. Could not confirm removal of previous watch data.") }
+                    } else if (withdrawal != null) {
+                        settingsRepository.confirmRelayWithdrawal(withdrawal)
                     }
                 }
                 if (newConfig.mode.isCompanionBridgeOnly()) {

@@ -486,10 +486,13 @@ class SyncSetupViewModel(
                         if (newConfig.mode == SyncMode.DIRECT_CALDAV || newConfig.mode == SyncMode.LOCAL_ONLY ||
                             !newConfig.relayFallbackEnabled
                         ) {
+                            val withdrawal = settingsRepository.pendingRelayWithdrawal()
                             val configCleared = wearDataLayerClient.clearSyncConfig()
                             val tasksCleared = wearDataLayerClient.clearTasksSnapshot()
                             if (!configCleared || !tasksCleared) {
                                 pendingError = "Could not confirm removal of previously shared watch data."
+                            } else if (withdrawal != null) {
+                                settingsRepository.confirmRelayWithdrawal(withdrawal)
                             }
                         }
                         if (newConfig.mode == SyncMode.LOCAL_ONLY) {
