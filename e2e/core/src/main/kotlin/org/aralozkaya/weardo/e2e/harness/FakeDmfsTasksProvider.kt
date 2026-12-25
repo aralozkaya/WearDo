@@ -7,6 +7,7 @@ import android.content.UriMatcher
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
+import org.aralozkaya.weardo.shared.sync.DmfsTasksContract
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
 
@@ -275,6 +276,15 @@ class FakeDmfsTasksProvider : ContentProvider() {
         selectionArgs: Array<out String>?,
     ): Boolean {
         if (selection.isNullOrBlank()) return true
+        if (" IN (VALUES " in selection) {
+            val args = requireNotNull(selectionArgs)
+            val name = row[DmfsTasksContract.Properties.DATA1] ?: row[DmfsTasksContract.Properties.DATA0]
+            return row[DmfsTasksContract.Properties.TASK_ID]?.toString() == args[0] &&
+                row[DmfsTasksContract.Properties.MIMETYPE] == args[1] &&
+                args.drop(2).chunked(2).any { (id, value) ->
+                    row[DmfsTasksContract.Properties.ID]?.toString() == id && name == value
+                }
+        }
         val clauses = selection.split(Regex("""\bAND\b""", RegexOption.IGNORE_CASE))
         var argIndex = 0
         for (rawClause in clauses) {

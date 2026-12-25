@@ -178,22 +178,8 @@ class FakeWearDataLayerHarness {
             return WearDataLayerCodec.decodeSyncConfig(bytes.toString(StandardCharsets.UTF_8)).toSyncConfig()
         }
 
-        override suspend fun publishTasksSnapshot(
-            tasks: List<TodoTask>,
-            directories: List<CalDavDirectory>,
-            completeCollectionIds: Set<String>,
-            requestId: String?,
-            fullDavx5Inventory: Boolean,
-        ): Boolean {
-            val payload = WearTasksSnapshotPayload(
-                tasks = tasks,
-                directories = directories,
-                generatedAtEpochMs = System.currentTimeMillis(),
-                completeCollectionIds = completeCollectionIds,
-                requestId = requestId,
-                fullDavx5Inventory = fullDavx5Inventory,
-            )
-            val json = WearDataLayerCodec.encodeTasksSnapshot(payload)
+        override suspend fun publishTasksSnapshot(snapshot: WearTasksSnapshotPayload): Boolean {
+            val json = WearDataLayerCodec.encodeTasksSnapshot(snapshot)
             putDataItem(WearDataLayerContract.PATH_TASKS_SNAPSHOT, json.toByteArray(StandardCharsets.UTF_8))
             return true
         }
