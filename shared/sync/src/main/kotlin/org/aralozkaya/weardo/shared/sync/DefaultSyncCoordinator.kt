@@ -88,7 +88,9 @@ class DefaultSyncCoordinator(
             val config = settingsRepository.getSyncConfig()
             val shouldClear = !enableOutboundRelay || !config.relayFallbackEnabled ||
                 config.mode == SyncMode.LOCAL_ONLY || config.mode == SyncMode.DIRECT_CALDAV
+            val withdrawal = if (enableOutboundRelay && shouldClear) settingsRepository.pendingRelayWithdrawal() else null
             val cleanupFailed = shouldClear && !clearRetainedConfig()
+            if (!cleanupFailed && withdrawal != null) settingsRepository.confirmRelayWithdrawal(withdrawal)
             val result = when (config.mode) {
                 SyncMode.LOCAL_ONLY -> {
                     if (trigger == SyncTrigger.COMPANION_RELAY) bestEffortRelaySnapshotAndConfig(config, null, requestId)
@@ -99,7 +101,7 @@ class DefaultSyncCoordinator(
                 SyncMode.DAVX5_RELAY -> syncDavx5Provider(config, requestId)
                 SyncMode.COMPANION_RELAY -> syncViaCompanionRelay(trigger)
             }
-            if (enableOutboundRelay && cleanupFailed && result is SyncOutcome.Success) {
+            if (withdrawal != null && cleanupFailed && result is SyncOutcome.Success) {
                 SyncOutcome.Failure("Could not remove previously shared watch data. Retry sync.", retryable = true)
             } else result
         } catch (ce: CancellationException) {
@@ -1460,7 +1462,7 @@ class DefaultSyncCoordinator(
     )
 
     private suspend fun clearRetainedConfig(): Boolean {
-        val dataLayer = wearDataLayerClient ?: return true
+        val dataLayer = wearDataLayerClient ?: return false
         suspend fun clear(action: suspend () -> Boolean): Boolean = try {
             action()
         } catch (ce: CancellationException) {
