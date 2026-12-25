@@ -168,7 +168,7 @@ class F12WatchComposeUiTest {
     }
 
     @Test
-    fun t1_f12_03_swipeToRevealCompletesStretchAndDeletesTemp() {
+    fun t1_f12_03_swipeDoesNotMutateTasksAndToggleStillCompletes() {
         runBlocking {
             host.container.settingsRepository.updateAppSettings { it.copy(showCompletedTasks = true) }
             host.container.taskRepository.upsertLocalTask(
@@ -191,39 +191,25 @@ class F12WatchComposeUiTest {
         }
         composeRule.waitForIdle()
 
-        // Reveal and tap Complete on "Stretch" (or full swipe completes primary action)
         composeRule.onNodeWithTag(WearDoWatchTestTags.taskCard("stretch-1")).performTouchInput {
             swipeLeft(startX = right * 0.88f, endX = left + (width * 0.15f), durationMillis = 200)
         }
         composeRule.waitForIdle()
-        if (runBlocking { host.container.taskRepository.getTask("stretch-1")?.status != TaskStatus.COMPLETED }) {
-            val completeActionNodes = composeRule.onAllNodesWithTag(WearDoWatchTestTags.taskSwipeComplete("stretch-1"))
-                .fetchSemanticsNodes()
-            if (completeActionNodes.isNotEmpty()) {
-                composeRule.onNodeWithTag(WearDoWatchTestTags.taskSwipeComplete("stretch-1")).performClick()
-            }
-        }
+        assertThat(runBlocking { host.container.taskRepository.getTask("stretch-1")?.status })
+            .isNotEqualTo(TaskStatus.COMPLETED)
+        composeRule.onNodeWithTag(WearDoWatchTestTags.taskToggle("stretch-1")).performClick()
         composeRule.waitUntil(5_000) {
             runBlocking { host.container.taskRepository.getTask("stretch-1")?.status == TaskStatus.COMPLETED }
         }
 
-        // Reveal and tap Delete on "Temp"
         composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_TASK_LIST)
             .performScrollToNode(hasTestTag(WearDoWatchTestTags.taskCard("temp-1")))
         composeRule.waitForIdle()
         composeRule.onNodeWithTag(WearDoWatchTestTags.taskCard("temp-1")).performTouchInput {
             swipeLeft(startX = right * 0.85f, endX = left + (width * 0.42f), durationMillis = 400)
         }
-        composeRule.waitUntil(5_000) {
-            composeRule.onAllNodesWithTag(WearDoWatchTestTags.taskSwipeDelete("temp-1")).fetchSemanticsNodes().isNotEmpty()
-        }
-        composeRule.onNodeWithTag(WearDoWatchTestTags.taskSwipeDelete("temp-1")).performClick()
-        composeRule.waitUntil(5_000) {
-            runBlocking { host.container.taskRepository.getTask("temp-1") == null }
-        }
-        assertThat(runBlocking { host.container.taskRepository.getTask("stretch-1")?.status })
-            .isEqualTo(TaskStatus.COMPLETED)
-        assertThat(runBlocking { host.container.taskRepository.getTask("temp-1") }).isNull()
+        composeRule.waitForIdle()
+        assertThat(runBlocking { host.container.taskRepository.getTask("temp-1") }).isNotNull()
     }
 
     @Test
@@ -656,7 +642,6 @@ class F12WatchComposeUiTest {
                     uiState = WatchTaskListUiState(isLoading = true, needsCompanionSetup = false),
                     onOpenFilter = {},
                     onToggleComplete = {},
-                    onDeleteTask = {},
                     onTaskClick = {},
                     onAddClick = {},
                     onSyncNow = {},
@@ -699,7 +684,6 @@ class F12WatchComposeUiTest {
                     uiState = state,
                     onOpenFilter = {},
                     onToggleComplete = {},
-                    onDeleteTask = {},
                     onTaskClick = {},
                     onAddClick = {},
                     onSyncNow = {},

@@ -16,7 +16,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.staticCompositionLocalOf
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
@@ -35,69 +34,13 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
     else -> null
 }
 
-private val ExpressiveLightColors: ColorScheme = lightColorScheme(
-    primary = Color(0xFF3F5AA9),
-    onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = Color(0xFFDCE1FF),
-    onPrimaryContainer = Color(0xFF00164E),
-    secondary = Color(0xFF575E71),
-    onSecondary = Color(0xFFFFFFFF),
-    secondaryContainer = Color(0xFFDCE2F9),
-    onSecondaryContainer = Color(0xFF141B2C),
-    tertiary = Color(0xFF006A60),
-    onTertiary = Color(0xFFFFFFFF),
-    tertiaryContainer = Color(0xFF9EF2E4),
-    onTertiaryContainer = Color(0xFF00201C),
-    error = Color(0xFFBA1A1A),
-    onError = Color(0xFFFFFFFF),
-    errorContainer = Color(0xFFFFDAD6),
-    onErrorContainer = Color(0xFF410002),
-    background = Color(0xFFFAF8FF),
-    onBackground = Color(0xFF1A1B21),
-    surface = Color(0xFFFAF8FF),
-    onSurface = Color(0xFF1A1B21),
-    surfaceVariant = Color(0xFFE2E1EC),
-    onSurfaceVariant = Color(0xFF45464F),
-    surfaceContainerLowest = Color(0xFFFFFFFF),
-    surfaceContainerLow = Color(0xFFF4F3FA),
-    surfaceContainer = Color(0xFFEEEDF4),
-    surfaceContainerHigh = Color(0xFFE8E7EF),
-    surfaceContainerHighest = Color(0xFFE2E1E9),
-    outline = Color(0xFF767680),
-    outlineVariant = Color(0xFFC6C5D0),
-)
-
-private val ExpressiveDarkColors: ColorScheme = darkColorScheme(
-    primary = Color(0xFFB5C4FF),
-    onPrimary = Color(0xFF042978),
-    primaryContainer = Color(0xFF254190),
-    onPrimaryContainer = Color(0xFFDCE1FF),
-    secondary = Color(0xFFC0C6DC),
-    onSecondary = Color(0xFF293042),
-    secondaryContainer = Color(0xFF404659),
-    onSecondaryContainer = Color(0xFFDCE2F9),
-    tertiary = Color(0xFF82D5C8),
-    onTertiary = Color(0xFF003731),
-    tertiaryContainer = Color(0xFF005048),
-    onTertiaryContainer = Color(0xFF9EF2E4),
-    error = Color(0xFFFFB4AB),
-    onError = Color(0xFF690005),
-    errorContainer = Color(0xFF93000A),
-    onErrorContainer = Color(0xFFFFDAD6),
-    background = Color(0xFF121318),
-    onBackground = Color(0xFFE3E1E9),
-    surface = Color(0xFF121318),
-    onSurface = Color(0xFFE3E1E9),
-    surfaceVariant = Color(0xFF45464F),
-    onSurfaceVariant = Color(0xFFC5C6D0),
-    surfaceContainerLowest = Color(0xFF0D0E13),
-    surfaceContainerLow = Color(0xFF1A1B21),
-    surfaceContainer = Color(0xFF1E1F25),
-    surfaceContainerHigh = Color(0xFF292A2F),
-    surfaceContainerHighest = Color(0xFF33343A),
-    outline = Color(0xFF8F909A),
-    outlineVariant = Color(0xFF45464F),
-)
+internal fun phoneColorScheme(context: Context, darkTheme: Boolean, dynamic: Boolean): ColorScheme =
+    when {
+        dynamic && darkTheme -> dynamicDarkColorScheme(context)
+        dynamic -> dynamicLightColorScheme(context)
+        darkTheme -> darkColorScheme()
+        else -> lightColorScheme()
+    }
 
 private val WearDoTypography = Typography(
     displaySmall = TextStyle(
@@ -179,11 +122,7 @@ fun WearDoTheme(
         ThemeMode.DARK -> true
     }
     val context = LocalContext.current
-    val colorScheme = if (useDynamicColor) {
-        if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-    } else {
-        if (darkTheme) ExpressiveDarkColors else ExpressiveLightColors
-    }
+    val colorScheme = phoneColorScheme(context, darkTheme, useDynamicColor)
 
     val view = LocalView.current
     if (!view.isInEditMode) {

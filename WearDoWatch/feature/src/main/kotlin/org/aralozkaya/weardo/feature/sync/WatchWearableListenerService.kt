@@ -15,6 +15,11 @@ import org.aralozkaya.weardo.shared.sync.WearDataLayerContract
 import java.nio.charset.StandardCharsets
 
 class WatchWearableListenerService : WearableListenerService() {
+    override fun onRequest(nodeId: String, path: String, request: ByteArray): com.google.android.gms.tasks.Task<ByteArray> =
+        com.google.android.gms.tasks.Tasks.forResult(
+            if (path == WearDataLayerContract.PATH_WATCH_PING && request.size == 16) request else byteArrayOf(),
+        )
+
     private val queueLock = Any()
     private var lastJob: Job? = null
 

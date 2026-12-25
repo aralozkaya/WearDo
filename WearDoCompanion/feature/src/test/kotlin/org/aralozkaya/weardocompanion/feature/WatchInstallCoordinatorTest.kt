@@ -32,7 +32,23 @@ import org.robolectric.annotation.Config
 class WatchInstallCoordinatorTest {
 
     @Test
-    fun watchMissingCapability_triggersPlayStorePromptOnceAutomatically_andExposesSilentInstallNotice() {
+    fun installedWatchRespondingWithoutStaticCapabilityNeverOpensStore() = runBlocking {
+        val client = object : WatchInstallClient {
+            override suspend fun getConnectedWatchNodes() = listOf(WatchNode("one", "Watch", true))
+            override suspend fun getNodesWithCapability(capability: String) = emptySet<String>()
+            override suspend fun respondsToPing(nodeId: String) = nodeId == "one"
+            override suspend fun launchWatchPlayStore(nodeId: String, packageName: String) =
+                error("Store should stay closed")
+        }
+        val coordinator = WatchInstallCoordinator(client, Dispatchers.Unconfined)
+        for (manual in listOf(false, true)) {
+            assertThat(coordinator.checkAndPromptIfNeeded(forcePrompt = manual))
+                .isEqualTo(WatchInstallState.AlreadyInstalled(listOf("Watch")))
+        }
+    }
+
+    @Test
+    fun missingCapabilityRequiresExplicitUserAction() {
         val testDispatcher = UnconfinedTestDispatcher()
         runTest(testDispatcher) {
             val client = FakeWatchInstallClient().apply {
@@ -42,19 +58,13 @@ class WatchInstallCoordinatorTest {
             val coordinator = WatchInstallCoordinator(client, testDispatcher)
 
             val first = coordinator.checkAndPromptIfNeeded(forcePrompt = false)
-            assertThat(first).isInstanceOf(WatchInstallState.PromptTriggered::class.java)
-            val triggered = first as WatchInstallState.PromptTriggered
-            assertThat(triggered.targetNodes.map { it.id }).containsExactly("node-1")
-            assertThat(triggered.restrictionNotice).contains("prohibits silent background APK installation")
-            assertThat(client.launchedPackages).containsExactly("node-1" to "org.aralozkaya.weardo")
-
-            // Second automatic launch check does not spam the watch
+            assertThat(first).isEqualTo(WatchInstallState.Idle)
             coordinator.checkAndPromptIfNeeded(forcePrompt = false)
-            assertThat(client.launchedPackages).hasSize(1)
+            assertThat(client.launchedPackages).isEmpty()
 
             // Explicit user forcePrompt re-triggers
             coordinator.checkAndPromptIfNeeded(forcePrompt = true)
-            assertThat(client.launchedPackages).hasSize(2)
+            assertThat(client.launchedPackages).containsExactly("node-1" to "org.aralozkaya.weardo")
         }
     }
 
@@ -85,7 +95,7 @@ class WatchInstallCoordinatorTest {
             }
             val coordinator = WatchInstallCoordinator(client, testDispatcher)
 
-            val state = coordinator.checkAndPromptIfNeeded(forcePrompt = false)
+            val state = coordinator.checkAndPromptIfNeeded(forcePrompt = true)
             assertThat(state).isInstanceOf(WatchInstallState.PromptFailed::class.java)
             val failed = state as WatchInstallState.PromptFailed
             assertThat(failed.errorMessage).contains("Play Store unavailable")
@@ -118,7 +128,7 @@ class WatchInstallCoordinatorTest {
                 }
             }
             val partialCoord = WatchInstallCoordinator(partialClient, testDispatcher)
-            val partialState = partialCoord.checkAndPromptIfNeeded(forcePrompt = false)
+            val partialState = partialCoord.checkAndPromptIfNeeded(forcePrompt = true)
             assertThat(partialState).isInstanceOf(WatchInstallState.PromptFailed::class.java)
             val failed = partialState as WatchInstallState.PromptFailed
             assertThat(failed.targetNodes).containsExactly(w2)
@@ -135,7 +145,7 @@ class WatchInstallCoordinatorTest {
                 connectedNodes = listOf(w1)
             }
             val okCoord = WatchInstallCoordinator(okClient, testDispatcher)
-            assertThat(okCoord.checkAndPromptIfNeeded(forcePrompt = false))
+            assertThat(okCoord.checkAndPromptIfNeeded(forcePrompt = true))
                 .isInstanceOf(WatchInstallState.PromptTriggered::class.java)
             okCoord.dismissPrompt()
             assertThat(okCoord.checkAndPromptIfNeeded(forcePrompt = false)).isEqualTo(WatchInstallState.Idle)
@@ -146,7 +156,7 @@ class WatchInstallCoordinatorTest {
     }
 
     @Test
-    fun concurrentAutoChecks_launchPlayStoreOnlyOncePerNode() = runBlocking {
+    fun concurrentAutoChecksNeverLaunchPlayStore() = runBlocking {
         val launchCount = AtomicInteger(0)
         val slowClient = object : WatchInstallClient {
             override suspend fun getConnectedWatchNodes(): List<WatchNode> =
@@ -165,8 +175,8 @@ class WatchInstallCoordinatorTest {
         val second = async(Dispatchers.IO) { coordinator.checkAndPromptIfNeeded(forcePrompt = false) }
         val results = awaitAll(first, second)
 
-        assertThat(launchCount.get()).isEqualTo(1)
-        assertThat(results.all { it is WatchInstallState.PromptTriggered }).isTrue()
+        assertThat(launchCount.get()).isEqualTo(0)
+        assertThat(results.all { it == WatchInstallState.Idle }).isTrue()
     }
 
     @Test
@@ -197,7 +207,7 @@ class WatchInstallCoordinatorTest {
     }
 
     @Test
-    fun dismissDuringInFlightAutoCheck_keepsIdle_andAlreadyInstalledPrunesAutoPromptCache() = runBlocking {
+    fun dismissDuringExplicitPromptAndLaterCapabilityLossStaySilent() = runBlocking {
         val launchEntered = CompletableDeferred<Unit>()
         val allowLaunchComplete = CompletableDeferred<Unit>()
         var installed = emptySet<String>()
@@ -217,7 +227,7 @@ class WatchInstallCoordinatorTest {
         }
         val coordinator = WatchInstallCoordinator(client, Dispatchers.IO)
 
-        val job = async(Dispatchers.IO) { coordinator.checkAndPromptIfNeeded(forcePrompt = false) }
+        val job = async(Dispatchers.IO) { coordinator.checkAndPromptIfNeeded(forcePrompt = true) }
         launchEntered.await()
         coordinator.dismissPrompt()
         allowLaunchComplete.complete(Unit)
@@ -226,15 +236,14 @@ class WatchInstallCoordinatorTest {
         assertThat(outcome).isEqualTo(WatchInstallState.Idle)
         assertThat(coordinator.state.value).isEqualTo(WatchInstallState.Idle)
 
-        // When watch reports installed, autoPromptedNodeIds is pruned so a later uninstall re-prompts automatically
         installed = setOf("node-1")
         assertThat(coordinator.checkAndPromptIfNeeded(forcePrompt = false))
             .isEqualTo(WatchInstallState.AlreadyInstalled(listOf("Pixel Watch")))
 
         installed = emptySet()
         val reprompt = coordinator.checkAndPromptIfNeeded(forcePrompt = false)
-        assertThat(reprompt).isInstanceOf(WatchInstallState.PromptTriggered::class.java)
-        assertThat(launchCount.get()).isEqualTo(2)
+        assertThat(reprompt).isEqualTo(WatchInstallState.Idle)
+        assertThat(launchCount.get()).isEqualTo(1)
     }
 
     @Test
@@ -257,7 +266,7 @@ class WatchInstallCoordinatorTest {
 
         val coordinator = WatchInstallCoordinator(client, Dispatchers.IO)
 
-        val first = coordinator.checkAndPromptIfNeeded(forcePrompt = false)
+        val first = coordinator.checkAndPromptIfNeeded(forcePrompt = true)
         assertThat(first).isInstanceOf(WatchInstallState.Unavailable::class.java)
         assertThat(coordinator.state.value).isEqualTo(first)
         assertThat(coordinator.state.value).isNotEqualTo(WatchInstallState.Checking)

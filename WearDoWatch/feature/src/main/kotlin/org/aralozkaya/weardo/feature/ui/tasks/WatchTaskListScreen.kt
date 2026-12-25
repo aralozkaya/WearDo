@@ -2,6 +2,10 @@ package org.aralozkaya.weardo.feature.ui.tasks
 
 import org.aralozkaya.weardo.feature.ui.WatchIcons
 
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitHorizontalTouchSlopOrCancellation
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,10 +21,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -44,16 +44,12 @@ import androidx.wear.compose.material3.Icon
 import androidx.wear.compose.material3.IconButton
 import androidx.wear.compose.material3.MaterialTheme
 import androidx.wear.compose.material3.OutlinedButton
-import androidx.wear.compose.material3.RevealState
-import androidx.wear.compose.material3.RevealValue
 import androidx.wear.compose.material3.ScreenScaffold
 import androidx.wear.compose.material3.ScrollIndicator
 import androidx.wear.compose.material3.SurfaceTransformation
-import androidx.wear.compose.material3.SwipeToReveal
 import androidx.wear.compose.material3.Text
 import androidx.wear.compose.material3.lazy.rememberTransformationSpec
 import androidx.wear.compose.material3.lazy.transformedHeight
-import androidx.wear.compose.material3.rememberRevealState
 import org.aralozkaya.weardo.feature.ui.WearDoWatchTestTags
 import org.aralozkaya.weardo.feature.ui.components.WearPullToRefreshBox
 import org.aralozkaya.weardo.feature.ui.components.rememberWatchListContentPadding
@@ -65,7 +61,6 @@ fun WatchTaskListScreen(
     uiState: WatchTaskListUiState,
     onOpenFilter: () -> Unit,
     onToggleComplete: (String) -> Unit,
-    onDeleteTask: (String) -> Unit,
     onTaskClick: (String) -> Unit,
     onAddClick: () -> Unit,
     onSyncNow: () -> Unit,
@@ -76,21 +71,6 @@ fun WatchTaskListScreen(
     val listState = rememberTransformingLazyColumnState()
     val transformationSpec = rememberTransformationSpec()
     val haptics = LocalHapticFeedback.current
-    val revealStates = remember { mutableMapOf<String, RevealState>() }
-
-    LaunchedEffect(listState) {
-        snapshotFlow { listState.isScrollInProgress }
-            .collect { scrolling ->
-                if (scrolling) {
-                    revealStates.values.forEach { state ->
-                        if (state.currentValue != RevealValue.Covered) {
-                            state.animateTo(RevealValue.Covered)
-                        }
-                    }
-                }
-            }
-    }
-
     ScreenScaffold(
         scrollState = listState,
         modifier = modifier
@@ -141,7 +121,7 @@ fun WatchTaskListScreen(
                             },
                             label = {
                                 Text(
-                                    text = "Filter: ${watchQuickFilterLabel(uiState.quickFilter)}",
+                                    text = "Sort & Filter",
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
@@ -235,71 +215,19 @@ fun WatchTaskListScreen(
                         key = { it.id },
                         contentType = { "task_card" },
                     ) { row ->
-                        val isDone = row.isDone
-                        val revealState = rememberRevealState()
-                        revealStates[row.id] = revealState
-                        DisposableEffect(row.id) {
-                            onDispose { revealStates.remove(row.id) }
-                        }
-
-                        SwipeToReveal(
-                            primaryAction = {
-                                PrimaryActionButton(
-                                    onClick = {
-                                        if (uiState.hapticsEnabled) {
-                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        }
-                                        onToggleComplete(row.id)
-                                    },
-                                    icon = {
-                                        Icon(
-                                            imageVector = WatchIcons.Check,
-                                            contentDescription = if (isDone) "Reopen" else "Complete",
-                                        )
-                                    },
-                                    text = {
-                                        Text(if (isDone) "Reopen" else "Complete")
-                                    },
-                                    modifier = Modifier.testTag(WearDoWatchTestTags.taskSwipeComplete(row.id)),
-                                )
-                            },
-                            secondaryAction = {
-                                SecondaryActionButton(
-                                    onClick = { onDeleteTask(row.id) },
-                                    icon = {
-                                        Icon(
-                                            imageVector = WatchIcons.Delete,
-                                            contentDescription = "Delete",
-                                        )
-                                    },
-                                    modifier = Modifier.testTag(WearDoWatchTestTags.taskSwipeDelete(row.id)),
-                                )
-                            },
-                            onSwipePrimaryAction = {
+                        WatchTaskCard(
+                            modifier = Modifier.transformedHeight(this, transformationSpec),
+                            row = row,
+                            compact = uiState.compactWatchCards,
+                            transformation = SurfaceTransformation(transformationSpec),
+                            onToggleComplete = {
                                 if (uiState.hapticsEnabled) {
                                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                                 }
                                 onToggleComplete(row.id)
                             },
-                            revealState = revealState,
-                            hasPartiallyRevealedState = true,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .transformedHeight(this, transformationSpec),
-                        ) {
-                            WatchTaskCard(
-                                row = row,
-                                compact = uiState.compactWatchCards,
-                                transformation = SurfaceTransformation(transformationSpec),
-                                onToggleComplete = {
-                                    if (uiState.hapticsEnabled) {
-                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    }
-                                    onToggleComplete(row.id)
-                                },
-                                onClick = { onTaskClick(row.id) },
-                            )
-                        }
+                            onClick = { onTaskClick(row.id) },
+                        )
                     }
                 }
                 item(key = "settings_spacer", contentType = "spacer") {
@@ -396,6 +324,7 @@ private fun WatchTaskCard(
     row: WatchTaskRowUi,
     compact: Boolean,
     transformation: SurfaceTransformation,
+    modifier: Modifier,
     onToggleComplete: () -> Unit,
     onClick: () -> Unit,
 ) {
@@ -416,9 +345,16 @@ private fun WatchTaskCard(
         transformation = transformation,
         colors = CardDefaults.cardColors(containerColor = containerColor),
         contentPadding = PaddingValues(start = 4.dp, end = 14.dp, top = 4.dp, bottom = 4.dp),
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .heightIn(min = 52.dp)
+            // A horizontal drag inside the card must not turn into a tap on release.
+            .pointerInput(Unit) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    awaitHorizontalTouchSlopOrCancellation(down.id) { change, _ -> change.consume() }
+                }
+            }
             .testTag(WearDoWatchTestTags.taskCard(row.id)),
     ) {
         Row(

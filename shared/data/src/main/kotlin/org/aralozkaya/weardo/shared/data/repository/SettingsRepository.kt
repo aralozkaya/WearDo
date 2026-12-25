@@ -139,6 +139,8 @@ class DataStoreSettingsRepository(
         val themeMode = stringPreferencesKey("app_theme_mode")
         val useDynamicColor = booleanPreferencesKey("app_use_dynamic_color")
         val showCompletedTasks = booleanPreferencesKey("app_show_completed_tasks")
+        val listFilter = stringPreferencesKey("app_list_filter")
+        val listCategory = stringPreferencesKey("app_list_category")
         val sortOrder = stringPreferencesKey("app_sort_order")
         val defaultPriority = intPreferencesKey("app_default_priority")
         val defaultReminderMinutes = intPreferencesKey("app_default_reminder_minutes")
@@ -298,6 +300,8 @@ class DataStoreSettingsRepository(
                         this[Keys.useDynamicColor] = updated.useDynamicColor
                         this[Keys.showCompletedTasks] = updated.showCompletedTasks
                         this[Keys.sortOrder] = updated.sortOrder.name
+                        updated.listFilter?.let { this[Keys.listFilter] = it.name } ?: remove(Keys.listFilter)
+                        updated.listCategory?.let { this[Keys.listCategory] = it } ?: remove(Keys.listCategory)
                         this[Keys.defaultPriority] = TaskValidation.clampPriority(updated.defaultPriority)
                         this[Keys.defaultReminderMinutes] = updated.defaultReminderMinutes.coerceAtLeast(0)
                         this[Keys.compactWatchCards] = updated.compactWatchCards
@@ -366,6 +370,8 @@ class DataStoreSettingsRepository(
             ?: ThemeMode.SYSTEM,
         useDynamicColor = prefs[Keys.useDynamicColor] ?: true,
         showCompletedTasks = prefs[Keys.showCompletedTasks] ?: true,
+        listFilter = prefs[Keys.listFilter]?.let { runCatching { WidgetTaskFilter.valueOf(it) }.getOrNull() },
+        listCategory = prefs[Keys.listCategory],
         sortOrder = prefs[Keys.sortOrder]?.let { runCatching { TaskSortOrder.valueOf(it) }.getOrNull() }
             ?: TaskSortOrder.DUE_DATE,
         defaultPriority = TaskValidation.clampPriority(prefs[Keys.defaultPriority] ?: 0),

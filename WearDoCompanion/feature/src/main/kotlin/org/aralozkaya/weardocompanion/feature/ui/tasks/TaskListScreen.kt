@@ -3,6 +3,9 @@ package org.aralozkaya.weardocompanion.feature.ui.tasks
 import org.aralozkaya.weardocompanion.feature.ui.CompanionIcons
 
 import android.content.Intent
+import androidx.activity.compose.BackHandler
+import androidx.compose.material3.AlertDialog
+import org.aralozkaya.weardo.shared.data.repository.TaskAction
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -243,6 +246,50 @@ fun TaskListScreen(
     }
 
     val isCompanionMode = uiState.syncMode.isCompanionBridgeOnly()
+    val busy by viewModel.activeAction.collectAsStateWithLifecycle()
+    var selection by remember(isCompanionMode) { mutableStateOf(emptySet<String>()) }
+    var deleteIds by remember(isCompanionMode) { mutableStateOf(emptySet<String>()) }
+    val visibleIds = remember(uiState.visibleTasks) { uiState.visibleTasks.mapTo(mutableSetOf()) { it.id } }
+    val selected = selection.intersect(visibleIds)
+    val selecting = selected.isNotEmpty()
+    LaunchedEffect(visibleIds) { selection = selection.intersect(visibleIds) }
+    BackHandler(enabled = selecting) { if (busy == null) selection = emptySet() }
+    fun applySelection(ids: Set<String>, action: TaskAction) {
+        val job = viewModel.applyAction(ids, action) ?: return
+        scope.launch {
+            job.join()
+            selection = emptySet()
+            deleteIds = emptySet()
+        }
+    }
+    fun toggleSelection(id: String) {
+        if (busy != null) return
+        selection = if (id in selected) selected - id else selected + id
+    }
+    if (deleteIds.isNotEmpty()) {
+        AlertDialog(
+            onDismissRequest = { if (busy == null) deleteIds = emptySet() },
+            title = { Text(if (deleteIds.size == 1) "Delete task?" else "Delete ${deleteIds.size} tasks?") },
+            text = { Text("This action cannot be undone.") },
+            modifier = Modifier.testTag("task_delete_confirmation"),
+            confirmButton = {
+                TextButton(
+                    enabled = busy == null,
+                    modifier = Modifier.testTag("confirm_task_delete"),
+                    onClick = { applySelection(deleteIds, TaskAction.DELETE) },
+                ) {
+                    if (busy == TaskAction.DELETE) {
+                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                    } else Text("Delete", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = busy == null, onClick = { deleteIds = emptySet() }, modifier = Modifier.testTag("cancel_task_delete")) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
     val context = LocalContext.current
     val dmfsPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
@@ -288,7 +335,15 @@ fun TaskListScreen(
             }
         },
         topBar = {
-            MediumFlexibleTopAppBar(
+            if (selecting) {
+                TaskSelectionBar(selected.size, busy, clear = { selection = emptySet() },
+                    selectAll = { selection = visibleIds },
+                    apply = { action ->
+                        if (action == TaskAction.DELETE) deleteIds = selected
+                        else applySelection(selected, action)
+                    },
+                )
+            } else MediumFlexibleTopAppBar(
                 title = { Text(if (isCompanionMode) "WearDo Companion" else "WearDo") },
                 subtitle = { Text(syncSubtitle) },
                 scrollBehavior = scrollBehavior,
@@ -309,7 +364,7 @@ fun TaskListScreen(
             )
         },
         floatingActionButton = {
-            if (!isCompanionMode) {
+            if (!isCompanionMode && !selecting) {
                 val fabSharedModifier = if (sharedTransitionScope != null && animatedVisibilityScope != null) {
                     with(sharedTransitionScope) {
                         Modifier.sharedBounds(
@@ -744,6 +799,10 @@ fun TaskListScreen(
                     items(uiState.visibleTasks, key = { it.id }) { task ->
                         TaskCardItem(
                             task = task,
+                            selected = task.id in selected,
+                            selecting = selecting,
+                            onSelect = { toggleSelection(task.id) },
+                            onDelete = { deleteIds = setOf(task.id) },
                             subtaskCount = uiState.subtaskCountsByParentUid[task.uid] ?: 0,
                             onToggleComplete = {
                                 if (uiState.hapticsEnabled) {
@@ -829,6 +888,13 @@ fun TaskListScreen(
                 items(uiState.visibleTasks, key = { "search_${it.id}" }) { task ->
                     TaskCardItem(
                         task = task,
+                        selected = task.id in selected,
+                        selecting = selecting,
+                        onSelect = {
+                            toggleSelection(task.id)
+                            scope.launch { searchBarState.animateToCollapsed() }
+                        },
+                        onDelete = { deleteIds = setOf(task.id) },
                         subtaskCount = uiState.subtaskCountsByParentUid[task.uid] ?: 0,
                         onToggleComplete = {
                             if (uiState.hapticsEnabled) {
@@ -859,6 +925,10 @@ fun TaskListScreen(
 @Composable
 private fun TaskCardItem(
     task: TodoTask,
+    selected: Boolean,
+    selecting: Boolean,
+    onSelect: () -> Unit,
+    onDelete: () -> Unit,
     subtaskCount: Int,
     onToggleComplete: () -> Unit,
     onClick: () -> Unit,
@@ -874,7 +944,9 @@ private fun TaskCardItem(
     val priorityTier = TaskPriority.fromNumeric(task.priority)
     val isOverdue = DateTimeUtils.isOverdue(task)
     val containerColor by animateColorAsState(
-        targetValue = if (isDone) {
+        targetValue = if (selected) {
+            MaterialTheme.colorScheme.secondaryContainer
+        } else if (isDone) {
             MaterialTheme.colorScheme.surfaceContainerLow
         } else {
             MaterialTheme.colorScheme.surfaceContainerHigh
@@ -882,7 +954,9 @@ private fun TaskCardItem(
         label = "taskCardContainerColor",
     )
     val titleColor by animateColorAsState(
-        targetValue = if (isDone) {
+        targetValue = if (selected) {
+            MaterialTheme.colorScheme.onSecondaryContainer
+        } else if (isDone) {
             MaterialTheme.colorScheme.onSurfaceVariant
         } else {
             MaterialTheme.colorScheme.onSurface
@@ -907,194 +981,196 @@ private fun TaskCardItem(
         Modifier
     }
 
-    Card(
-        onClick = onClick,
-        shape = MaterialTheme.shapes.large,
-        colors = CardDefaults.cardColors(containerColor = containerColor),
-        modifier = modifier
-            .then(cardSharedModifier)
-            .fillMaxWidth()
-            .animateContentSize()
-            .testTag(WearDoTestTags.taskItem(task.id)),
-    ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+    SwipeTask(task, !selecting, modifier, onToggleComplete, onDelete) {
+        Card(
+            onClick = if (selecting) onSelect else onClick,
+            shape = MaterialTheme.shapes.large,
+            colors = CardDefaults.cardColors(containerColor = containerColor),
+            modifier = Modifier.selectOnHold(onSelect)
+                .then(cardSharedModifier)
+                .fillMaxWidth()
+                .animateContentSize()
+                .testTag(WearDoTestTags.taskItem(task.id)),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Checkbox(
-                    checked = isDone,
-                    onCheckedChange = { onToggleComplete() },
-                    modifier = Modifier.testTag(WearDoTestTags.taskCheckbox(task.id)),
-                )
-
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = task.summary,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = titleColor,
-                        textDecoration = if (isDone) TextDecoration.LineThrough else TextDecoration.None,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.testTag(WearDoTestTags.taskTitle(task.id)),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Checkbox(
+                        checked = if (selecting) selected else isDone,
+                        onCheckedChange = { if (selecting) onSelect() else onToggleComplete() },
+                        modifier = Modifier.testTag(WearDoTestTags.taskCheckbox(task.id)),
                     )
-                    if (!task.description.isNullOrBlank()) {
+
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = task.description!!,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            text = task.summary,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = titleColor,
+                            textDecoration = if (isDone) TextDecoration.LineThrough else TextDecoration.None,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag(WearDoTestTags.taskTitle(task.id)),
                         )
+                        if (!task.description.isNullOrBlank()) {
+                            Text(
+                                text = task.description!!,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
-                }
 
-                if (priorityTier == TaskPriority.HIGH) {
-                    Box(
-                        modifier = Modifier
-                            .size(30.dp)
-                            .clip(MaterialShapes.SoftBurst.toShape())
-                            .background(MaterialTheme.colorScheme.errorContainer),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = "P${task.priority}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                        )
-                    }
-                } else if (priorityTier != TaskPriority.UNDEFINED) {
-                    Badge(containerColor = MaterialTheme.colorScheme.secondaryContainer) {
-                        Text("P${task.priority}")
-                    }
-                }
-
-                if (progress > 0 && !isDone) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.testTag(WearDoTestTags.taskProgress(task.id)),
-                    ) {
-                        CircularWavyProgressIndicator(
-                            progress = { progress / 100f },
-                            modifier = Modifier.size(26.dp),
-                        )
-                        Text(
-                            text = "$progress%",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                if (task.due != null) {
-                    Text(
-                        text = "Due ${DateTimeUtils.formatDisplayDateTime(task.due!!)}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (isOverdue) {
-                            MaterialTheme.colorScheme.error
-                        } else {
-                            MaterialTheme.colorScheme.primary
-                        },
-                    )
-                }
-                if (!task.recurrenceRule.isNullOrBlank()) {
-                    Icon(
-                        CompanionIcons.Repeat,
-                        contentDescription = "Recurring",
-                        modifier = Modifier.size(16.dp),
-                        tint = MaterialTheme.colorScheme.tertiary,
-                    )
-                }
-                if (task.reminders.isNotEmpty()) {
-                    Icon(
-                        CompanionIcons.Notifications,
-                        contentDescription = "Has reminders",
-                        modifier = Modifier.size(16.dp),
-                        tint = MaterialTheme.colorScheme.secondary,
-                    )
-                    Text(
-                        text = "${task.reminders.size}",
-                        style = MaterialTheme.typography.labelSmall,
-                    )
-                }
-                if (subtaskCount > 0) {
-                    Icon(
-                        CompanionIcons.SubdirectoryArrowRight,
-                        contentDescription = "Subtasks",
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Text(
-                        text = "$subtaskCount subtask(s)",
-                        style = MaterialTheme.typography.labelSmall,
-                    )
-                }
-            }
-
-            if (task.categories.isNotEmpty()) {
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    task.categories.forEach { category ->
-                        Surface(
-                            shape = MaterialShapes.Pill.toShape(),
-                            color = MaterialTheme.colorScheme.secondaryContainer,
+                    if (priorityTier == TaskPriority.HIGH) {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(MaterialShapes.SoftBurst.toShape())
+                                .background(MaterialTheme.colorScheme.errorContainer),
+                            contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = category,
+                                text = "P${task.priority}",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                        }
+                    } else if (priorityTier != TaskPriority.UNDEFINED) {
+                        Badge(containerColor = MaterialTheme.colorScheme.secondaryContainer) {
+                            Text("P${task.priority}")
+                        }
+                    }
+
+                    if (progress > 0 && !isDone) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.testTag(WearDoTestTags.taskProgress(task.id)),
+                        ) {
+                            CircularWavyProgressIndicator(
+                                progress = { progress / 100f },
+                                modifier = Modifier.size(26.dp),
+                            )
+                            Text(
+                                text = "$progress%",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                     }
                 }
-            }
 
-            if (task.syncState == SyncState.CONFLICT) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag(WearDoTestTags.taskConflictBadge(task.id)),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    AssistChip(
-                        onClick = onRetryConflict,
-                        leadingIcon = {
-                            Icon(
-                                CompanionIcons.Warning,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.error,
-                            )
-                        },
-                        label = { Text("Sync conflict (HTTP 412)") },
-                    )
+                    if (task.due != null) {
+                        Text(
+                            text = "Due ${DateTimeUtils.formatDisplayDateTime(task.due!!)}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (isOverdue) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.primary
+                            },
+                        )
+                    }
+                    if (!task.recurrenceRule.isNullOrBlank()) {
+                        Icon(
+                            CompanionIcons.Repeat,
+                            contentDescription = "Recurring",
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.tertiary,
+                        )
+                    }
+                    if (task.reminders.isNotEmpty()) {
+                        Icon(
+                            CompanionIcons.Notifications,
+                            contentDescription = "Has reminders",
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.secondary,
+                        )
+                        Text(
+                            text = "${task.reminders.size}",
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                    if (subtaskCount > 0) {
+                        Icon(
+                            CompanionIcons.SubdirectoryArrowRight,
+                            contentDescription = "Subtasks",
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = "$subtaskCount subtask(s)",
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                }
+
+                if (task.categories.isNotEmpty()) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        TextButton(
-                            onClick = onRetryConflict,
-                            modifier = Modifier.testTag("conflict_keep_local_${task.id}"),
-                        ) {
-                            Text("Keep Local & Retry")
+                        task.categories.forEach { category ->
+                            Surface(
+                                shape = MaterialShapes.Pill.toShape(),
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                            ) {
+                                Text(
+                                    text = category,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                )
+                            }
                         }
-                        TextButton(
-                            onClick = onAcceptServerConflict,
-                            modifier = Modifier.testTag("conflict_accept_server_${task.id}"),
+                    }
+                }
+
+                if (!selecting && task.syncState == SyncState.CONFLICT) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag(WearDoTestTags.taskConflictBadge(task.id)),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        AssistChip(
+                            onClick = onRetryConflict,
+                            leadingIcon = {
+                                Icon(
+                                    CompanionIcons.Warning,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error,
+                                )
+                            },
+                            label = { Text("Sync conflict (HTTP 412)") },
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Text("Accept Server")
+                            TextButton(
+                                onClick = onRetryConflict,
+                                modifier = Modifier.testTag("conflict_keep_local_${task.id}"),
+                            ) {
+                                Text("Keep Local & Retry")
+                            }
+                            TextButton(
+                                onClick = onAcceptServerConflict,
+                                modifier = Modifier.testTag("conflict_accept_server_${task.id}"),
+                            ) {
+                                Text("Accept Server")
+                            }
                         }
                     }
                 }

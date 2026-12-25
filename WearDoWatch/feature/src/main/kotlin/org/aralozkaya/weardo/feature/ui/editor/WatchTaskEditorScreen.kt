@@ -392,7 +392,7 @@ fun WatchTaskEditorScreen(
                                 onClick = { onRemoveCategory(cat) },
                                 transformation = SurfaceTransformation(transformationSpec),
                                 icon = {
-                                    Icon(imageVector = WatchIcons.Delete, contentDescription = "Remove $cat")
+                                    Icon(imageVector = WatchIcons.Delete, tint = MaterialTheme.colorScheme.error, contentDescription = "Remove $cat")
                                 },
                                 label = {
                                     Text(
@@ -483,7 +483,7 @@ fun WatchTaskEditorScreen(
                                 onClick = { onRemoveReminder(reminder.id) },
                                 transformation = SurfaceTransformation(transformationSpec),
                                 icon = {
-                                    Icon(imageVector = WatchIcons.Delete, contentDescription = "Remove reminder")
+                                    Icon(imageVector = WatchIcons.Delete, tint = MaterialTheme.colorScheme.error, contentDescription = "Remove reminder")
                                 },
                                 label = {
                                     Text(remLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -794,7 +794,7 @@ fun WatchTaskEditorScreen(
                                                 strokeWidth = 2.dp,
                                             )
                                         } else {
-                                            Icon(imageVector = WatchIcons.Delete, contentDescription = null)
+                                            Icon(imageVector = WatchIcons.Delete, tint = MaterialTheme.colorScheme.error, contentDescription = null)
                                         }
                                     },
                                     label = {

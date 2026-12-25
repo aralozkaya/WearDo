@@ -795,26 +795,26 @@ class WatchTileServicesTest {
             return tvs.joinToString(" ") { it.text.toString() }
         }
 
-        // 227dp: 4 rows + "+1 more", NO page indicators
+        // 227dp: 4 rows + "+1", NO page indicators
         val tile227Text = textBlob(initialTile)
         assertThat(tile227Text).contains("Sort & Filter")
         assertThat(tile227Text).contains("+")
         assertThat(tile227Text).contains("Zulu Task")
         assertThat(tile227Text).contains("Gamma Task")
         assertThat(tile227Text).doesNotContain("Delta Task")
-        assertThat(tile227Text).contains("+1 more")
+        assertThat(tile227Text).contains("+1")
         assertThat(tile227Text).doesNotContain("1/2")
         assertThat(tile227Text).doesNotContain("‹")
         assertThat(tile227Text).doesNotContain("›")
 
-        // 192dp: 3 rows + "+2 more", NO page indicators
+        // 192dp: 3 rows + "+2", NO page indicators
         val tile192 = awaitFuture(simpleClient.requestTile(tileRequest(192)))
         val tile192Text = textBlob(tile192)
         assertThat(tile192Text).contains("Filter")
         assertThat(tile192Text).contains("Zulu Task")
         assertThat(tile192Text).contains("Beta Task")
         assertThat(tile192Text).doesNotContain("Gamma Task")
-        assertThat(tile192Text).contains("+2 more")
+        assertThat(tile192Text).contains("+2")
         assertThat(tile192Text).doesNotContain("‹")
         assertThat(tile192Text).doesNotContain("›")
 
@@ -1052,7 +1052,7 @@ class WatchTileServicesTest {
         assertThat(fullTexts).doesNotContain("Add")
         assertThat(fullTexts).doesNotContain("Tap below to add or change filter")
 
-        // When tasks are present, SimpleTaskList still shows "Open" bottom pill (or "+N more" on overflow)
+        // When tasks are present, SimpleTaskList still shows "Open" bottom pill (or "+N" on overflow)
         runBlocking {
             container.taskRepository.upsertLocalTask(
                 TodoTask(id = "one-1", uid = "uone-1", collectionId = "local", summary = "Single Task"),
@@ -1066,17 +1066,8 @@ class WatchTileServicesTest {
     }
 
     @Test
-    fun tileTheme_usesExpressiveFallbackInsteadOfPurpleColorTokens_whenDynamicColorUnavailableOrDisabled() {
-        val expressive = expressiveWatchTileColorScheme()
-        assertThat(expressive.primary.staticArgb).isEqualTo(0xFFB4C8FF.toInt())
-        assertThat(expressive.primaryDim.staticArgb).isEqualTo(0xFFB4C8FF.toInt())
-        assertThat(expressive.primaryContainer.staticArgb).isEqualTo(0xFF154596.toInt())
-        assertThat(expressive.onPrimary.staticArgb).isEqualTo(0xFF002D6F.toInt())
-        assertThat(expressive.surfaceContainerLow.staticArgb).isEqualTo(0xFF13151B.toInt())
-        assertThat(expressive.surfaceContainer.staticArgb).isEqualTo(0xFF1B1E26.toInt())
-        assertThat(expressive.surfaceContainerHigh.staticArgb).isEqualTo(0xFF262933.toInt())
-        assertThat(expressive.background.staticArgb).isEqualTo(0xFF000000.toInt())
-        assertThat(expressive.primary.staticArgb).isNotEqualTo(0xFFE9DDFF.toInt())
+    fun tileTheme_usesMaterialTokensWhenDynamicColorUnavailableOrDisabled() {
+        val expressive = androidx.wear.protolayout.material3.ColorScheme()
 
         val previousDynamicSetting = Settings.Global.getInt(
             context.contentResolver,
@@ -1098,10 +1089,8 @@ class WatchTileServicesTest {
                 simpleTile.tileTimeline!!.timelineEntries.first().layout!!.root,
                 bgColors,
             )
-            assertThat(bgColors).contains(0xFFB4C8FF.toInt())
-            assertThat(bgColors).contains(0xFF3F4659.toInt())
-            assertThat(bgColors).doesNotContain(0xFFE9DDFF.toInt())
-            assertThat(bgColors).doesNotContain(0xFFE9DEFC.toInt())
+            assertThat(bgColors).contains(expressive.primary.staticArgb)
+            assertThat(bgColors).contains(expressive.secondaryContainer.staticArgb)
         } finally {
             Settings.Global.putInt(context.contentResolver, "dynamic_color_theme_enabled", previousDynamicSetting)
         }
@@ -1141,7 +1130,7 @@ class WatchTileServicesTest {
             )
             assertThat(dynamicBgColors).contains(expectedSystemPrimary)
 
-            // Toggling useDynamicColor = false switches the next tile request back to expressive non-purple fallback
+            // Disabling dynamic color restores the Material defaults on the next tile request.
             runBlocking {
                 container.settingsRepository.updateAppSettings { it.copy(useDynamicColor = false) }
                 assertThat(WatchTileDataLoader.loadSnapshot(container).useDynamicColor).isFalse()
@@ -1153,7 +1142,7 @@ class WatchTileServicesTest {
                 staticBgColors,
             )
             assertThat(staticBgColors).contains(expressive.primary.staticArgb)
-            assertThat(staticBgColors).doesNotContain(0xFFE9DDFF.toInt())
+            assertThat(staticBgColors).contains(expressive.secondaryContainer.staticArgb)
         } finally {
             Settings.Global.putInt(context.contentResolver, "dynamic_color_theme_enabled", previousDynamicSetting)
         }

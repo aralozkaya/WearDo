@@ -46,7 +46,7 @@ class F11WatchInstallAndPackagingTest {
     fun t1_f11_01_pairedNodeMissingCapabilityFiresRemotePlayStoreIntent(): Unit = runBlocking {
         host.dataLayer.addNode("watch-1", "Pixel Watch", watchAppInstalled = false)
 
-        val state = host.container.watchInstallCoordinator.checkAndPromptIfNeeded(forcePrompt = false)
+        val state = host.container.watchInstallCoordinator.checkAndPromptIfNeeded(forcePrompt = true)
         assertThat(state).isInstanceOf(WatchInstallState.PromptTriggered::class.java)
         assertThat(host.dataLayer.remoteInstallAttempts).hasSize(1)
 
@@ -104,7 +104,7 @@ class F11WatchInstallAndPackagingTest {
     }
 
     @Test
-    fun t1_f11_05_silentInstallRestrictionNoticeIsExplicitlyDocumentedAndSurfaced() {
+    fun t1_f11_05_automaticCheckLeavesInstallNoticeHidden() {
         val notice = WatchInstallCoordinator.SILENT_INSTALL_RESTRICTION_NOTICE
         assertThat(notice.lowercase()).contains("silent")
         assertThat(notice.lowercase()).contains("prohibit")
@@ -114,11 +114,9 @@ class F11WatchInstallAndPackagingTest {
         composeRule.setContent {
             WearDoCompanionApp(container = host.container, autoCheckWatchInstallOnStart = true)
         }
-
-        composeRule.waitUntil(5_000) {
-            composeRule.onAllNodesWithTag(WearDoTestTags.WATCH_INSTALL_NOTICE).fetchSemanticsNodes().isNotEmpty()
-        }
-        composeRule.onNodeWithTag(WearDoTestTags.WATCH_INSTALL_NOTICE).assertIsDisplayed()
+        composeRule.waitForIdle()
+        assertThat(host.dataLayer.remoteInstallAttempts).isEmpty()
+        assertThat(composeRule.onAllNodesWithTag(WearDoTestTags.WATCH_INSTALL_NOTICE).fetchSemanticsNodes()).isEmpty()
     }
 
     @Test
@@ -126,7 +124,7 @@ class F11WatchInstallAndPackagingTest {
         host.dataLayer.addNode("node-A", "Watch A", watchAppInstalled = true)
         host.dataLayer.addNode("node-B", "Watch B", watchAppInstalled = false)
 
-        val state = host.container.watchInstallCoordinator.checkAndPromptIfNeeded(forcePrompt = false)
+        val state = host.container.watchInstallCoordinator.checkAndPromptIfNeeded(forcePrompt = true)
         assertThat(state).isInstanceOf(WatchInstallState.PromptTriggered::class.java)
         val triggered = state as WatchInstallState.PromptTriggered
         assertThat(triggered.targetNodes.map { it.id }).containsExactly("node-B")
@@ -146,7 +144,7 @@ class F11WatchInstallAndPackagingTest {
         host.dataLayer.addNode("watch-no-play", "Watch No Play", watchAppInstalled = false)
         host.dataLayer.remoteIntentExceptionMessage = "Play Store unavailable on paired watch"
 
-        val state = host.container.watchInstallCoordinator.checkAndPromptIfNeeded(forcePrompt = false)
+        val state = host.container.watchInstallCoordinator.checkAndPromptIfNeeded(forcePrompt = true)
         assertThat(state).isInstanceOf(WatchInstallState.PromptFailed::class.java)
         val failed = state as WatchInstallState.PromptFailed
         assertThat(failed.errorMessage).contains("Play Store unavailable")
@@ -164,7 +162,7 @@ class F11WatchInstallAndPackagingTest {
         composeRule.onNodeWithTag(WearDoTestTags.TASK_LIST_SCREEN).assertIsDisplayed()
 
         val state = runBlocking {
-            host.container.watchInstallCoordinator.checkAndPromptIfNeeded(forcePrompt = false)
+            host.container.watchInstallCoordinator.checkAndPromptIfNeeded(forcePrompt = true)
         }
         assertThat(state).isNotEqualTo(WatchInstallState.Checking)
 
@@ -177,7 +175,7 @@ class F11WatchInstallAndPackagingTest {
     @Test
     fun t2_f11_04_midSessionWatchInstallHaltsRepeatPrompts(): Unit = runBlocking {
         host.dataLayer.addNode("watch-1", "Pixel Watch", watchAppInstalled = false)
-        val initial = host.container.watchInstallCoordinator.checkAndPromptIfNeeded(forcePrompt = false)
+        val initial = host.container.watchInstallCoordinator.checkAndPromptIfNeeded(forcePrompt = true)
         assertThat(initial).isInstanceOf(WatchInstallState.PromptTriggered::class.java)
         assertThat(host.dataLayer.remoteInstallAttempts).hasSize(1)
 
@@ -205,7 +203,7 @@ class F11WatchInstallAndPackagingTest {
         host.container.watchInstallCoordinator.checkAndPromptIfNeeded(forcePrompt = false)
         host.container.watchInstallCoordinator.checkAndPromptIfNeeded(forcePrompt = false)
 
-        assertThat(host.dataLayer.remoteInstallAttempts).hasSize(1)
+        assertThat(host.dataLayer.remoteInstallAttempts).isEmpty()
     }
 
     @Test
@@ -213,8 +211,9 @@ class F11WatchInstallAndPackagingTest {
         host.dataLayer.addNode("watch-1", "Pixel Watch", watchAppInstalled = false)
 
         composeRule.setContent {
-            WearDoCompanionApp(container = host.container, autoCheckWatchInstallOnStart = true)
+            WearDoCompanionApp(container = host.container, autoCheckWatchInstallOnStart = false)
         }
+        runBlocking { host.container.watchInstallCoordinator.checkAndPromptIfNeeded(forcePrompt = true) }
 
         composeRule.waitUntil(5_000) {
             composeRule.onAllNodesWithTag(WearDoTestTags.WATCH_INSTALL_CARD).fetchSemanticsNodes().isNotEmpty()

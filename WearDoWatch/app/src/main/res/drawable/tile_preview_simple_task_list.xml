@@ -4,37 +4,37 @@
     android:viewportWidth="192"
     android:viewportHeight="192">
     <path
-        android:fillColor="#1B1E26"
+        android:fillColor="@android:color/system_neutral1_900"
         android:pathData="M96,96m-96,0a96,96 0,1 1,192 0a96,96 0,1 1,-192 0" />
     <!-- Top filter/sort pills -->
     <path
-        android:fillColor="#3A4254"
+        android:fillColor="@android:color/system_neutral2_700"
         android:pathData="M56,36h36a10,10 0,0 1,0 20h-36a10,10 0,0 1,0 -20z" />
     <path
-        android:fillColor="#3A4254"
+        android:fillColor="@android:color/system_neutral2_700"
         android:pathData="M100,36h36a10,10 0,0 1,0 20h-36a10,10 0,0 1,0 -20z" />
     <!-- Row 1 circle + line -->
     <path
-        android:strokeColor="#B4C8FF"
+        android:strokeColor="@android:color/system_accent1_200"
         android:strokeWidth="2.5"
         android:pathData="M38,76m-8,0a8,8 0,1 1,16 0a8,8 0,1 1,-16 0" />
     <path
-        android:fillColor="#E3E6EE"
+        android:fillColor="@android:color/system_neutral1_100"
         android:pathData="M54,71h104v10h-104z" />
     <!-- Row 2 circle + line -->
     <path
-        android:strokeColor="#B4C8FF"
+        android:strokeColor="@android:color/system_accent1_200"
         android:strokeWidth="2.5"
         android:pathData="M38,104m-8,0a8,8 0,1 1,16 0a8,8 0,1 1,-16 0" />
     <path
-        android:fillColor="#E3E6EE"
+        android:fillColor="@android:color/system_neutral1_100"
         android:pathData="M54,99h88v10h-88z" />
     <!-- Row 3 circle + line -->
     <path
-        android:strokeColor="#FFB4AB"
+        android:strokeColor="@android:color/system_accent3_200"
         android:strokeWidth="2.5"
         android:pathData="M38,132m-8,0a8,8 0,1 1,16 0a8,8 0,1 1,-16 0" />
     <path
-        android:fillColor="#E3E6EE"
+        android:fillColor="@android:color/system_neutral1_100"
         android:pathData="M54,127h96v10h-96z" />
 </vector>

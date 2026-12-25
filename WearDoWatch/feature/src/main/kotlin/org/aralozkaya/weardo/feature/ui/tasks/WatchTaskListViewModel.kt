@@ -30,6 +30,8 @@ import org.aralozkaya.weardo.shared.model.PriorityStatusUtils
 import org.aralozkaya.weardo.shared.model.SyncConfig
 import org.aralozkaya.weardo.shared.model.SyncMode
 import org.aralozkaya.weardo.shared.model.SyncState
+import org.aralozkaya.weardo.shared.model.AppSettings
+import org.aralozkaya.weardo.shared.model.WidgetTaskFilter
 import org.aralozkaya.weardo.shared.model.TaskFilter
 import org.aralozkaya.weardo.shared.model.TaskSortOrder
 import org.aralozkaya.weardo.shared.model.TodoTask
@@ -88,7 +90,6 @@ class WatchTaskListViewModel(
     private val onTaskCompleted: (String) -> Unit = {},
 ) : ViewModel() {
 
-    private val quickFilterFlow = MutableStateFlow(WatchQuickFilter.OPEN)
     private val isSyncingFlow = MutableStateFlow(false)
     private val statusMessageFlow = MutableStateFlow<String?>(null)
     private val errorMessageFlow = MutableStateFlow<String?>(null)
@@ -100,6 +101,7 @@ class WatchTaskListViewModel(
 
     private data class ListUiPrefs(
         val sortOrder: TaskSortOrder = TaskSortOrder.DUE_DATE,
+        val quickFilter: WatchQuickFilter = WatchQuickFilter.OPEN,
         val showCompletedTasks: Boolean = true,
         val compactWatchCards: Boolean = false,
         val hapticsEnabled: Boolean = true,
@@ -122,6 +124,7 @@ class WatchTaskListViewModel(
         .map { settings ->
             ListUiPrefs(
                 sortOrder = settings.sortOrder,
+                quickFilter = settings.listFilter?.let { WatchQuickFilter.valueOf(it.name) } ?: WatchQuickFilter.OPEN,
                 showCompletedTasks = settings.showCompletedTasks,
                 compactWatchCards = settings.compactWatchCards,
                 hapticsEnabled = settings.hapticsEnabled,
@@ -129,16 +132,11 @@ class WatchTaskListViewModel(
         }
         .distinctUntilChanged()
 
-    private val sortOrderFlow: Flow<TaskSortOrder> = listPrefsFlow
-        .map { it.sortOrder }
-        .distinctUntilChanged()
-
     // Decoupled from syncStatusTracker.status so sync ticks never re-sort or re-group tasks.
     private val processedTasksFlow: Flow<ProcessedTaskList?> = combine(
         taskRepository.observeTasks(TaskFilter(includeCompleted = true)),
-        sortOrderFlow,
-        quickFilterFlow,
-    ) { tasks, sortOrder, quickFilter ->
+        listPrefsFlow.map { it.sortOrder to it.quickFilter }.distinctUntilChanged(),
+    ) { tasks, (sortOrder, quickFilter) ->
         val includeCompleted = quickFilter == WatchQuickFilter.ALL
         val baseFiltered = PriorityStatusUtils.filterAndSort(
             tasks = tasks,
@@ -217,13 +215,13 @@ class WatchTaskListViewModel(
         processedTasksFlow,
         repoMetaFlow,
         syncStatusTracker.status,
-        combine(quickFilterFlow, isSyncingFlow) { q, s -> q to s },
+        isSyncingFlow,
         combine(statusMessageFlow, errorMessageFlow) { m, e -> m to e },
-    ) { processed, meta, syncStatus, (quickFilter, isSyncing), (statusMessage, errorMessage) ->
+    ) { processed, meta, syncStatus, isSyncing, (statusMessage, errorMessage) ->
         val activeError = errorMessage ?: syncStatus.lastErrorMessage
         WatchTaskListUiState(
             visibleRows = processed?.visibleRows ?: emptyList(),
-            quickFilter = processed?.quickFilter ?: quickFilter,
+            quickFilter = processed?.quickFilter ?: meta?.prefs?.quickFilter ?: WatchQuickFilter.OPEN,
             sortOrder = meta?.prefs?.sortOrder ?: TaskSortOrder.DUE_DATE,
             showCompletedTasks = meta?.prefs?.showCompletedTasks ?: true,
             compactWatchCards = meta?.prefs?.compactWatchCards ?: false,
@@ -259,14 +257,30 @@ class WatchTaskListViewModel(
         )
 
     fun setQuickFilter(filter: WatchQuickFilter) {
-        quickFilterFlow.value = filter
+        updateListPrefs { it.copy(listFilter = WidgetTaskFilter.valueOf(filter.name)) }
+    }
+
+    fun setSortOrder(order: TaskSortOrder) {
+        updateListPrefs { it.copy(sortOrder = order) }
     }
 
     fun togglePendingFilter() {
-        quickFilterFlow.value = if (quickFilterFlow.value == WatchQuickFilter.OPEN) {
-            WatchQuickFilter.ALL
-        } else {
-            WatchQuickFilter.OPEN
+        updateListPrefs {
+            it.copy(listFilter = if ((it.listFilter ?: WidgetTaskFilter.OPEN) == WidgetTaskFilter.OPEN) {
+                WidgetTaskFilter.ALL
+            } else WidgetTaskFilter.OPEN)
+        }
+    }
+
+    private fun updateListPrefs(change: (AppSettings) -> AppSettings) {
+        viewModelScope.launch {
+            try {
+                settingsRepository.updateAppSettings(change)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                errorMessageFlow.value = "Could not save task list preferences."
+            }
         }
     }
 

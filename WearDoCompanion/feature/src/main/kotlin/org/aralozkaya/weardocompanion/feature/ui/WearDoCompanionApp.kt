@@ -13,6 +13,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
@@ -28,7 +31,6 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import org.aralozkaya.weardo.shared.model.AppSettings
-import org.aralozkaya.weardo.shared.model.SyncConfig
 import org.aralozkaya.weardo.shared.model.isCompanionBridgeOnly
 import org.aralozkaya.weardocompanion.feature.di.LocalWearDoContainer
 import org.aralozkaya.weardocompanion.feature.di.WearDoAppContainer
@@ -62,6 +64,8 @@ object WearDoRoutes {
 fun WearDoCompanionApp(
     container: WearDoAppContainer,
     initialTaskId: String? = null,
+    createTask: Boolean = false,
+    launchSequence: Int = 0,
     autoCheckWatchInstallOnStart: Boolean = true,
     showOnboardingIfNeeded: Boolean = false,
     nowProvider: () -> Instant = { Instant.now() },
@@ -69,8 +73,6 @@ fun WearDoCompanionApp(
 ) {
     val loadedSettings by container.settingsRepository.observeAppSettings()
         .collectAsStateWithLifecycle(initialValue = if (showOnboardingIfNeeded) null else AppSettings())
-    val syncConfig by container.settingsRepository.observeSyncConfig()
-        .collectAsStateWithLifecycle(initialValue = SyncConfig())
     val appSettings = loadedSettings ?: AppSettings()
     val shouldShowOnboarding = showOnboardingIfNeeded && loadedSettings != null && !appSettings.onboardingCompleted
 
@@ -138,10 +140,17 @@ fun WearDoCompanionApp(
                 },
             )
 
-            LaunchedEffect(initialTaskId, syncConfig.mode) {
-                if (!initialTaskId.isNullOrBlank() && !syncConfig.mode.isCompanionBridgeOnly()) {
-                    navController.navigate(WearDoRoutes.editorRoute(taskId = initialTaskId)) {
-                        launchSingleTop = true
+            var launchHandled by rememberSaveable(initialTaskId, createTask, launchSequence) { mutableStateOf(false) }
+            if (!launchHandled && (createTask || !initialTaskId.isNullOrBlank())) {
+                val config by container.settingsRepository.observeSyncConfig()
+                    .collectAsStateWithLifecycle(initialValue = null)
+                LaunchedEffect(config?.mode) {
+                    val mode = config?.mode ?: return@LaunchedEffect
+                    launchHandled = true
+                    if (!mode.isCompanionBridgeOnly()) {
+                        navController.navigate(WearDoRoutes.editorRoute(taskId = initialTaskId)) {
+                            launchSingleTop = true
+                        }
                     }
                 }
             }

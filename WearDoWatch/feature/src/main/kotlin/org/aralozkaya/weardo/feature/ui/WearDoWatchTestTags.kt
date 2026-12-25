@@ -25,8 +25,6 @@ object WearDoWatchTestTags {
 
     fun taskCard(taskId: String): String = "watch_task_card_$taskId"
     fun taskToggle(taskId: String): String = "watch_task_toggle_$taskId"
-    fun taskSwipeComplete(taskId: String): String = "watch_task_swipe_complete_$taskId"
-    fun taskSwipeDelete(taskId: String): String = "watch_task_swipe_delete_$taskId"
 
     const val WATCH_TASK_DETAIL_SCREEN = "watch_task_detail_screen"
     const val WATCH_TASK_DETAIL_LIST = "watch_task_detail_list"

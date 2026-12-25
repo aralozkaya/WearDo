@@ -48,13 +48,11 @@ import org.aralozkaya.weardo.feature.ui.components.watchSectionHeader
 import org.aralozkaya.weardo.shared.model.ComplicationOption
 import org.aralozkaya.weardo.shared.model.DateTimeUtils
 import org.aralozkaya.weardo.shared.model.DisplayFormatters
-import org.aralozkaya.weardo.shared.model.TaskSortOrder
 import org.aralozkaya.weardo.shared.model.ThemeMode
 import org.aralozkaya.weardo.shared.model.TileLayoutOption
 
 private enum class SettingsSubScreen {
     NONE,
-    SORT_ORDER,
     THEME_MODE,
     TILE_LAYOUT,
     COMPLICATION_OPTION,
@@ -66,7 +64,6 @@ fun WatchSettingsScreen(
     onToggleCompactCards: (Boolean) -> Unit,
     onToggleHaptics: (Boolean) -> Unit,
     onToggleDynamicColor: (Boolean) -> Unit,
-    onSelectSortOrder: (TaskSortOrder) -> Unit,
     onSelectThemeMode: (ThemeMode) -> Unit,
     onChangeDefaultPriority: (Int) -> Unit,
     onChangeDefaultReminderMinutes: (Int) -> Unit,
@@ -100,28 +97,6 @@ fun WatchSettingsScreen(
         modifier = modifier.fillMaxSize(),
     ) { subScreen ->
         when (subScreen) {
-            SettingsSubScreen.SORT_ORDER -> {
-                val options = remember {
-                    TaskSortOrder.entries.map { order ->
-                        WatchRadioOption(
-                            value = order,
-                            label = DisplayFormatters.formatSortOrderLabel(order),
-                            testTag = WearDoWatchTestTags.watchOption("sort_${order.name.lowercase()}"),
-                            key = order.name,
-                        )
-                    }
-                }
-                WatchOptionListScreen(
-                    title = "Sort order",
-                    options = options,
-                    selectedValue = uiState.appSettings.sortOrder,
-                    onSelect = { selected ->
-                        onSelectSortOrder(selected)
-                        activeSubScreen = SettingsSubScreen.NONE
-                    },
-                    screenTestTag = WearDoWatchTestTags.WATCH_SETTINGS_SUBSCREEN,
-                )
-            }
             SettingsSubScreen.THEME_MODE -> {
                 val options = remember {
                     ThemeMode.entries.map { mode ->
@@ -280,24 +255,6 @@ fun WatchSettingsScreen(
                             title = "Tasks",
                             transformationSpec = transformationSpec,
                         )
-
-                        item(key = "sort_order", contentType = "option_button") {
-                            FilledTonalButton(
-                                onClick = { activeSubScreen = SettingsSubScreen.SORT_ORDER },
-                                transformation = SurfaceTransformation(transformationSpec),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .transformedHeight(this, transformationSpec)
-                                    .testTag(WearDoWatchTestTags.WATCH_SETTING_SORT_ORDER),
-                            ) {
-                                Text(
-                                    text = "Sort: ${DisplayFormatters.formatSortOrderLabel(uiState.appSettings.sortOrder)}",
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
 
                         item(key = "default_priority", contentType = "slider") {
                             Column(modifier = Modifier.fillMaxWidth()) {

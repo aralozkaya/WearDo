@@ -132,7 +132,6 @@ fun WearDoWatchApp(
                                     navController.navigate(WatchRoutes.FILTER)
                                 },
                                 onToggleComplete = taskListViewModel::toggleComplete,
-                                onDeleteTask = taskListViewModel::deleteTask,
                                 onTaskClick = { taskId ->
                                     navController.navigate(WatchRoutes.detailRoute(taskId))
                                 },
@@ -150,6 +149,8 @@ fun WearDoWatchApp(
                         composable(WatchRoutes.FILTER) {
                             val uiState by taskListViewModel.uiState.collectAsStateWithLifecycle()
                             WatchFilterScreen(
+                                sortOrder = uiState.sortOrder,
+                                onSelectSort = taskListViewModel::setSortOrder,
                                 selectedFilter = uiState.quickFilter,
                                 onSelectFilter = { filter ->
                                     taskListViewModel.setQuickFilter(filter)
@@ -245,7 +246,6 @@ fun WearDoWatchApp(
                                 onToggleCompactCards = vm::setCompactWatchCards,
                                 onToggleHaptics = vm::setHapticsEnabled,
                                 onToggleDynamicColor = vm::setUseDynamicColor,
-                                onSelectSortOrder = vm::setSortOrder,
                                 onSelectThemeMode = vm::setThemeMode,
                                 onChangeDefaultPriority = vm::setDefaultPriority,
                                 onChangeDefaultReminderMinutes = vm::setDefaultReminderMinutes,

@@ -37,6 +37,7 @@ fun <T> WatchOptionListScreen(
     screenTestTag: String,
     listTestTag: String? = null,
     modifier: Modifier = Modifier,
+    headerAction: (@Composable (Modifier, SurfaceTransformation) -> Unit)? = null,
 ) {
     val listState = rememberTransformingLazyColumnState()
     val transformationSpec = rememberTransformationSpec()
@@ -67,6 +68,11 @@ fun <T> WatchOptionListScreen(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
+                }
+            }
+            if (headerAction != null) {
+                item(key = "option_action") {
+                    headerAction(Modifier.fillMaxWidth().transformedHeight(this, transformationSpec), SurfaceTransformation(transformationSpec))
                 }
             }
             items(options, key = { it.key }, contentType = { "radio_option" }) { option ->
