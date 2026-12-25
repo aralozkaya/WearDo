@@ -64,7 +64,7 @@ class T4_03WatchInstallAndDavx5RelayTest {
         setUpDavx5Relay()
         val list = harness.dmfsProvider.seedTaskList("Reminders")
         val id = harness.dmfsProvider.seedTask(list, "alarm", "Alarm")
-        val trigger = java.time.Instant.parse("2030-01-01T10:00:00Z")
+        var trigger = java.time.Instant.parse("2030-01-01T10:00:00Z")
         harness.dmfsProvider.seedAlarm(id, trigger.toEpochMilli())
         val watch = harness.watchContainer
         val phone = harness.phoneContainer
@@ -77,6 +77,13 @@ class T4_03WatchInstallAndDavx5RelayTest {
         pull()
         watch.taskRepository.toggleComplete("alarm")
         pull()
+        val completed = checkNotNull(watch.taskRepository.getTask("alarm"))
+        trigger = trigger.plusSeconds(3600)
+        watch.taskRepository.upsertLocalTask(completed.copy(
+            reminders = listOf(completed.reminders.single().copy(triggerAt = trigger)),
+        ))
+        pull()
+        assertThat(phone.taskRepository.getTask("alarm")?.reminders?.single()?.triggerAt).isEqualTo(trigger)
         assertThat(harness.dmfsProvider.allAlarms()).isEmpty()
         assertThat(phone.syncCoordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Success::class.java)
         assertThat(watch.taskRepository.getTask("alarm")?.reminders?.single()?.triggerAt).isEqualTo(trigger)
