@@ -2725,12 +2725,16 @@ class DefaultSyncCoordinatorDirectCalDavTest {
                     selectedCollectionUrls = listOf(oldCol),
                 )
             }
+            val started = CountDownLatch(1)
+            val resume = CountDownLatch(1)
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse = when (request.method) {
                     "REPORT" -> {
                         if (request.target == "/old/tasks/") {
                             MockResponse.Builder().code(301).addHeader("Location", "/new/tasks/").build()
                         } else {
+                            started.countDown()
+                            check(resume.await(10, TimeUnit.SECONDS))
                             MockResponse.Builder().code(207).body("""<D:multistatus xmlns:D="DAV:"/>""").build()
                         }
                     }
@@ -2739,7 +2743,7 @@ class DefaultSyncCoordinatorDirectCalDavTest {
             }
 
             var migrationRan = false
-            val switchingTaskRepo = object : org.aralozkaya.weardo.shared.data.repository.TaskRepository by taskRepository {
+            val trackingTaskRepo = object : org.aralozkaya.weardo.shared.data.repository.TaskRepository by taskRepository {
                 override suspend fun migrateCollectionUrl(
                     oldCollectionId: String,
                     newCollectionId: String,
@@ -2748,28 +2752,151 @@ class DefaultSyncCoordinatorDirectCalDavTest {
                 ) {
                     migrationRan = true
                     taskRepository.migrateCollectionUrl(oldCollectionId, newCollectionId, rebaseHref, verifiedMembers)
-                    settingsRepository.updateSyncConfig {
-                        it.copy(
-                            username = "bob",
-                            password = "bob-secret",
-                            selectedCollectionUrls = listOf(oldCol),
-                        )
-                    }
                 }
             }
             val racingCoordinator = DefaultSyncCoordinator(
-                taskRepository = switchingTaskRepo,
+                taskRepository = trackingTaskRepo,
                 settingsRepository = settingsRepository,
                 calDavClient = calDavClient,
                 ioDispatcher = testDispatcher,
             )
 
-            val outcome = racingCoordinator.syncNow(SyncTrigger.PERIODIC)
-            assertThat(migrationRan).isTrue()
+            val sync = async(Dispatchers.Default) { racingCoordinator.syncNow(SyncTrigger.PERIODIC) }
+            try {
+                assertThat(started.await(5, TimeUnit.SECONDS)).isTrue()
+                settingsRepository.updateSyncConfig {
+                    it.copy(
+                        username = "bob",
+                        password = "bob-secret",
+                        selectedCollectionUrls = listOf(oldCol),
+                    )
+                }
+            } finally {
+                resume.countDown()
+            }
+
+            val outcome = sync.await()
             assertThat(outcome).isInstanceOf(SyncOutcome.Failure::class.java)
+            assertThat(migrationRan).isFalse()
             val current = settingsRepository.getSyncConfig()
             assertThat(current.username).isEqualTo("bob")
             assertThat(current.selectedCollectionUrls).containsExactly(oldCol)
+        }
+
+    @Test
+    fun directCalDav_conflictResolution_sameAccountDeselectsCalendarDuringReport_refusesMoveWithoutRekeyingOrWriting() =
+        runTest(testDispatcher) {
+            val server = serverRule.server
+            val oldCol = server.url("/old/tasks/").toString()
+            val otherCol = server.url("/other/tasks/").toString()
+            for (useKeepLocal in listOf(true, false)) {
+                val taskId = if (useKeepLocal) "desel-keep" else "desel-accept"
+                val task = TodoTask(
+                    id = taskId,
+                    uid = taskId,
+                    collectionId = oldCol,
+                    summary = "Conflicted task",
+                    etag = "\"e-1\"",
+                    remoteHref = "${oldCol}$taskId.ics",
+                    syncState = SyncState.SYNCED,
+                )
+                taskRepository.applyRemoteSyncResult(oldCol, listOf(task))
+                taskRepository.upsertLocalTask(task.copy(summary = "Local edit"))
+                taskRepository.markMutationConflict(task.id, "412 conflict")
+                settingsRepository.updateSyncConfig {
+                    it.copy(
+                        mode = SyncMode.DIRECT_CALDAV,
+                        serverUrl = server.url("/").toString(),
+                        username = "alice",
+                        password = "secret",
+                        selectedCollectionUrls = listOf(oldCol),
+                    )
+                }
+
+                val started = CountDownLatch(1)
+                val resume = CountDownLatch(1)
+                val writesToNew = CopyOnWriteArrayList<String>()
+                server.dispatcher = object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse = when (request.method) {
+                        "REPORT" -> {
+                            if (request.target == "/old/tasks/") {
+                                MockResponse.Builder().code(301).addHeader("Location", "/new/tasks/").build()
+                            } else {
+                                started.countDown()
+                                check(resume.await(10, TimeUnit.SECONDS))
+                                MockResponse.Builder().code(207).body("""<D:multistatus xmlns:D="DAV:"/>""").build()
+                            }
+                        }
+                        "PUT", "DELETE" -> {
+                            if (request.target.startsWith("/new/tasks/")) {
+                                writesToNew += "${request.method} ${request.target}"
+                            }
+                            MockResponse.Builder().code(204).addHeader("ETag", "\"e-2\"").build()
+                        }
+                        else -> MockResponse.Builder().code(404).build()
+                    }
+                }
+
+                val call = async(Dispatchers.Default) {
+                    if (useKeepLocal) coordinator.resolveConflictKeepLocal(task.id)
+                    else coordinator.resolveConflictAcceptServer(task.id)
+                }
+                // Move wait off Room's TransactionExecutor thread (UnconfinedTestDispatcher may resume here after Room calls).
+                kotlinx.coroutines.withContext(Dispatchers.Default) {
+                    try {
+                        assertThat(started.await(5, TimeUnit.SECONDS)).isTrue()
+                        settingsRepository.updateSyncConfig {
+                            it.copy(selectedCollectionUrls = listOf(otherCol))
+                        }
+                    } finally {
+                        resume.countDown()
+                    }
+                }
+
+                val outcome = call.await()
+                assertThat(outcome).isInstanceOf(SyncOutcome.Failure::class.java)
+                assertThat((outcome as SyncOutcome.Failure).retryable).isTrue()
+                assertThat(writesToNew).isEmpty()
+                assertThat(taskRepository.getTask(task.id)?.collectionId).isEqualTo(oldCol)
+                assertThat(settingsRepository.getSyncConfig().selectedCollectionUrls).containsExactly(otherCol)
+            }
+        }
+
+    @Test
+    fun directCalDav_conflictResolution_invalidServerUrl_failsClosedWithoutSendingCredentials() =
+        runTest(testDispatcher) {
+            val server = serverRule.server
+            val colUrl = server.url("/dav/tasks/").toString()
+            val task = TodoTask(
+                id = "invalid-srv",
+                uid = "invalid-srv",
+                collectionId = colUrl,
+                summary = "Task",
+                etag = "\"e-1\"",
+                remoteHref = "${colUrl}invalid-srv.ics",
+                syncState = SyncState.SYNCED,
+            )
+            taskRepository.applyRemoteSyncResult(colUrl, listOf(task))
+            taskRepository.upsertLocalTask(task.copy(summary = "Local edit"))
+            taskRepository.markMutationConflict(task.id, "412 conflict")
+            settingsRepository.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = "not a valid url",
+                    username = "alice",
+                    password = "secret",
+                    selectedCollectionUrls = listOf(colUrl),
+                )
+            }
+
+            val keepOutcome = coordinator.resolveConflictKeepLocal(task.id)
+            assertThat(keepOutcome).isInstanceOf(SyncOutcome.Failure::class.java)
+            assertThat((keepOutcome as SyncOutcome.Failure).retryable).isFalse()
+
+            val acceptOutcome = coordinator.resolveConflictAcceptServer(task.id)
+            assertThat(acceptOutcome).isInstanceOf(SyncOutcome.Failure::class.java)
+            assertThat((acceptOutcome as SyncOutcome.Failure).retryable).isFalse()
+            assertThat(server.requestCount).isEqualTo(0)
         }
 
     @Test

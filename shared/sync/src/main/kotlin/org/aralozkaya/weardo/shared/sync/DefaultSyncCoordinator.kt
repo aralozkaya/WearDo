@@ -144,6 +144,10 @@ class DefaultSyncCoordinator(
                         )
                     }
                     val serverHttpUrl = serverUrl.toHttpUrlOrNull()
+                        ?: return@withSyncAccount SyncOutcome.Failure(
+                            reason = "Invalid CalDAV server URL: $serverUrl",
+                            retryable = false,
+                        )
                     val credentials = CalDavCredentials(config.username, config.password)
                     val targetCollections = try {
                         resolveTargetCollections(config, serverUrl, credentials)
@@ -191,6 +195,9 @@ class DefaultSyncCoordinator(
                                 oldUrl = collectionUrl,
                                 newUrl = effectiveCollectionUrl,
                                 verifiedMembers = fetchResult.tasks,
+                            ) ?: return@withSyncAccount SyncOutcome.Failure(
+                                reason = "CalDAV selection changed while resolving redirect.",
+                                retryable = true,
                             )
                         }
                         val latestServerTasks = fetchResult.tasks
@@ -596,6 +603,10 @@ class DefaultSyncCoordinator(
             )
         }
         val serverHttpUrl = serverUrl.toHttpUrlOrNull()
+            ?: return SyncOutcome.Failure(
+                reason = "Invalid CalDAV server URL: $serverUrl",
+                retryable = false,
+            )
         val credentials = CalDavCredentials(config.username, config.password)
         val expectedUpdatedAt = task.updatedAt
         val pendingForTask = taskRepository.getPendingOperations().filter { it.taskId == task.id }
@@ -667,6 +678,9 @@ class DefaultSyncCoordinator(
                 oldUrl = collectionUrl,
                 newUrl = effectiveCollectionUrl,
                 verifiedMembers = fetchResult.tasks,
+            ) ?: return SyncOutcome.Failure(
+                reason = "CalDAV selection changed while resolving redirect.",
+                retryable = true,
             )
         }
         val expectedResolvedUrl = if (pendingDelete != null) {
@@ -1396,9 +1410,10 @@ class DefaultSyncCoordinator(
     ): List<String> {
         return try {
             val serverHttpUrl = serverUrl.toHttpUrlOrNull()
+                ?: throw CalDavSecurityException("Invalid CalDAV server URL: $serverUrl")
             fun belongsToConfiguredOrigin(url: String): Boolean {
                 val parsed = url.toHttpUrlOrNull() ?: return false
-                return serverHttpUrl == null || isSameOrigin(serverHttpUrl, parsed)
+                return isSameOrigin(serverHttpUrl, parsed)
             }
             if (config.selectedCollectionUrls.isNotEmpty()) {
                 val matchingSelected = config.selectedCollectionUrls.filter(::belongsToConfiguredOrigin).distinct()
@@ -1751,7 +1766,7 @@ class DefaultSyncCoordinator(
                 val reason = checkNotNull(ex.message)
                 taskRepository.markMutationRetry(mutation.seqId, reason)
                 blockedTaskIds += mutation.taskId
-                blockedFailure = SyncOutcome.Failure(reason, retryable = false)
+                blockedFailure = blockedFailure ?: SyncOutcome.Failure(reason, retryable = false)
             } catch (_: SecurityException) {
                 return SyncOutcome.Failure(
                     reason = "Permission denied writing to org.dmfs.tasks provider.",
@@ -2108,12 +2123,12 @@ class DefaultSyncCoordinator(
     private fun validateReportResult(
         requestedCollectionUrl: String,
         fetchResult: CalDavFetchResult,
-        serverHttpUrl: HttpUrl?,
+        serverHttpUrl: HttpUrl,
         targetCollections: List<String>,
     ): String {
         if (!fetchResult.redirected) return requestedCollectionUrl
         val finalHttp = fetchResult.collectionUrl.toHttpUrlOrNull()
-        val sameOrigin = serverHttpUrl == null || (finalHttp != null && isSameOrigin(serverHttpUrl, finalHttp))
+        val sameOrigin = finalHttp != null && isSameOrigin(serverHttpUrl, finalHttp)
         if (!fetchResult.permanentRedirect || !sameOrigin || fetchResult.collectionUrl in targetCollections) {
             throw CalDavSecurityException(
                 "Refusing CalDAV REPORT redirect from $requestedCollectionUrl to ${fetchResult.collectionUrl}.",
@@ -2146,28 +2161,44 @@ class DefaultSyncCoordinator(
         newUrl: String,
         verifiedMembers: List<TodoTask>,
     ): SyncConfig? {
-        // Migrate Room tasks and outbox rows BEFORE changing selectedCollectionUrls so a crash between
-        // the two steps retries oldUrl -> 301 -> newUrl and heals idempotently.
-        taskRepository.migrateCollectionUrl(
-            oldCollectionId = oldUrl,
-            newCollectionId = newUrl,
-            rebaseHref = { href -> rebaseCollectionHref(oldUrl, newUrl, href) },
-            verifiedMembers = verifiedMembers,
-        )
-        val updatedConfig = if (oldUrl in config.selectedCollectionUrls) {
-            val candidate = config.copy(
-                selectedCollectionUrls = config.selectedCollectionUrls
-                    .map { if (it == oldUrl) newUrl else it }
-                    .distinct()
-                    .sorted(),
-            )
-            if (!settingsRepository.updateSyncConfigFor(config) { candidate }) {
-                return null
+        val expectsSelected = oldUrl in config.selectedCollectionUrls
+        fun isAuthorized(current: SyncConfig): Boolean {
+            val sameAccount = current.mode == config.mode &&
+                current.serverUrl == config.serverUrl &&
+                current.username == config.username &&
+                current.password == config.password
+            if (!sameAccount) return false
+            return if (expectsSelected) {
+                oldUrl in current.selectedCollectionUrls
+            } else {
+                current.selectedCollectionUrls.isEmpty()
             }
-            candidate
-        } else {
-            config
         }
+        val updatedConfig = settingsRepository.updateSyncConfigFor(
+            canApply = ::isAuthorized,
+            beforeCommit = {
+                // Migrate Room tasks and outbox rows BEFORE changing selectedCollectionUrls so a crash between
+                // the two steps retries oldUrl -> 301 -> newUrl and heals idempotently.
+                taskRepository.migrateCollectionUrl(
+                    oldCollectionId = oldUrl,
+                    newCollectionId = newUrl,
+                    rebaseHref = { href -> rebaseCollectionHref(oldUrl, newUrl, href) },
+                    verifiedMembers = verifiedMembers,
+                )
+            },
+            transform = { current ->
+                if (expectsSelected) {
+                    current.copy(
+                        selectedCollectionUrls = current.selectedCollectionUrls
+                            .map { if (it == oldUrl) newUrl else it }
+                            .distinct()
+                            .sorted(),
+                    )
+                } else {
+                    current
+                }
+            },
+        ) ?: return null
         val directories = settingsRepository.observeDirectories().first()
         if (directories.any { it.url == oldUrl }) {
             val updated = directories

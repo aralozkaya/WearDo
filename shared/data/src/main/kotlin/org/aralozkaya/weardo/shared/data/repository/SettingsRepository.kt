@@ -115,19 +115,21 @@ interface SettingsRepository {
     suspend fun getSyncConfig(): SyncConfig
     suspend fun updateSyncConfig(transform: (SyncConfig) -> SyncConfig)
     suspend fun updateSyncConfigFor(
-        expected: SyncConfig,
+        canApply: (SyncConfig) -> Boolean,
+        beforeCommit: suspend () -> Unit = {},
         transform: (SyncConfig) -> SyncConfig,
-    ): Boolean {
-        var applied = false
+    ): SyncConfig? {
+        if (!canApply(getSyncConfig())) return null
+        beforeCommit()
+        var committed: SyncConfig? = null
         updateSyncConfig { current ->
-            if (current == expected) {
-                applied = true
-                transform(current)
+            if (canApply(current)) {
+                transform(current).also { committed = it }
             } else {
                 current
             }
         }
-        return applied
+        return committed
     }
     fun observeAppSettings(): Flow<AppSettings>
     suspend fun getAppSettings(): AppSettings
@@ -257,17 +259,32 @@ class DataStoreSettingsRepository(
     }
 
     override suspend fun updateSyncConfigFor(
-        expected: SyncConfig,
+        canApply: (SyncConfig) -> Boolean,
+        beforeCommit: suspend () -> Unit,
         transform: (SyncConfig) -> SyncConfig,
-    ): Boolean = accountWrites.relayMutex.withLock {
+    ): SyncConfig? = accountWrites.relayMutex.withLock {
+        val allowed = withContext(ioDispatcher) {
+            accountWrites.write {
+                val current = decodeSyncConfig(
+                    preferencesDataStore.data.first(),
+                    credentialStore.getCredentials(),
+                )
+                canApply(current)
+            }
+        }
+        if (!allowed) return@withLock null
+        beforeCommit()
         withContext(ioDispatcher) {
             accountWrites.write {
                 val previousPrefs = preferencesDataStore.data.first()
                 val previousCredentials = credentialStore.getCredentials()
                 val current = decodeSyncConfig(previousPrefs, previousCredentials)
-                if (current != expected) return@write false
-                commitSyncConfigLocked(previousPrefs, previousCredentials, current, transform)
-                true
+                if (!canApply(current)) return@write null
+                val next = transform(current)
+                if (next != current) {
+                    commitSyncConfigLocked(previousPrefs, previousCredentials, current) { next }
+                }
+                decodeSyncConfig(preferencesDataStore.data.first(), credentialStore.getCredentials())
             }
         }
     }

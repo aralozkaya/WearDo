@@ -1333,6 +1333,54 @@ class DmfsTasksBridgeAndDavx5Test {
             assertThat(successor[DmfsTasksContract.Tasks.TITLE]).isEqualTo("Successor row")
         }
 
+    @Test
+    fun davx5_failedDeleteBeforeOversizedBatch_preservesRetryableFailure() =
+        runTest(testDispatcher) {
+            val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+                .create(DmfsTasksContract.AUTHORITY).get()
+            val listId = provider.insertTaskList("Tasks")
+            val collection = ContentResolverDmfsTasksBridge.collectionIdForList(listId)
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+
+            val delTask = TodoTask(
+                id = "del-before-big",
+                uid = "uid-del-before-big",
+                collectionId = collection,
+                summary = "Delete fails",
+                etag = "\"e1\"",
+            )
+            taskRepository.applyRemoteSyncResult(collection, listOf(delTask))
+            taskRepository.deleteLocalTask(delTask.id)
+            taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "oversized-after-del",
+                    uid = "uid-oversized-after-del",
+                    collectionId = collection,
+                    summary = "Too many categories",
+                    categories = (1..501).map { "cat-$it" },
+                ),
+            )
+
+            val failingDeleteBridge = object : DmfsTasksBridge by bridge {
+                override suspend fun deleteTaskResult(
+                    taskUid: String,
+                    collectionId: String,
+                    expectedRemoteHref: String?,
+                ): DmfsDeleteResult = DmfsDeleteResult.FAILED
+            }
+            val failCoordinator = DefaultSyncCoordinator(
+                taskRepository = taskRepository,
+                settingsRepository = settingsRepository,
+                calDavClient = CalDavClient(ioDispatcher = testDispatcher),
+                dmfsTasksBridge = failingDeleteBridge,
+                ioDispatcher = testDispatcher,
+            )
+
+            val outcome = failCoordinator.syncNow(SyncTrigger.PERIODIC)
+            assertThat(outcome).isInstanceOf(SyncOutcome.Failure::class.java)
+            assertThat((outcome as SyncOutcome.Failure).retryable).isTrue()
+        }
+
     class TestDmfsProvider : ContentProvider() {
         var denyRead = false
         var rejectAlarmsQuery = false
