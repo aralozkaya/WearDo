@@ -1361,6 +1361,13 @@ class WearDoDatabaseAndRepositoryTest {
                 summary = "Staged create",
                 updatedAt = now,
             )
+            val stagedDel = TodoTask(
+                id = "m-staged-del",
+                uid = "u-staged-del",
+                collectionId = "local",
+                summary = "Cancelled staged create",
+                updatedAt = now,
+            )
             repository.applyRemoteSyncResult(oldCol, listOf(clean, dupDirtyOld, reusedUpdateOld, reusedDeleteOld))
             repository.applyRemoteSyncResult(newCol, listOf(dupCleanNew))
             repository.upsertLocalTask(dupDirtyOld.copy(summary = "Old dirty edit local"))
@@ -1369,6 +1376,10 @@ class WearDoDatabaseAndRepositoryTest {
             repository.upsertLocalTask(staged)
             val stagedSeq = repository.getPendingOperations().single { it.taskId == staged.id }.seqId
             assertThat(repository.stagePendingCreate(staged.id, stagedSeq, oldCol, "${oldCol}staged.ics")).isTrue()
+            repository.upsertLocalTask(stagedDel)
+            val stagedDelSeq = repository.getPendingOperations().single { it.taskId == stagedDel.id }.seqId
+            assertThat(repository.stagePendingCreate(stagedDel.id, stagedDelSeq, oldCol, "${oldCol}staged-del.ics")).isTrue()
+            repository.deleteLocalTask(stagedDel.id)
 
             val verifiedMembers = listOf(
                 dupDirtyOld.copy(
@@ -1391,6 +1402,14 @@ class WearDoDatabaseAndRepositoryTest {
                     summary = "Replacement delete task",
                     etag = "\"e-same-del\"",
                     remoteHref = "${newCol}reused-del.ics",
+                ),
+                TodoTask(
+                    id = "srv-existing-same-uid",
+                    uid = "u-staged-del",
+                    collectionId = newCol,
+                    summary = "Existing task with same UID",
+                    etag = "\"e-existing\"",
+                    remoteHref = "${newCol}existing.ics",
                 ),
             )
             repository.migrateCollectionUrl(
@@ -1433,11 +1452,22 @@ class WearDoDatabaseAndRepositoryTest {
             assertThat(reusedDelTask.collectionId).isEqualTo(newCol)
             assertThat(reusedDelTask.syncState).isEqualTo(SyncState.CONFLICT)
             assertThat(reusedDelTask.etag).isNull()
-            assertThat(reusedDelTask.remoteHref).isNull()
+            assertThat(reusedDelTask.remoteHref).isEqualTo("${newCol}reused-del.ics")
             val reusedDelMut = repository.getPendingOperations().single { it.taskId == "m-reused-del" }
             assertThat(reusedDelMut.collectionId).isEqualTo(newCol)
             assertThat(reusedDelMut.expectedEtag).isNull()
-            assertThat(reusedDelMut.remoteHref).isNull()
+            assertThat(reusedDelMut.remoteHref).isEqualTo("${newCol}reused-del.ics")
+
+            val stagedDelTask = repository.getTask(stagedDel.id)!!
+            assertThat(stagedDelTask.collectionId).isEqualTo(newCol)
+            assertThat(stagedDelTask.syncState).isEqualTo(SyncState.CONFLICT)
+            assertThat(stagedDelTask.etag).isNull()
+            assertThat(stagedDelTask.remoteHref).isEqualTo("${newCol}staged-del.ics")
+            val stagedDelMut = repository.getPendingOperations().single { it.taskId == stagedDel.id }
+            assertThat(stagedDelMut.collectionId).isEqualTo(newCol)
+            assertThat(stagedDelMut.expectedEtag).isNull()
+            assertThat(stagedDelMut.remoteHref).isEqualTo("${newCol}staged-del.ics")
+            assertThat(stagedDelMut.attemptedCreateHref).isEqualTo("${newCol}staged-del.ics")
 
             val stagedTask = repository.getTask(staged.id)!!
             assertThat(stagedTask.collectionId).isEqualTo("local")

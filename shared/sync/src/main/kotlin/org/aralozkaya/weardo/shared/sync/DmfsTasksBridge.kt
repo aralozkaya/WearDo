@@ -129,6 +129,7 @@ data class DmfsUpsertResult(
     val rowId: String,
     val collectionId: String,
     val created: Boolean = true,
+    val replaced: Boolean = false,
 )
 
 enum class DmfsDeleteResult {
@@ -154,6 +155,10 @@ interface DmfsTasksBridge {
     }
     suspend fun createTaskWithCollection(task: TodoTask): DmfsUpsertResult? =
         upsertTaskWithCollection(task)
+    suspend fun updateTaskWithCollection(
+        task: TodoTask,
+        expectedRemoteHref: String? = task.remoteHref,
+    ): DmfsUpsertResult? = upsertTaskWithCollection(task)
     suspend fun deleteTask(taskUid: String, collectionId: String): Boolean
     // UID-only adapters cannot safely act on a delete bound to a specific provider row.
     suspend fun deleteTaskResult(taskUid: String, collectionId: String, expectedRemoteHref: String? = null): DmfsDeleteResult {
@@ -315,7 +320,22 @@ class ContentResolverDmfsTasksBridge(
     override suspend fun createTaskWithCollection(task: TodoTask): DmfsUpsertResult? =
         writeTaskInternal(task, createOnly = true)
 
-    private suspend fun writeTaskInternal(task: TodoTask, createOnly: Boolean): DmfsUpsertResult? = withContext(ioDispatcher) {
+    override suspend fun updateTaskWithCollection(
+        task: TodoTask,
+        expectedRemoteHref: String?,
+    ): DmfsUpsertResult? = writeTaskInternal(task, createOnly = false, expectedRemoteHref = expectedRemoteHref)
+
+    private data class WriteTaskRowResult(
+        val rowId: Long,
+        val inserted: Boolean,
+        val replaced: Boolean = false,
+    )
+
+    private suspend fun writeTaskInternal(
+        task: TodoTask,
+        createOnly: Boolean,
+        expectedRemoteHref: String? = null,
+    ): DmfsUpsertResult? = withContext(ioDispatcher) {
         val absoluteTimes = if (ReminderTriggerCalculator.isTaskEligibleForReminders(task)) {
             task.reminders.mapNotNull { it.triggerAt?.toEpochMilli() }
         } else emptyList()
@@ -331,9 +351,17 @@ class ContentResolverDmfsTasksBridge(
         var inserted: Boolean
         while (true) {
             try {
-                val written = writeTaskRows(task, targetListId, createOnly)
-                rowId = written.first
-                inserted = written.second
+                val written = writeTaskRows(task, targetListId, createOnly, expectedRemoteHref)
+                if (written.replaced) {
+                    return@withContext DmfsUpsertResult(
+                        rowId = if (written.rowId > 0) written.rowId.toString() else "",
+                        collectionId = resolvedCollectionId,
+                        created = false,
+                        replaced = true,
+                    )
+                }
+                rowId = written.rowId
+                inserted = written.inserted
                 break
             } catch (ex: OperationApplicationException) {
                 if (attempt++ >= MAX_BATCH_ATTEMPTS) throw ex
@@ -360,10 +388,25 @@ class ContentResolverDmfsTasksBridge(
         DmfsUpsertResult(rowId = rowId.toString(), collectionId = resolvedCollectionId, created = inserted)
     }
 
-    private fun writeTaskRows(task: TodoTask, targetListId: Long, createOnly: Boolean): Pair<Long, Boolean> {
+    private fun writeTaskRows(
+        task: TodoTask,
+        targetListId: Long,
+        createOnly: Boolean,
+        expectedRemoteHref: String? = null,
+    ): WriteTaskRowResult {
         val existingRowId = findTaskRowIdByUid(task.uid, targetListId)
         if (createOnly && existingRowId != null) {
-            return existingRowId to false
+            return WriteTaskRowResult(existingRowId, inserted = false)
+        }
+        if (!createOnly && !expectedRemoteHref.isNullOrBlank()) {
+            val prefix = "${DmfsTasksContract.TASKS_URI}/"
+            val expectedRowId = expectedRemoteHref.removePrefix(prefix)
+                .takeIf { expectedRemoteHref.startsWith(prefix) }
+                ?.toLongOrNull()
+                ?.takeIf { it > 0L }
+            if (expectedRowId == null || existingRowId != expectedRowId) {
+                return WriteTaskRowResult(existingRowId ?: -1L, inserted = false, replaced = true)
+            }
         }
         val parentRowId = task.parentUid?.let {
             findTaskRowIdByUid(it, targetListId) ?: findTaskRowIdByUid(it)
@@ -417,9 +460,9 @@ class ContentResolverDmfsTasksBridge(
         children.insertTaskPropertiesAndAlarms(task, categories)
         val result = applyTaskBatch(targetListId, existingRowId, children, parent.withValues(values), deletes, asserts)
         return if (existingRowId == null) {
-            ContentUris.parseId(checkNotNull(result.uri)) to true
+            WriteTaskRowResult(ContentUris.parseId(checkNotNull(result.uri)), inserted = true)
         } else {
-            existingRowId to false
+            WriteTaskRowResult(existingRowId, inserted = false)
         }
     }
 

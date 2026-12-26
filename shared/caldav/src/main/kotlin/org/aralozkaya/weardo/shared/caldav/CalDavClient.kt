@@ -118,6 +118,7 @@ class CalDavClient(
             credentials = credentials,
             authorizedOrigin = trustedOrigin,
             authorizedCollectionUrl = authorizedCollectionUrl,
+            allowRedirects = false,
         ) { response ->
             when {
                 response.code == 404 || response.code == 410 -> CalDavTaskLookup.NotFound
@@ -216,6 +217,7 @@ class CalDavClient(
             credentials = credentials,
             authorizedOrigin = trustedOrigin,
             authorizedCollectionUrl = baseUrl,
+            allowRedirects = false,
         ) { response ->
             when {
                 response.code == 412 -> {
@@ -291,6 +293,7 @@ class CalDavClient(
             credentials = credentials,
             authorizedOrigin = trustedOrigin,
             authorizedCollectionUrl = authorizedCollectionUrl,
+            allowRedirects = false,
         ) { response ->
             when {
                 response.code == 412 -> {
@@ -565,6 +568,7 @@ class CalDavClient(
         credentials: CalDavCredentials,
         authorizedOrigin: HttpUrl = initialUrl,
         authorizedCollectionUrl: HttpUrl? = null,
+        allowRedirects: Boolean = true,
         handler: (Response) -> T,
     ): T = executeWithRedirectsTracked(
         initialUrl = initialUrl,
@@ -574,6 +578,7 @@ class CalDavClient(
         credentials = credentials,
         authorizedOrigin = authorizedOrigin,
         authorizedCollectionUrl = authorizedCollectionUrl,
+        allowRedirects = allowRedirects,
         handler = handler,
     ).value
 
@@ -585,6 +590,7 @@ class CalDavClient(
         credentials: CalDavCredentials,
         authorizedOrigin: HttpUrl = initialUrl,
         authorizedCollectionUrl: HttpUrl? = null,
+        allowRedirects: Boolean = true,
         handler: (Response) -> T,
     ): RedirectedResult<T> {
         var currentUrl = initialUrl
@@ -656,6 +662,11 @@ class CalDavClient(
                                 throw CalDavRedirectOutsideCollectionException(message)
                             }
                             throw CalDavSecurityException(message)
+                        }
+                        if (!allowRedirects) {
+                            throw CalDavSecurityException(
+                                "Refusing CalDAV $method redirect from $currentUrl to $nextUrl.",
+                            )
                         }
                         redirected = true
                         if (response.code != 301 && response.code != 308) {

@@ -1206,6 +1206,82 @@ class DmfsTasksBridgeAndDavx5Test {
             assertThat(taskRepository.getTask("local-amb")?.syncState).isEqualTo(SyncState.CONFLICT)
         }
 
+    @Test
+    fun davx5_cancelledStagedCreate_whenListDisabled_preservesDeleteCleanupRecord() =
+        runTest(testDispatcher) {
+            val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+                .create(DmfsTasksContract.AUTHORITY).get()
+            val listId = provider.insertTaskList("Work")
+            val collection = ContentResolverDmfsTasksBridge.collectionIdForList(listId)
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+
+            val task = TodoTask(id = "staged-disabled", uid = "uid-staged-disabled", collectionId = "local", summary = "Staged create")
+            taskRepository.upsertLocalTask(task)
+            val seqId = taskRepository.getPendingOperations().single { it.taskId == task.id }.seqId
+            assertThat(taskRepository.stagePendingCreate(task.id, seqId, collection, attemptedHref = "")).isTrue()
+            taskRepository.deleteLocalTask(task.id)
+
+            // Provider already committed the row before crash; list is now disabled.
+            provider.insertRawTask(
+                ContentValues().apply {
+                    put(DmfsTasksContract.Tasks.LIST_ID, listId)
+                    put(DmfsTasksContract.Tasks.UID, "uid-staged-disabled")
+                    put(DmfsTasksContract.Tasks.TITLE, "Staged create")
+                },
+            )
+            provider.setListSyncEnabled(listId, enabled = false)
+
+            val disabledOutcome = coordinator.syncNow(SyncTrigger.PERIODIC)
+            assertThat(disabledOutcome).isInstanceOf(SyncOutcome.Failure::class.java)
+            assertThat((disabledOutcome as SyncOutcome.Failure).retryable).isFalse()
+            assertThat(taskRepository.getPendingOperations().any {
+                it.taskId == task.id && it.operation == MutationOperation.DELETE
+            }).isTrue()
+
+            // Re-enable the list: recovery now sees the surviving row and marks CONFLICT instead of dropping cleanup.
+            provider.setListSyncEnabled(listId, enabled = true)
+            val reenabledOutcome = coordinator.syncNow(SyncTrigger.PERIODIC)
+            assertThat(reenabledOutcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            assertThat(taskRepository.getTask(task.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+            assertThat(taskRepository.getPendingOperations().any {
+                it.taskId == task.id && it.operation == MutationOperation.DELETE
+            }).isTrue()
+        }
+
+    @Test
+    fun davx5_queuedUpdate_whenOriginalRowReplacedBySameUid_marksConflictWithoutOverwritingSuccessor() =
+        runTest(testDispatcher) {
+            val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+                .create(DmfsTasksContract.AUTHORITY).get()
+            val listId = provider.insertTaskList("Tasks")
+            val collection = ContentResolverDmfsTasksBridge.collectionIdForList(listId)
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+
+            val original = TodoTask(id = "uid-upd-replace", uid = "uid-upd-replace", collectionId = collection, summary = "Original")
+            bridge.upsertTask(original)
+            assertThat(coordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Success::class.java)
+
+            val synced = taskRepository.getTask(original.id)!!
+            taskRepository.upsertLocalTask(synced.copy(summary = "Local edit on original"))
+
+            // Delete original provider row and insert a successor row carrying the same UID.
+            assertThat(bridge.deleteTask(original.uid, collection)).isTrue()
+            val successorRowId = provider.insertRawTask(
+                ContentValues().apply {
+                    put(DmfsTasksContract.Tasks.LIST_ID, listId)
+                    put(DmfsTasksContract.Tasks.UID, "uid-upd-replace")
+                    put(DmfsTasksContract.Tasks.TITLE, "Successor row")
+                },
+            )
+
+            val outcome = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+            assertThat(outcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            assertThat((outcome as SyncOutcome.PartialConflict).conflictCount).isEqualTo(1)
+            assertThat(taskRepository.getTask(original.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+            val successor = provider.allTaskRows().single { it[DmfsTasksContract.Tasks.ID] == successorRowId }
+            assertThat(successor[DmfsTasksContract.Tasks.TITLE]).isEqualTo("Successor row")
+        }
+
     class TestDmfsProvider : ContentProvider() {
         var denyRead = false
         var rejectAlarmsQuery = false

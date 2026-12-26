@@ -1126,16 +1126,58 @@ class CalDavClientTest {
     }
 
     @Test
-    fun upsertTaskWithUrl_returnsRedirectedFinalUrl() = runTest(testDispatcher) {
+    fun upsertAndDeleteTask_memberRedirectWithinCollection_isRejectedWithoutFollowing() = runTest(testDispatcher) {
         val server = serverRule.server
-        val collectionUrl = server.url("/dav/tasks/").toString()
-        val task = TodoTask(id = "u-put-redir", uid = "u-put-redir", collectionId = collectionUrl, summary = "Moved")
-        server.enqueue(MockResponse.Builder().code(307).addHeader("Location", "/dav/tasks/canonical.ics").build())
-        server.enqueue(MockResponse.Builder().code(201).addHeader("ETag", "\"etag-moved\"").build())
+        val collectionHttp = server.url("/dav/tasks/")
+        val collectionUrl = collectionHttp.toString()
+        val requestedTargets = mutableListOf<String>()
+        server.dispatcher = object : mockwebserver3.Dispatcher() {
+            override fun dispatch(request: mockwebserver3.RecordedRequest): MockResponse {
+                requestedTargets += "${request.method} ${request.target}"
+                val code = if (request.target.endsWith("perm.ics")) 301 else 307
+                return MockResponse.Builder()
+                    .code(code)
+                    .addHeader("Location", "/dav/tasks/canonical.ics")
+                    .build()
+            }
+        }
 
-        val result = client.upsertTaskWithUrl(collectionUrl, task, creds)
-        assertThat(result.etag).isEqualTo("\"etag-moved\"")
-        assertThat(result.finalUrl).endsWith("/dav/tasks/canonical.ics")
+        val createTask = TodoTask(id = "u-create", uid = "u-create", collectionId = collectionUrl, summary = "Create")
+        val createErr = runCatching { client.upsertTaskWithUrl(collectionUrl, createTask, creds) }.exceptionOrNull()
+        assertThat(createErr).isInstanceOf(CalDavSecurityException::class.java)
+
+        val updateTask = TodoTask(
+            id = "u-upd",
+            uid = "u-upd",
+            collectionId = collectionUrl,
+            summary = "Update",
+            etag = "\"e-1\"",
+            remoteHref = "${collectionUrl}perm.ics",
+        )
+        val updateErr = runCatching { client.upsertTaskWithUrl(collectionUrl, updateTask, creds) }.exceptionOrNull()
+        assertThat(updateErr).isInstanceOf(CalDavSecurityException::class.java)
+
+        val deleteErr = runCatching {
+            client.deleteTask(
+                taskUrl = "${collectionUrl}u-del.ics",
+                etag = "\"e-1\"",
+                credentials = creds,
+                authorizedCollectionUrl = collectionHttp,
+            )
+        }.exceptionOrNull()
+        assertThat(deleteErr).isInstanceOf(CalDavSecurityException::class.java)
+
+        val getErr = runCatching {
+            client.fetchTask(
+                taskUrl = "${collectionUrl}perm.ics",
+                collectionId = collectionUrl,
+                credentials = creds,
+                authorizedCollectionUrl = collectionHttp,
+            )
+        }.exceptionOrNull()
+        assertThat(getErr).isInstanceOf(CalDavSecurityException::class.java)
+
+        assertThat(requestedTargets.none { it.contains("canonical.ics") }).isTrue()
     }
 
     @Test

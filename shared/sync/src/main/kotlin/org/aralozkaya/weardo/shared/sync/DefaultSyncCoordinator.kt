@@ -401,27 +401,38 @@ class DefaultSyncCoordinator(
                             } else {
                                 targetCollectionId
                             }
-                            if (resolvedCol != null) {
-                                val expectedHref = pendingDelete?.remoteHref?.takeIf { it.isNotBlank() }
-                                    ?: task.remoteHref?.takeIf { it.isNotBlank() }
-                                    ?: bridge.fetchAllTasks().tasksByCollectionId[resolvedCol]
-                                        .orEmpty()
-                                        .firstOrNull {
-                                            it.uid == task.uid &&
-                                                it.recurrenceId.orEmpty() == task.recurrenceId.orEmpty()
-                                        }
-                                        ?.remoteHref
-                                if (expectedHref != null) {
-                                    when (bridge.deleteTaskResult(task.uid, resolvedCol, expectedHref)) {
-                                        DmfsDeleteResult.DELETED,
-                                        DmfsDeleteResult.ALREADY_ABSENT,
-                                        DmfsDeleteResult.REPLACED -> Unit
-                                        DmfsDeleteResult.FAILED -> {
-                                            return@withSyncAccount SyncOutcome.Failure(
-                                                reason = "DAVx5 provider failed to delete task ${task.uid}.",
-                                                retryable = true,
-                                            )
-                                        }
+                            if (resolvedCol == null) {
+                                return@withSyncAccount SyncOutcome.Failure(
+                                    reason = "Target DAVx5 task list is unavailable or disabled.",
+                                    retryable = false,
+                                )
+                            }
+                            val rawExpectedHref = pendingDelete?.remoteHref?.takeIf { it.isNotBlank() }
+                                ?: task.remoteHref?.takeIf { it.isNotBlank() }
+                            val expectedHref = if (rawExpectedHref != null) {
+                                rawExpectedHref
+                            } else {
+                                val probe = bridge.fetchAllTasks()
+                                val collectionTasks = probe.tasksByCollectionId[resolvedCol]
+                                    ?: return@withSyncAccount SyncOutcome.Failure(
+                                        reason = "Target DAVx5 task list is unavailable or disabled.",
+                                        retryable = false,
+                                    )
+                                collectionTasks.firstOrNull {
+                                    it.uid == task.uid &&
+                                        it.recurrenceId.orEmpty() == task.recurrenceId.orEmpty()
+                                }?.remoteHref
+                            }
+                            if (expectedHref != null) {
+                                when (bridge.deleteTaskResult(task.uid, resolvedCol, expectedHref)) {
+                                    DmfsDeleteResult.DELETED,
+                                    DmfsDeleteResult.ALREADY_ABSENT,
+                                    DmfsDeleteResult.REPLACED -> Unit
+                                    DmfsDeleteResult.FAILED -> {
+                                        return@withSyncAccount SyncOutcome.Failure(
+                                            reason = "DAVx5 provider failed to delete task ${task.uid}.",
+                                            retryable = true,
+                                        )
                                     }
                                 }
                             }
@@ -925,6 +936,9 @@ class DefaultSyncCoordinator(
     private suspend fun syncDirectCalDav(
         config: SyncConfig,
         allowRedirectRetry: Boolean = true,
+        priorPushedCount: Int = 0,
+        priorConflictCount: Int = 0,
+        priorConflictMessage: String? = null,
     ): SyncOutcome {
         return try {
             val serverUrl = config.serverUrl.trim()
@@ -963,13 +977,20 @@ class DefaultSyncCoordinator(
             }
 
             if (targetCollections.isEmpty()) {
-                return SyncOutcome.Success(syncedCollections = 0, pulledTasks = 0, pushedMutations = 0)
+                return if (priorConflictCount > 0) {
+                    SyncOutcome.PartialConflict(
+                        conflictCount = priorConflictCount,
+                        message = priorConflictMessage ?: "$priorConflictCount task(s) had server ETag conflicts (HTTP 412).",
+                    )
+                } else {
+                    SyncOutcome.Success(syncedCollections = 0, pulledTasks = 0, pushedMutations = priorPushedCount)
+                }
             }
 
             val defaultCollectionUrl = targetCollections.first()
-            var pushedCount = 0
-            var conflictCount = 0
-            var lastConflictMessage: String? = null
+            var pushedCount = priorPushedCount
+            var conflictCount = priorConflictCount
+            var lastConflictMessage: String? = priorConflictMessage
 
             val pendingMutations = taskRepository.getPendingOperations()
             for (mutation in pendingMutations) {
@@ -1233,8 +1254,18 @@ class DefaultSyncCoordinator(
                         )
                     } catch (ce: CancellationException) {
                         throw ce
-                    } catch (_: Exception) {
-                        return failureFromException(redirectEx, "Insecure CalDAV request rejected.", retryable = false)
+                    } catch (auth: CalDavAuthException) {
+                        return failureFromException(auth, "Authentication failed while fetching tasks.", retryable = false)
+                    } catch (sec: CalDavSecurityException) {
+                        return failureFromException(sec, "Insecure CalDAV request rejected.", retryable = false)
+                    } catch (parse: IcsParseException) {
+                        return failureFromException(parse, "Malformed iCalendar response while fetching tasks.", retryable = false)
+                    } catch (parse: CalDavParseException) {
+                        return failureFromException(parse, "Malformed CalDAV response while fetching tasks.", retryable = false)
+                    } catch (ex: CalDavException) {
+                        return failureFromException(ex, "Failed fetching tasks from $collectionUrl.", retryable = true)
+                    } catch (ex: Exception) {
+                        return failureFromException(ex, "Failed fetching tasks from $collectionUrl.", retryable = true)
                     }
                     val effectiveCollectionUrl = try {
                         validateReportResult(
@@ -1260,7 +1291,13 @@ class DefaultSyncCoordinator(
                         remoteTasks = probeResult.tasks,
                         deleteMissingSyncedTasks = true,
                     )
-                    return syncDirectCalDav(settingsRepository.getSyncConfig(), allowRedirectRetry = false)
+                    return syncDirectCalDav(
+                        config = settingsRepository.getSyncConfig(),
+                        allowRedirectRetry = false,
+                        priorPushedCount = pushedCount,
+                        priorConflictCount = conflictCount,
+                        priorConflictMessage = lastConflictMessage,
+                    )
                 } catch (sec: CalDavSecurityException) {
                     return failureFromException(sec, "Insecure CalDAV request rejected.", retryable = false)
                 } catch (parse: IcsParseException) {
@@ -1473,9 +1510,20 @@ class DefaultSyncCoordinator(
                             }
                             bridge.createTaskWithCollection(payloadForBridge)
                         } else {
-                            bridge.upsertTaskWithCollection(effectivePayload)
+                            val expectedRemoteHref = mutation.remoteHref?.takeIf { it.isNotBlank() }
+                                ?: effectivePayload.remoteHref?.takeIf { it.isNotBlank() }
+                                ?: currentTask?.remoteHref?.takeIf { it.isNotBlank() }
+                            bridge.updateTaskWithCollection(effectivePayload, expectedRemoteHref)
                         }
                         if (upsertResult != null) {
+                            if (upsertResult.replaced) {
+                                val reason = "Original DAVx5 task row for ${mutation.taskUid} was replaced or removed."
+                                if (taskRepository.markMutationConflict(mutation.taskId, reason, stagedMutation)) {
+                                    conflictCount++
+                                    lastConflictMessage = reason
+                                }
+                                continue
+                            }
                             val rowId = upsertResult.rowId
                             val resolvedCollectionId = upsertResult.collectionId
                             val resolvedHref = "${DmfsTasksContract.TASKS_URI}/$rowId"
@@ -1633,12 +1681,16 @@ class DefaultSyncCoordinator(
                                 continue
                             }
                             val probe = bridge.fetchAllTasks()
-                            val matches = probe.tasksByCollectionId[mutation.collectionId]
-                                .orEmpty()
-                                .filter {
-                                    it.uid == mutation.taskUid &&
-                                        it.recurrenceId.orEmpty() == stagedPayload.recurrenceId.orEmpty()
-                                }
+                            val collectionTasks = probe.tasksByCollectionId[mutation.collectionId]
+                            if (collectionTasks == null) {
+                                val reason = "Target DAVx5 task list is unavailable or disabled."
+                                taskRepository.markMutationRetry(mutation.seqId, reason)
+                                return SyncOutcome.Failure(reason = reason, retryable = false)
+                            }
+                            val matches = collectionTasks.filter {
+                                it.uid == mutation.taskUid &&
+                                    it.recurrenceId.orEmpty() == stagedPayload.recurrenceId.orEmpty()
+                            }
                             if (matches.isEmpty()) {
                                 taskRepository.markMutationSynced(
                                     taskId = mutation.taskId,
