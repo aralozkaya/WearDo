@@ -1213,6 +1213,8 @@ class DmfsTasksBridgeAndDavx5Test {
                 .create(DmfsTasksContract.AUTHORITY).get()
             val listId = provider.insertTaskList("Work")
             val collection = ContentResolverDmfsTasksBridge.collectionIdForList(listId)
+            val otherListId = provider.insertTaskList("Personal")
+            val otherCollection = ContentResolverDmfsTasksBridge.collectionIdForList(otherListId)
             settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
 
             val task = TodoTask(id = "staged-disabled", uid = "uid-staged-disabled", collectionId = "local", summary = "Staged create")
@@ -1220,6 +1222,24 @@ class DmfsTasksBridgeAndDavx5Test {
             val seqId = taskRepository.getPendingOperations().single { it.taskId == task.id }.seqId
             assertThat(taskRepository.stagePendingCreate(task.id, seqId, collection, attemptedHref = "")).isTrue()
             taskRepository.deleteLocalTask(task.id)
+
+            // Queue an unrelated mutation for an enabled list AFTER the disabled list's cleanup record.
+            taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "push-other",
+                    uid = "uid-push-other",
+                    collectionId = otherCollection,
+                    summary = "Pushed to enabled list",
+                ),
+            )
+            // Provider already has a task in the enabled list to be pulled.
+            provider.insertRawTask(
+                ContentValues().apply {
+                    put(DmfsTasksContract.Tasks.LIST_ID, otherListId)
+                    put(DmfsTasksContract.Tasks.UID, "uid-pulled-other")
+                    put(DmfsTasksContract.Tasks.TITLE, "Pulled from enabled list")
+                },
+            )
 
             // Provider already committed the row before crash; list is now disabled.
             provider.insertRawTask(
@@ -1237,6 +1257,12 @@ class DmfsTasksBridgeAndDavx5Test {
             assertThat(taskRepository.getPendingOperations().any {
                 it.taskId == task.id && it.operation == MutationOperation.DELETE
             }).isTrue()
+            // Unrelated enabled list was NOT blocked: push and pull both completed.
+            assertThat(provider.allTaskRows().any {
+                it[DmfsTasksContract.Tasks.LIST_ID] == otherListId &&
+                    it[DmfsTasksContract.Tasks.UID] == "uid-push-other"
+            }).isTrue()
+            assertThat(taskRepository.getTask("uid-pulled-other")?.summary).isEqualTo("Pulled from enabled list")
 
             // Re-enable the list: recovery now sees the surviving row and marks CONFLICT instead of dropping cleanup.
             provider.setListSyncEnabled(listId, enabled = true)

@@ -1660,11 +1660,10 @@ class DefaultSyncCoordinator(
                             }
                             pushedCount++
                         } else {
-                            taskRepository.markMutationRetry(mutation.seqId, "Target DAVx5 task list is unavailable or disabled.")
-                            return SyncOutcome.Failure(
-                                reason = "Target DAVx5 task list is unavailable or disabled.",
-                                retryable = false,
-                            )
+                            val reason = "Target DAVx5 task list is unavailable or disabled."
+                            taskRepository.markMutationRetry(mutation.seqId, reason)
+                            blockedTaskIds += mutation.taskId
+                            blockedFailure = blockedFailure ?: SyncOutcome.Failure(reason = reason, retryable = false)
                         }
                     }
                     MutationOperation.DELETE -> {
@@ -1685,7 +1684,9 @@ class DefaultSyncCoordinator(
                             if (collectionTasks == null) {
                                 val reason = "Target DAVx5 task list is unavailable or disabled."
                                 taskRepository.markMutationRetry(mutation.seqId, reason)
-                                return SyncOutcome.Failure(reason = reason, retryable = false)
+                                blockedTaskIds += mutation.taskId
+                                blockedFailure = blockedFailure ?: SyncOutcome.Failure(reason = reason, retryable = false)
+                                continue
                             }
                             val matches = collectionTasks.filter {
                                 it.uid == mutation.taskUid &&
