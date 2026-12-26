@@ -1331,6 +1331,27 @@ class WearDoDatabaseAndRepositoryTest {
                 summary = "Old dirty edit",
                 etag = "\"e-do\"",
                 remoteHref = "${oldCol}dup.ics",
+                syncState = SyncState.SYNCED,
+                updatedAt = now,
+            )
+            val reusedUpdateOld = TodoTask(
+                id = "m-reused-upd",
+                uid = "u-reused-upd",
+                collectionId = oldCol,
+                summary = "Old update before reuse",
+                etag = "\"e-same\"",
+                remoteHref = "${oldCol}reused-upd.ics",
+                syncState = SyncState.SYNCED,
+                updatedAt = now,
+            )
+            val reusedDeleteOld = TodoTask(
+                id = "m-reused-del",
+                uid = "u-reused-del",
+                collectionId = oldCol,
+                summary = "Old delete before reuse",
+                etag = "\"e-same-del\"",
+                remoteHref = "${oldCol}reused-del.ics",
+                syncState = SyncState.SYNCED,
                 updatedAt = now,
             )
             val staged = TodoTask(
@@ -1340,16 +1361,44 @@ class WearDoDatabaseAndRepositoryTest {
                 summary = "Staged create",
                 updatedAt = now,
             )
-            repository.applyRemoteSyncResult(oldCol, listOf(clean))
+            repository.applyRemoteSyncResult(oldCol, listOf(clean, dupDirtyOld, reusedUpdateOld, reusedDeleteOld))
             repository.applyRemoteSyncResult(newCol, listOf(dupCleanNew))
-            repository.upsertLocalTask(dupDirtyOld)
+            repository.upsertLocalTask(dupDirtyOld.copy(summary = "Old dirty edit local"))
+            repository.upsertLocalTask(reusedUpdateOld.copy(summary = "Local edit on reused slot"))
+            repository.deleteLocalTask(reusedDeleteOld.id)
             repository.upsertLocalTask(staged)
             val stagedSeq = repository.getPendingOperations().single { it.taskId == staged.id }.seqId
             assertThat(repository.stagePendingCreate(staged.id, stagedSeq, oldCol, "${oldCol}staged.ics")).isTrue()
 
-            repository.migrateCollectionUrl(oldCol, newCol) { href ->
-                href?.replace(oldCol, newCol)
-            }
+            val verifiedMembers = listOf(
+                dupDirtyOld.copy(
+                    collectionId = newCol,
+                    remoteHref = "${newCol}dup.ics",
+                    etag = "\"e-do\"",
+                ),
+                TodoTask(
+                    id = "srv-reused-upd",
+                    uid = "u-replacement-upd",
+                    collectionId = newCol,
+                    summary = "Replacement task",
+                    etag = "\"e-same\"",
+                    remoteHref = "${newCol}reused-upd.ics",
+                ),
+                TodoTask(
+                    id = "srv-reused-del",
+                    uid = "u-replacement-del",
+                    collectionId = newCol,
+                    summary = "Replacement delete task",
+                    etag = "\"e-same-del\"",
+                    remoteHref = "${newCol}reused-del.ics",
+                ),
+            )
+            repository.migrateCollectionUrl(
+                oldCollectionId = oldCol,
+                newCollectionId = newCol,
+                rebaseHref = { href -> href?.replace(oldCol, newCol) },
+                verifiedMembers = verifiedMembers,
+            )
 
             val migratedClean = repository.getTask("m-clean")!!
             assertThat(migratedClean.collectionId).isEqualTo(newCol)
@@ -1358,19 +1407,47 @@ class WearDoDatabaseAndRepositoryTest {
 
             val migratedDirty = repository.getTask("m-dup-old")!!
             assertThat(migratedDirty.collectionId).isEqualTo(newCol)
-            assertThat(migratedDirty.summary).isEqualTo("Old dirty edit")
+            assertThat(migratedDirty.summary).isEqualTo("Old dirty edit local")
+            assertThat(migratedDirty.syncState).isEqualTo(SyncState.PENDING_UPDATE)
             assertThat(migratedDirty.remoteHref).isEqualTo("${newCol}dup.ics")
             assertThat(repository.getTask("m-dup-new")).isNull()
 
             val dirtyMut = repository.getPendingOperations().single { it.taskId == "m-dup-old" }
             assertThat(dirtyMut.collectionId).isEqualTo(newCol)
             assertThat(dirtyMut.remoteHref).isEqualTo("${newCol}dup.ics")
+            assertThat(dirtyMut.expectedEtag).isEqualTo("\"e-do\"")
             assertThat(dirtyMut.payload?.collectionId).isEqualTo(newCol)
             assertThat(dirtyMut.payload?.remoteHref).isEqualTo("${newCol}dup.ics")
 
+            val reusedUpdTask = repository.getTask("m-reused-upd")!!
+            assertThat(reusedUpdTask.collectionId).isEqualTo(newCol)
+            assertThat(reusedUpdTask.syncState).isEqualTo(SyncState.CONFLICT)
+            assertThat(reusedUpdTask.etag).isNull()
+            assertThat(reusedUpdTask.remoteHref).isNull()
+            val reusedUpdMut = repository.getPendingOperations().single { it.taskId == "m-reused-upd" }
+            assertThat(reusedUpdMut.collectionId).isEqualTo(newCol)
+            assertThat(reusedUpdMut.expectedEtag).isNull()
+            assertThat(reusedUpdMut.remoteHref).isNull()
+
+            val reusedDelTask = repository.getTask("m-reused-del")!!
+            assertThat(reusedDelTask.collectionId).isEqualTo(newCol)
+            assertThat(reusedDelTask.syncState).isEqualTo(SyncState.CONFLICT)
+            assertThat(reusedDelTask.etag).isNull()
+            assertThat(reusedDelTask.remoteHref).isNull()
+            val reusedDelMut = repository.getPendingOperations().single { it.taskId == "m-reused-del" }
+            assertThat(reusedDelMut.collectionId).isEqualTo(newCol)
+            assertThat(reusedDelMut.expectedEtag).isNull()
+            assertThat(reusedDelMut.remoteHref).isNull()
+
+            val stagedTask = repository.getTask(staged.id)!!
+            assertThat(stagedTask.collectionId).isEqualTo("local")
+            assertThat(stagedTask.syncState).isEqualTo(SyncState.CONFLICT)
+            assertThat(stagedTask.etag).isNull()
+            assertThat(stagedTask.remoteHref).isNull()
             val stagedMut = repository.getPendingOperations().single { it.taskId == staged.id }
             assertThat(stagedMut.collectionId).isEqualTo(newCol)
-            assertThat(stagedMut.remoteHref).isEqualTo("${newCol}staged.ics")
+            assertThat(stagedMut.remoteHref).isNull()
+            assertThat(stagedMut.expectedEtag).isNull()
             assertThat(stagedMut.attemptedCreateHref).isEqualTo("${newCol}staged.ics")
         }
 }

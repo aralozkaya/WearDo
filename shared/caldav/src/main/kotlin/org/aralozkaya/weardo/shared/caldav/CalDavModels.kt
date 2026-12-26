@@ -28,9 +28,13 @@ class CalDavHttpException(
     message: String,
 ) : CalDavException(message)
 
-class CalDavSecurityException(
+open class CalDavSecurityException(
     message: String,
 ) : CalDavException(message)
+
+class CalDavRedirectOutsideCollectionException(
+    message: String,
+) : CalDavSecurityException(message)
 
 open class CalDavParseException(
     message: String,

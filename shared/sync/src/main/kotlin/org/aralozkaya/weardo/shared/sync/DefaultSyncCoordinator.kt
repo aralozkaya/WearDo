@@ -19,6 +19,7 @@ import org.aralozkaya.weardo.shared.caldav.CalDavException
 import org.aralozkaya.weardo.shared.caldav.CalDavFetchResult
 import org.aralozkaya.weardo.shared.caldav.CalDavNotFoundException
 import org.aralozkaya.weardo.shared.caldav.CalDavParseException
+import org.aralozkaya.weardo.shared.caldav.CalDavRedirectOutsideCollectionException
 import org.aralozkaya.weardo.shared.caldav.CalDavSecurityException
 import org.aralozkaya.weardo.shared.caldav.CalDavTaskLookup
 import org.aralozkaya.weardo.shared.caldav.IcsParseException
@@ -185,7 +186,12 @@ class DefaultSyncCoordinator(
                             targetCollections = targetCollections,
                         )
                         if (effectiveCollectionUrl != collectionUrl) {
-                            persistCanonicalCollectionRedirect(config, collectionUrl, effectiveCollectionUrl)
+                            persistCanonicalCollectionRedirect(
+                                config = config,
+                                oldUrl = collectionUrl,
+                                newUrl = effectiveCollectionUrl,
+                                verifiedMembers = fetchResult.tasks,
+                            )
                         }
                         val latestServerTasks = fetchResult.tasks
                         val expectedHref = if (isDeleteConflict) {
@@ -645,7 +651,12 @@ class DefaultSyncCoordinator(
             return failureFromException(sec, "Insecure CalDAV REPORT redirect rejected.", retryable = false)
         }
         if (effectiveCollectionUrl != collectionUrl) {
-            persistCanonicalCollectionRedirect(config, collectionUrl, effectiveCollectionUrl)
+            persistCanonicalCollectionRedirect(
+                config = config,
+                oldUrl = collectionUrl,
+                newUrl = effectiveCollectionUrl,
+                verifiedMembers = fetchResult.tasks,
+            )
         }
         val expectedResolvedUrl = if (pendingDelete != null) {
             val rawHref = pendingDelete.remoteHref?.takeIf { it.isNotBlank() }
@@ -911,7 +922,10 @@ class DefaultSyncCoordinator(
         workScheduler?.cancelPeriodicSync()
     }
 
-    private suspend fun syncDirectCalDav(config: SyncConfig): SyncOutcome {
+    private suspend fun syncDirectCalDav(
+        config: SyncConfig,
+        allowRedirectRetry: Boolean = true,
+    ): SyncOutcome {
         return try {
             val serverUrl = config.serverUrl.trim()
             if (serverUrl.isEmpty()) {
@@ -1207,6 +1221,46 @@ class DefaultSyncCoordinator(
                     }
                 } catch (auth: CalDavAuthException) {
                     return failureFromException(auth, "Authentication failed during sync push.", retryable = false)
+                } catch (redirectEx: CalDavRedirectOutsideCollectionException) {
+                    if (!allowRedirectRetry) {
+                        return failureFromException(redirectEx, "Insecure CalDAV request rejected.", retryable = false)
+                    }
+                    val probeResult = try {
+                        calDavClient.fetchTasks(
+                            collectionUrl = collectionUrl,
+                            credentials = credentials,
+                            authorizedOrigin = serverHttpUrl,
+                        )
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Exception) {
+                        return failureFromException(redirectEx, "Insecure CalDAV request rejected.", retryable = false)
+                    }
+                    val effectiveCollectionUrl = try {
+                        validateReportResult(
+                            requestedCollectionUrl = collectionUrl,
+                            fetchResult = probeResult,
+                            serverHttpUrl = serverHttpUrl,
+                            targetCollections = targetCollections,
+                        )
+                    } catch (_: CalDavSecurityException) {
+                        return failureFromException(redirectEx, "Insecure CalDAV request rejected.", retryable = false)
+                    }
+                    if (effectiveCollectionUrl == collectionUrl) {
+                        return failureFromException(redirectEx, "Insecure CalDAV request rejected.", retryable = false)
+                    }
+                    persistCanonicalCollectionRedirect(
+                        config = config,
+                        oldUrl = collectionUrl,
+                        newUrl = effectiveCollectionUrl,
+                        verifiedMembers = probeResult.tasks,
+                    )
+                    taskRepository.applyRemoteSyncResult(
+                        collectionId = effectiveCollectionUrl,
+                        remoteTasks = probeResult.tasks,
+                        deleteMissingSyncedTasks = true,
+                    )
+                    return syncDirectCalDav(settingsRepository.getSyncConfig(), allowRedirectRetry = false)
                 } catch (sec: CalDavSecurityException) {
                     return failureFromException(sec, "Insecure CalDAV request rejected.", retryable = false)
                 } catch (parse: IcsParseException) {
@@ -1239,7 +1293,12 @@ class DefaultSyncCoordinator(
                         targetCollections = targetCollections,
                     )
                     if (effectiveCollectionUrl != collectionUrl) {
-                        persistCanonicalCollectionRedirect(config, collectionUrl, effectiveCollectionUrl)
+                        persistCanonicalCollectionRedirect(
+                            config = config,
+                            oldUrl = collectionUrl,
+                            newUrl = effectiveCollectionUrl,
+                            verifiedMembers = fetchResult.tasks,
+                        )
                     }
                     taskRepository.applyRemoteSyncResult(
                         collectionId = effectiveCollectionUrl,
@@ -2019,12 +2078,16 @@ class DefaultSyncCoordinator(
         config: SyncConfig,
         oldUrl: String,
         newUrl: String,
+        verifiedMembers: List<TodoTask>,
     ) {
         // Migrate Room tasks and outbox rows BEFORE changing selectedCollectionUrls so a crash between
         // the two steps retries oldUrl -> 301 -> newUrl and heals idempotently.
-        taskRepository.migrateCollectionUrl(oldUrl, newUrl) { href ->
-            rebaseCollectionHref(oldUrl, newUrl, href)
-        }
+        taskRepository.migrateCollectionUrl(
+            oldCollectionId = oldUrl,
+            newCollectionId = newUrl,
+            rebaseHref = { href -> rebaseCollectionHref(oldUrl, newUrl, href) },
+            verifiedMembers = verifiedMembers,
+        )
         if (oldUrl in config.selectedCollectionUrls) {
             settingsRepository.updateSyncConfig { current ->
                 current.copy(

@@ -651,9 +651,11 @@ class CalDavClient(
                             )
                         }
                         if (authorizedCollectionUrl != null && !isWithinCollection(authorizedCollectionUrl, nextUrl)) {
-                            throw CalDavSecurityException(
-                                "Refusing CalDAV $method redirect outside target collection $authorizedCollectionUrl: $nextUrl",
-                            )
+                            val message = "Refusing CalDAV $method redirect outside target collection $authorizedCollectionUrl: $nextUrl"
+                            if ((response.code == 301 || response.code == 308) && nextUrl.hasSameOriginAs(authorizedOrigin)) {
+                                throw CalDavRedirectOutsideCollectionException(message)
+                            }
+                            throw CalDavSecurityException(message)
                         }
                         redirected = true
                         if (response.code != 301 && response.code != 308) {
