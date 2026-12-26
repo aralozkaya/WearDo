@@ -185,8 +185,10 @@ class DefaultSyncCoordinator(
                     }
 
                     var pendingUpdate = pendingForTask.lastOrNull { it.operation != MutationOperation.DELETE }
-                    val collectionUrl = (if (isDeleteConflict) pendingDelete?.collectionId else pendingUpdate?.collectionId)
-                        ?.takeUnless { it == "local" }
+                    val deferredMigration = taskRepository.getDeferredCollectionMigration(task.id)
+                    val collectionUrl = deferredMigration?.newCollectionId
+                        ?: (if (isDeleteConflict) pendingDelete?.collectionId else pendingUpdate?.collectionId)
+                            ?.takeUnless { it == "local" }
                         ?: task.collectionId.takeUnless { it == "local" }
                         ?: targetCollections.firstOrNull()
                         ?: return@withSyncAccount syncNowInternal(SyncTrigger.LOCAL_MUTATION)
@@ -195,7 +197,8 @@ class DefaultSyncCoordinator(
                         return@withSyncAccount SyncOutcome.Failure("The task collection is no longer selected.", retryable = false)
                     }
                     val wasBoundToOldCollection =
-                        (if (isDeleteConflict) pendingDelete?.collectionId else pendingUpdate?.collectionId) == collectionUrl ||
+                        deferredMigration != null ||
+                            (if (isDeleteConflict) pendingDelete?.collectionId else pendingUpdate?.collectionId) == collectionUrl ||
                             task.collectionId == collectionUrl
                     val preMoveHref = (if (isDeleteConflict) pendingDelete?.remoteHref else null)
                         ?.takeIf { it.isNotBlank() }
@@ -222,6 +225,29 @@ class DefaultSyncCoordinator(
                                 reason = "CalDAV selection changed while resolving redirect.",
                                 retryable = true,
                             )
+                        }
+                        if (deferredMigration != null) {
+                            val resolved = taskRepository.resolveDeferredCollectionMigration(
+                                taskId = task.id,
+                                targetCollectionId = effectiveCollectionUrl,
+                                rebaseHref = { href ->
+                                    rebaseCollectionHref(deferredMigration.oldCollectionId, effectiveCollectionUrl, href)
+                                },
+                                verifiedMembers = fetchResult.tasks,
+                            )
+                            if (!resolved) {
+                                return@withSyncAccount SyncOutcome.Failure(
+                                    reason = "Task conflicts with an existing local change in the moved calendar.",
+                                    retryable = false,
+                                )
+                            }
+                            task = taskRepository.getTask(taskId)
+                                ?: return@withSyncAccount syncNowInternal(SyncTrigger.LOCAL_MUTATION)
+                            pendingForTask = taskRepository.getPendingOperations().filter { it.taskId == taskId }
+                            pendingDelete = pendingForTask.lastOrNull { it.operation == MutationOperation.DELETE }
+                            pendingUpdate = pendingForTask.lastOrNull { it.operation != MutationOperation.DELETE }
+                            isDeleteConflict = task.syncState == SyncState.PENDING_DELETE || pendingDelete != null
+                        } else if (effectiveCollectionUrl != collectionUrl) {
                             task = taskRepository.getTask(taskId)
                                 ?: return@withSyncAccount syncNowInternal(SyncTrigger.LOCAL_MUTATION)
                             pendingForTask = taskRepository.getPendingOperations().filter { it.taskId == taskId }
@@ -243,8 +269,12 @@ class DefaultSyncCoordinator(
                             val rawHref = pendingDelete?.remoteHref?.takeIf { it.isNotBlank() }
                                 ?: task.remoteHref?.takeIf { it.isNotBlank() }
                                 ?: preMoveHref?.takeIf { it.isNotBlank() }
-                            if (effectiveCollectionUrl != collectionUrl) {
-                                rebaseCollectionHref(collectionUrl, effectiveCollectionUrl, rawHref)
+                            if (deferredMigration != null || effectiveCollectionUrl != collectionUrl) {
+                                rebaseCollectionHref(
+                                    deferredMigration?.oldCollectionId ?: collectionUrl,
+                                    effectiveCollectionUrl,
+                                    rawHref,
+                                )
                             } else {
                                 rawHref
                             }
@@ -297,9 +327,9 @@ class DefaultSyncCoordinator(
                                 else -> outcome
                             }
                         } else {
-                            val rebasedTaskHref = if (effectiveCollectionUrl != collectionUrl) {
+                            val rebasedTaskHref = if (deferredMigration != null || effectiveCollectionUrl != collectionUrl) {
                                 rebaseCollectionHref(
-                                    collectionUrl,
+                                    deferredMigration?.oldCollectionId ?: collectionUrl,
                                     effectiveCollectionUrl,
                                     task.remoteHref?.takeIf { it.isNotBlank() } ?: preMoveHref,
                                 )
@@ -698,8 +728,10 @@ class DefaultSyncCoordinator(
             }
         }
 
-        val collectionUrl = (pendingDelete?.collectionId ?: pendingForTask.lastOrNull()?.collectionId)
-            ?.takeUnless { it == "local" }
+        val deferredMigration = taskRepository.getDeferredCollectionMigration(activeTask.id)
+        val collectionUrl = deferredMigration?.newCollectionId
+            ?: (pendingDelete?.collectionId ?: pendingForTask.lastOrNull()?.collectionId)
+                ?.takeUnless { it == "local" }
             ?: activeTask.collectionId.takeUnless { it == "local" }
             ?: targetCollections.firstOrNull()
             ?: return SyncOutcome.Success(syncedCollections = 0, pulledTasks = 0, pushedMutations = 0)
@@ -754,8 +786,12 @@ class DefaultSyncCoordinator(
         val expectedResolvedUrl = if (currentPendingDelete != null) {
             val rawHref = currentPendingDelete.remoteHref?.takeIf { it.isNotBlank() }
                 ?: activeTask.remoteHref?.takeIf { it.isNotBlank() }
-            val expectedHref = if (effectiveCollectionUrl != collectionUrl) {
-                rebaseCollectionHref(collectionUrl, effectiveCollectionUrl, rawHref)
+            val expectedHref = if (deferredMigration != null || effectiveCollectionUrl != collectionUrl) {
+                rebaseCollectionHref(
+                    deferredMigration?.oldCollectionId ?: collectionUrl,
+                    effectiveCollectionUrl,
+                    rawHref,
+                )
             } else {
                 rawHref
             }
@@ -786,6 +822,13 @@ class DefaultSyncCoordinator(
             remoteTask = remoteMatch,
         )
         if (!accepted) {
+            val latest = taskRepository.getTask(activeTask.id)
+            if (deferredMigration != null && latest?.updatedAt == expectedUpdatedAt) {
+                return SyncOutcome.Failure(
+                    reason = "Task conflicts with an existing local change in the moved calendar.",
+                    retryable = false,
+                )
+            }
             return SyncOutcome.Failure(
                 reason = "Task was modified locally while fetching the server version. Please retry.",
                 retryable = true,
@@ -2256,9 +2299,45 @@ class DefaultSyncCoordinator(
     ): PendingMoveReplayResult {
         var activeConfig = config
         var activeTargets = targetCollections
+        var replayedAny = false
         val verifiedByTarget = LinkedHashMap<String, List<TodoTask>>()
         var latestApplicableMoves: List<PendingCollectionMove> = emptyList()
 
+        // Step A: finish directory cache updates and journal cleanup for already-committed moves
+        // BEFORE probing any target collections so cyclic swaps can never be reapplied.
+        val initialMoves = settingsRepository.getPendingCollectionMoves()
+        val initialApplicable = initialMoves.filter { move ->
+            move.oldUrl.isNotBlank() &&
+                move.newUrl.isNotBlank() &&
+                move.oldUrl != move.newUrl &&
+                move.newUrl in activeTargets &&
+                move.newUrl.toHttpUrlOrNull()?.let { isSameOrigin(serverHttpUrl, it) } == true
+        }
+        val alreadyAppliedIds = taskRepository.getAppliedCollectionMoveIds(
+            initialApplicable.mapNotNull { it.moveId.takeIf { id -> id.isNotBlank() } },
+        ).toMutableSet()
+        val alreadyApplied = initialApplicable.filter { it.moveId.isNotBlank() && it.moveId in alreadyAppliedIds }
+        if (alreadyApplied.isNotEmpty()) {
+            val appliedMap = alreadyApplied.associate { it.oldUrl to it.newUrl }
+            val directories = settingsRepository.observeDirectories().first()
+            if (directories.any { it.url in appliedMap }) {
+                val updated = directories
+                    .map { dir -> appliedMap[dir.url]?.let { dir.copy(url = it) } ?: dir }
+                    .distinctBy { it.url }
+                if (!settingsRepository.saveDirectoriesFor(activeConfig, updated)) {
+                    return PendingMoveReplayResult.Failed(
+                        SyncOutcome.Failure(
+                            reason = "CalDAV configuration changed while updating cached directories.",
+                            retryable = true,
+                        ),
+                    )
+                }
+            }
+            settingsRepository.clearPendingCollectionMoves(alreadyApplied)
+            replayedAny = true
+        }
+
+        // Step B: probe and atomically migrate remaining unapplied moves.
         while (true) {
             val moves = settingsRepository.getPendingCollectionMoves()
             latestApplicableMoves = moves.filter { move ->
@@ -2266,6 +2345,7 @@ class DefaultSyncCoordinator(
                     move.newUrl.isNotBlank() &&
                     move.oldUrl != move.newUrl &&
                     move.newUrl in activeTargets &&
+                    (move.moveId.isBlank() || move.moveId !in alreadyAppliedIds) &&
                     move.newUrl.toHttpUrlOrNull()?.let { isSameOrigin(serverHttpUrl, it) } == true
             }
             val nextTarget = latestApplicableMoves
@@ -2334,7 +2414,7 @@ class DefaultSyncCoordinator(
         }
 
         if (latestApplicableMoves.isEmpty()) {
-            return PendingMoveReplayResult.Completed(activeConfig, replayedAny = false)
+            return PendingMoveReplayResult.Completed(activeConfig, replayedAny = replayedAny)
         }
 
         val migrations = latestApplicableMoves.map { move ->
@@ -2343,6 +2423,7 @@ class DefaultSyncCoordinator(
                 newCollectionId = move.newUrl,
                 rebaseHref = { href -> rebaseCollectionHref(move.oldUrl, move.newUrl, href) },
                 verifiedMembers = verifiedByTarget[move.newUrl].orEmpty(),
+                moveId = move.moveId.takeIf { it.isNotBlank() },
             )
         }
         taskRepository.migrateCollectionUrls(migrations)
@@ -2353,7 +2434,14 @@ class DefaultSyncCoordinator(
             val updated = directories
                 .map { dir -> moveByOld[dir.url]?.let { dir.copy(url = it) } ?: dir }
                 .distinctBy { it.url }
-            settingsRepository.saveDirectoriesFor(activeConfig, updated)
+            if (!settingsRepository.saveDirectoriesFor(activeConfig, updated)) {
+                return PendingMoveReplayResult.Failed(
+                    SyncOutcome.Failure(
+                        reason = "CalDAV configuration changed while updating cached directories.",
+                        retryable = true,
+                    ),
+                )
+            }
         }
         settingsRepository.clearPendingCollectionMoves(latestApplicableMoves)
         return PendingMoveReplayResult.Completed(activeConfig, replayedAny = true)
@@ -2363,6 +2451,7 @@ class DefaultSyncCoordinator(
         config: SyncConfig,
         oldUrl: String,
         newUrl: String,
+        moveId: String = java.util.UUID.randomUUID().toString(),
     ): SyncConfig? {
         val expectsSelected = oldUrl in config.selectedCollectionUrls
         fun isAuthorized(current: SyncConfig): Boolean {
@@ -2395,6 +2484,7 @@ class DefaultSyncCoordinator(
                     current
                 }
             },
+            moveId = moveId,
         )
     }
 
@@ -2404,21 +2494,29 @@ class DefaultSyncCoordinator(
         newUrl: String,
         verifiedMembers: List<TodoTask>,
     ): SyncConfig? {
-        val updatedConfig = commitCanonicalCollectionRedirectConfig(config, oldUrl, newUrl) ?: return null
-        taskRepository.migrateCollectionUrl(
-            oldCollectionId = oldUrl,
-            newCollectionId = newUrl,
-            rebaseHref = { href -> rebaseCollectionHref(oldUrl, newUrl, href) },
-            verifiedMembers = verifiedMembers,
+        val moveId = java.util.UUID.randomUUID().toString()
+        val updatedConfig = commitCanonicalCollectionRedirectConfig(config, oldUrl, newUrl, moveId = moveId) ?: return null
+        taskRepository.migrateCollectionUrls(
+            listOf(
+                CollectionMigration(
+                    oldCollectionId = oldUrl,
+                    newCollectionId = newUrl,
+                    rebaseHref = { href -> rebaseCollectionHref(oldUrl, newUrl, href) },
+                    verifiedMembers = verifiedMembers,
+                    moveId = moveId,
+                ),
+            ),
         )
         val directories = settingsRepository.observeDirectories().first()
         if (directories.any { it.url == oldUrl }) {
             val updated = directories
                 .map { if (it.url == oldUrl) it.copy(url = newUrl) else it }
                 .distinctBy { it.url }
-            settingsRepository.saveDirectoriesFor(updatedConfig, updated)
+            if (!settingsRepository.saveDirectoriesFor(updatedConfig, updated)) {
+                return null
+            }
         }
-        settingsRepository.clearPendingCollectionMove(oldUrl, newUrl)
+        settingsRepository.clearPendingCollectionMoves(listOf(PendingCollectionMove(oldUrl, newUrl, moveId)))
         return updatedConfig
     }
 

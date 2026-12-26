@@ -10,6 +10,8 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import org.aralozkaya.weardo.shared.data.db.AppliedCollectionMoveEntity
+import org.aralozkaya.weardo.shared.data.db.DeferredCollectionMigrationEntity
 import org.aralozkaya.weardo.shared.data.db.MutationOperation
 import org.aralozkaya.weardo.shared.data.db.PendingMutationEntity
 import org.aralozkaya.weardo.shared.data.db.WearDoDatabase
@@ -45,6 +47,13 @@ data class CollectionMigration(
     val newCollectionId: String,
     val rebaseHref: (String?) -> String? = { it },
     val verifiedMembers: List<TodoTask> = emptyList(),
+    val moveId: String? = null,
+)
+
+data class DeferredCollectionMigration(
+    val taskId: String,
+    val oldCollectionId: String,
+    val newCollectionId: String,
 )
 
 interface TaskRepository {
@@ -120,6 +129,14 @@ interface TaskRepository {
             )
         }
     }
+    suspend fun getAppliedCollectionMoveIds(moveIds: Collection<String>): Set<String> = emptySet()
+    suspend fun getDeferredCollectionMigration(taskId: String): DeferredCollectionMigration? = null
+    suspend fun resolveDeferredCollectionMigration(
+        taskId: String,
+        targetCollectionId: String,
+        rebaseHref: (String?) -> String? = { it },
+        verifiedMembers: List<TodoTask> = emptyList(),
+    ): Boolean = false
     suspend fun applyRemoteSyncResult(
         collectionId: String,
         remoteTasks: List<TodoTask>,
@@ -135,6 +152,7 @@ class RoomTaskRepository(
 
     private val taskDao = database.taskDao()
     private val outboxDao = database.pendingMutationDao()
+    private val collectionMoveDao = database.collectionMoveDao()
     private val accountWrites = AccountWrites.forDao(database.directoryDao())
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -601,6 +619,7 @@ class RoomTaskRepository(
                 if (existing.task.syncState == SyncState.PENDING_DELETE ||
                     expectedOperation == MutationOperation.DELETE
                 ) {
+                    collectionMoveDao.deleteDeferredMigration(taskId)
                     outboxDao.deleteForTask(taskId)
                     taskDao.deleteTaskById(taskId)
                 } else {
@@ -616,6 +635,7 @@ class RoomTaskRepository(
                         updatedAt = now,
                     )
                     if (adopted) {
+                        collectionMoveDao.deleteDeferredMigration(taskId)
                         outboxDao.deleteForTask(taskId)
                     } else {
                         outboxDao.setLastErrorForTask(
@@ -958,6 +978,7 @@ class RoomTaskRepository(
                         taskDao.deleteTaskById(colliding.task.id)
                     }
                 }
+                collectionMoveDao.deleteDeferredMigration(taskId)
                 outboxDao.deleteForTask(taskId)
                 if (remoteTask == null) {
                     taskDao.deleteTaskById(taskId)
@@ -1000,6 +1021,90 @@ class RoomTaskRepository(
             ),
         ),
     )
+
+    override suspend fun getAppliedCollectionMoveIds(moveIds: Collection<String>): Set<String> =
+        withContext(ioDispatcher) {
+            val filtered = moveIds.filter { it.isNotBlank() }.distinct()
+            if (filtered.isEmpty()) return@withContext emptySet()
+            collectionMoveDao.getAppliedMoveIds(filtered).toSet()
+        }
+
+    override suspend fun getDeferredCollectionMigration(taskId: String): DeferredCollectionMigration? =
+        withContext(ioDispatcher) {
+            collectionMoveDao.getDeferredMigration(taskId)?.let {
+                DeferredCollectionMigration(
+                    taskId = it.taskId,
+                    oldCollectionId = it.oldCollectionId,
+                    newCollectionId = it.newCollectionId,
+                )
+            }
+        }
+
+    override suspend fun resolveDeferredCollectionMigration(
+        taskId: String,
+        targetCollectionId: String,
+        rebaseHref: (String?) -> String?,
+        verifiedMembers: List<TodoTask>,
+    ): Boolean = withContext(ioDispatcher) {
+        if (targetCollectionId.isBlank()) return@withContext false
+        accountWrites.write {
+            database.withTransaction {
+                val deferred = collectionMoveDao.getDeferredMigration(taskId) ?: return@withTransaction true
+                val row = taskDao.getTaskById(taskId) ?: run {
+                    collectionMoveDao.deleteDeferredMigration(taskId)
+                    return@withTransaction false
+                }
+                val colliding = taskDao.getTaskByCollectionUidAndRecurrenceId(
+                    targetCollectionId,
+                    row.task.uid,
+                    row.task.recurrenceId,
+                )?.takeIf { it.task.id != row.task.id }
+                if (colliding != null) {
+                    val collidingHasPending = colliding.task.syncState != SyncState.SYNCED ||
+                        outboxDao.getForTask(colliding.task.id).isNotEmpty()
+                    if (collidingHasPending) {
+                        return@withTransaction false
+                    }
+                    outboxDao.deleteForTask(colliding.task.id)
+                    taskDao.deleteTaskById(colliding.task.id)
+                }
+                if (row.task.collectionId == deferred.oldCollectionId) {
+                    taskDao.updateCollectionAndHref(
+                        id = row.task.id,
+                        collectionId = targetCollectionId,
+                        remoteHref = rebaseHref(row.task.remoteHref),
+                    )
+                }
+                fun updatePayloadJson(raw: String?, remoteHref: String?): String? =
+                    raw?.let { text ->
+                        runCatching { json.decodeFromString<TodoTask>(text) }.getOrNull()?.let { decoded ->
+                            val updatedPayload = decoded.copy(
+                                collectionId = if (decoded.collectionId == deferred.oldCollectionId) targetCollectionId else decoded.collectionId,
+                                remoteHref = remoteHref,
+                            )
+                            json.encodeToString(updatedPayload)
+                        } ?: text
+                    }
+                for (mut in outboxDao.getForTask(taskId)) {
+                    if (mut.collectionId != deferred.oldCollectionId) continue
+                    val rebasedMutHref = rebaseHref(mut.remoteHref)
+                    val rebasedAttemptedHref = mut.attemptedCreateHref?.let { existingHref ->
+                        if (existingHref.isBlank()) existingHref else rebaseHref(existingHref)
+                    }
+                    outboxDao.upsert(
+                        mut.copy(
+                            collectionId = targetCollectionId,
+                            remoteHref = rebasedMutHref,
+                            attemptedCreateHref = rebasedAttemptedHref,
+                            payloadJson = updatePayloadJson(mut.payloadJson, rebasedMutHref),
+                        ),
+                    )
+                }
+                collectionMoveDao.deleteDeferredMigration(taskId)
+                true
+            }
+        }
+    }
 
     override suspend fun migrateCollectionUrls(
         migrations: List<CollectionMigration>,
@@ -1045,11 +1150,23 @@ class RoomTaskRepository(
 
         accountWrites.write {
             database.withTransaction {
+                val candidateMoveIds = orderedMigrations.mapNotNull { it.moveId?.takeIf { id -> id.isNotBlank() } }
+                val alreadyApplied = if (candidateMoveIds.isEmpty()) {
+                    emptySet()
+                } else {
+                    collectionMoveDao.getAppliedMoveIds(candidateMoveIds).toSet()
+                }
+                val pendingMigrations = orderedMigrations.filter {
+                    it.moveId.isNullOrBlank() || it.moveId !in alreadyApplied
+                }
+                if (pendingMigrations.isEmpty()) return@withTransaction
+
+                val existingDeferredSnapshot = collectionMoveDao.getAllDeferredMigrations()
                 val allPendingSnapshot = outboxDao.getAllOrdered()
                 val pendingByTaskId = allPendingSnapshot.groupBy { it.taskId }
-                val snapshotTasksByOld = LinkedHashMap<String, List<org.aralozkaya.weardo.shared.data.db.TaskWithReminders>>(orderedMigrations.size)
-                val snapshotMutationsByOld = LinkedHashMap<String, List<PendingMutationEntity>>(orderedMigrations.size)
-                for (migration in orderedMigrations) {
+                val snapshotTasksByOld = LinkedHashMap<String, List<org.aralozkaya.weardo.shared.data.db.TaskWithReminders>>(pendingMigrations.size)
+                val snapshotMutationsByOld = LinkedHashMap<String, List<PendingMutationEntity>>(pendingMigrations.size)
+                for (migration in pendingMigrations) {
                     snapshotTasksByOld[migration.oldCollectionId] = taskDao.getAllTasksForCollection(migration.oldCollectionId)
                     snapshotMutationsByOld[migration.oldCollectionId] = allPendingSnapshot.filter { it.collectionId == migration.oldCollectionId }
                 }
@@ -1057,7 +1174,7 @@ class RoomTaskRepository(
                 // Phase 1: evacuate every source collection into a unique staging collection so
                 // swaps/cycles and feeders all read from the same pre-migration snapshot.
                 val stagePrefix = "__weardo_move_stage__${UUID.randomUUID()}__"
-                for ((index, migration) in orderedMigrations.withIndex()) {
+                for ((index, migration) in pendingMigrations.withIndex()) {
                     val stageCol = "$stagePrefix$index"
                     for (row in snapshotTasksByOld[migration.oldCollectionId].orEmpty()) {
                         taskDao.updateCollectionAndHref(row.task.id, stageCol, row.task.remoteHref)
@@ -1065,9 +1182,10 @@ class RoomTaskRepository(
                 }
 
                 val conflictReason = "Calendar moved; verify task before syncing."
+                val collisionDeferredReason = "Calendar moved; resolve conflicting local task in destination first."
 
                 // Phase 2: place each staged collection into its own composed destination.
-                for (migration in orderedMigrations) {
+                for (migration in pendingMigrations) {
                     val oldCollectionId = migration.oldCollectionId
                     val newCollectionId = migration.newCollectionId
                     val rebaseHref = migration.rebaseHref
@@ -1078,7 +1196,6 @@ class RoomTaskRepository(
                         .groupBy { it.uid to it.recurrenceId.orEmpty() }
                     val migratedTaskIds = mutableSetOf<String>()
                     val unmigratedTaskIds = mutableSetOf<String>()
-                    val unstagedCreateTaskIds = mutableSetOf<String>()
                     val verifiedByTaskId = mutableMapOf<String, TodoTask>()
                     val conflictHrefByTaskId = mutableMapOf<String, String?>()
 
@@ -1118,12 +1235,6 @@ class RoomTaskRepository(
                     ) {
                         val isUnstagedCreate = row.task.syncState == SyncState.PENDING_CREATE &&
                             rowPending.all { it.operation == MutationOperation.CREATE && it.attemptedCreateHref.isNullOrBlank() }
-                        if (isUnstagedCreate) {
-                            taskDao.updateCollectionAndHref(row.task.id, newCollectionId, null)
-                            migratedTaskIds += row.task.id
-                            unstagedCreateTaskIds += row.task.id
-                            return
-                        }
                         val isAlreadyConflict = row.task.syncState == SyncState.CONFLICT
                         val isDelete = row.task.syncState == SyncState.PENDING_DELETE ||
                             rowPending.any { it.operation == MutationOperation.DELETE }
@@ -1137,7 +1248,7 @@ class RoomTaskRepository(
                             ?: rowPending.lastOrNull { !it.expectedEtag.isNullOrBlank() }?.expectedEtag
                             ?: row.task.etag
                         val rebasedRowHref = rebaseHref(rowExpectedHref)
-                        val verifiedMatch = if (isAlreadyConflict || hasStagedCreate) {
+                        val verifiedMatch = if (isUnstagedCreate || isAlreadyConflict || hasStagedCreate) {
                             null
                         } else {
                             findVerifiedMatch(row.task.uid, row.task.recurrenceId, rebasedRowHref, rowExpectedEtag)
@@ -1149,6 +1260,8 @@ class RoomTaskRepository(
                         } else {
                             val conflictHref = if (isDelete) {
                                 rebasedRowHref
+                            } else if (isUnstagedCreate) {
+                                null
                             } else {
                                 findUniqueUidMatch(row.task.uid, row.task.recurrenceId)?.remoteHref
                             }
@@ -1215,10 +1328,18 @@ class RoomTaskRepository(
                                     taskDao.updateSyncMetadata(
                                         id = row.task.id,
                                         syncState = SyncState.CONFLICT,
-                                        etag = if (verified != null || isUnstagedCreate) row.task.etag else null,
+                                        etag = if (verified != null) row.task.etag else null,
                                         remoteHref = row.task.remoteHref,
                                         updatedAt = row.task.updatedAt,
                                     )
+                                    collectionMoveDao.upsertDeferredMigration(
+                                        DeferredCollectionMigrationEntity(
+                                            taskId = row.task.id,
+                                            oldCollectionId = oldCollectionId,
+                                            newCollectionId = newCollectionId,
+                                        ),
+                                    )
+                                    outboxDao.setLastErrorForTask(row.task.id, collisionDeferredReason)
                                     unmigratedTaskIds += row.task.id
                                 }
                             }
@@ -1231,17 +1352,6 @@ class RoomTaskRepository(
                             if (existingHref.isBlank()) existingHref else rebaseHref(existingHref)
                         }
                         when {
-                            mut.taskId in unstagedCreateTaskIds -> {
-                                outboxDao.upsert(
-                                    mut.copy(
-                                        collectionId = newCollectionId,
-                                        remoteHref = null,
-                                        expectedEtag = null,
-                                        attemptedCreateHref = null,
-                                        payloadJson = updatePayloadJson(mut.payloadJson, newCollectionId, null),
-                                    ),
-                                )
-                            }
                             mut.taskId in verifiedByTaskId -> {
                                 val verified = verifiedByTaskId.getValue(mut.taskId)
                                 outboxDao.upsert(
@@ -1288,7 +1398,14 @@ class RoomTaskRepository(
                                             remoteHref = localRow.task.remoteHref,
                                             updatedAt = localRow.task.updatedAt,
                                         )
-                                        outboxDao.setLastErrorForTask(localRow.task.id, conflictReason)
+                                        collectionMoveDao.upsertDeferredMigration(
+                                            DeferredCollectionMigrationEntity(
+                                                taskId = localRow.task.id,
+                                                oldCollectionId = oldCollectionId,
+                                                newCollectionId = newCollectionId,
+                                            ),
+                                        )
+                                        outboxDao.setLastErrorForTask(localRow.task.id, collisionDeferredReason)
                                         continue
                                     }
                                 }
@@ -1297,18 +1414,6 @@ class RoomTaskRepository(
                                     mut.attemptedCreateHref.isNullOrBlank() &&
                                     (localRow == null || localRow.task.syncState == SyncState.PENDING_CREATE) &&
                                     taskPending.all { it.operation == MutationOperation.CREATE && it.attemptedCreateHref.isNullOrBlank() }
-                                if (isUnstagedCreate) {
-                                    outboxDao.upsert(
-                                        mut.copy(
-                                            collectionId = newCollectionId,
-                                            remoteHref = null,
-                                            expectedEtag = null,
-                                            attemptedCreateHref = null,
-                                            payloadJson = updatePayloadJson(mut.payloadJson, newCollectionId, null),
-                                        ),
-                                    )
-                                    continue
-                                }
                                 val isAlreadyConflict = localRow?.task?.syncState == SyncState.CONFLICT
                                 val hasStagedCreate = taskPending.any {
                                     it.operation == MutationOperation.CREATE && !it.attemptedCreateHref.isNullOrBlank()
@@ -1317,7 +1422,7 @@ class RoomTaskRepository(
                                 val recId = localRow?.task?.recurrenceId
                                 val expectedEtag = mut.expectedEtag ?: localRow?.task?.etag
                                 val rebasedMutHref = rebaseHref(mut.remoteHref)
-                                val verifiedMatch = if (isAlreadyConflict || hasStagedCreate) {
+                                val verifiedMatch = if (isUnstagedCreate || isAlreadyConflict || hasStagedCreate) {
                                     null
                                 } else {
                                     findVerifiedMatch(uid, recId, rebasedMutHref, expectedEtag)
@@ -1348,6 +1453,8 @@ class RoomTaskRepository(
                                         ?: localRow?.task?.remoteHref?.takeIf { it.isNotBlank() }
                                     val conflictHref = if (isDelete) {
                                         rebaseHref(rawDeleteHref)
+                                    } else if (isUnstagedCreate) {
+                                        null
                                     } else {
                                         findUniqueUidMatch(uid, recId)?.remoteHref
                                     }
@@ -1374,6 +1481,26 @@ class RoomTaskRepository(
                             }
                         }
                     }
+                }
+
+                // Compose previously deferred colliding migrations forward through this batch.
+                val moveMap = pendingMigrations.associate { it.oldCollectionId to it.newCollectionId }
+                for (deferred in existingDeferredSnapshot) {
+                    val nextDest = moveMap[deferred.newCollectionId] ?: continue
+                    if (nextDest == deferred.oldCollectionId) {
+                        collectionMoveDao.deleteDeferredMigration(deferred.taskId)
+                    } else {
+                        collectionMoveDao.upsertDeferredMigration(deferred.copy(newCollectionId = nextDest))
+                    }
+                }
+
+                val appliedAt = clockNow().toEpochMilli()
+                val appliedMoves = pendingMigrations
+                    .mapNotNull { it.moveId?.takeIf { id -> id.isNotBlank() } }
+                    .distinct()
+                    .map { AppliedCollectionMoveEntity(moveId = it, appliedAtEpochMs = appliedAt) }
+                if (appliedMoves.isNotEmpty()) {
+                    collectionMoveDao.insertAppliedMoves(appliedMoves)
                 }
             }
         }

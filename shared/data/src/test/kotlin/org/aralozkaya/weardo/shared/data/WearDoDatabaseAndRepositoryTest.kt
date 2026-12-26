@@ -1654,4 +1654,101 @@ class WearDoDatabaseAndRepositoryTest {
             val allTasks = repository.observeTasks(TaskFilter(includeCompleted = true)).first()
             assertThat(allTasks.none { it.collectionId.startsWith("__weardo_move_stage__") }).isTrue()
         }
+
+    @Test
+    fun migrateCollectionUrls_unstagedCreateBoundToOldCollection_marksConflictWithoutAutoRetarget() =
+        runTest(testDispatcher) {
+            val oldCol = "https://cal.example.com/old/"
+            val newCol = "https://cal.example.com/new/"
+            val draftInOld = repository.upsertLocalTask(
+                TodoTask(
+                    id = "unstaged-old",
+                    uid = "u-unstaged-old",
+                    collectionId = oldCol,
+                    summary = "Draft bound to old",
+                    updatedAt = now,
+                ),
+            )
+            repository.migrateCollectionUrl(oldCollectionId = oldCol, newCollectionId = newCol)
+
+            val after = repository.getTask(draftInOld.id)!!
+            assertThat(after.syncState).isEqualTo(SyncState.CONFLICT)
+            val mut = repository.getPendingOperations().single { it.taskId == draftInOld.id }
+            assertThat(mut.operation).isEqualTo(MutationOperation.CREATE)
+            assertThat(mut.lastError).isNotNull()
+        }
+
+    @Test
+    fun migrateCollectionUrls_sameMoveIdIsIdempotentForSwapCycle() =
+        runTest(testDispatcher) {
+            val colP = "https://cal.example.com/p/"
+            val colR = "https://cal.example.com/r/"
+            val taskP = TodoTask(id = "idem-p", uid = "u-idem-p", collectionId = colP, summary = "P", etag = "\"ep\"", remoteHref = "${colP}p.ics")
+            val taskR = TodoTask(id = "idem-r", uid = "u-idem-r", collectionId = colR, summary = "R", etag = "\"er\"", remoteHref = "${colR}r.ics")
+            repository.applyRemoteSyncResult(colP, listOf(taskP))
+            repository.applyRemoteSyncResult(colR, listOf(taskR))
+            repository.upsertLocalTask(taskP.copy(summary = "P edited"))
+            repository.upsertLocalTask(taskR.copy(summary = "R edited"))
+
+            val batch = listOf(
+                org.aralozkaya.weardo.shared.data.repository.CollectionMigration(
+                    oldCollectionId = colP,
+                    newCollectionId = colR,
+                    rebaseHref = { it?.replace(colP, colR) },
+                    verifiedMembers = listOf(taskP.copy(collectionId = colR, remoteHref = "${colR}p.ics")),
+                    moveId = "move-p-to-r",
+                ),
+                org.aralozkaya.weardo.shared.data.repository.CollectionMigration(
+                    oldCollectionId = colR,
+                    newCollectionId = colP,
+                    rebaseHref = { it?.replace(colR, colP) },
+                    verifiedMembers = listOf(taskR.copy(collectionId = colP, remoteHref = "${colP}r.ics")),
+                    moveId = "move-r-to-p",
+                ),
+            )
+            repository.migrateCollectionUrls(batch)
+            assertThat(repository.getTask("idem-p")?.collectionId).isEqualTo(colR)
+            assertThat(repository.getTask("idem-r")?.collectionId).isEqualTo(colP)
+            assertThat(repository.getAppliedCollectionMoveIds(listOf("move-p-to-r", "move-r-to-p")))
+                .containsExactly("move-p-to-r", "move-r-to-p")
+
+            // Replaying the same batch with the same moveIds MUST be a no-op (never swap back!).
+            repository.migrateCollectionUrls(batch)
+            assertThat(repository.getTask("idem-p")?.collectionId).isEqualTo(colR)
+            assertThat(repository.getTask("idem-p")?.syncState).isEqualTo(SyncState.PENDING_UPDATE)
+            assertThat(repository.getTask("idem-r")?.collectionId).isEqualTo(colP)
+            assertThat(repository.getTask("idem-r")?.syncState).isEqualTo(SyncState.PENDING_UPDATE)
+        }
+
+    @Test
+    fun migrateCollectionUrls_collidingDirtyRow_recordsDeferredMigrationAndResolvesOnceDestinationClean() =
+        runTest(testDispatcher) {
+            val oldCol = "https://cal.example.com/old/"
+            val newCol = "https://cal.example.com/new/"
+            val src = TodoTask(id = "def-src", uid = "u-def", collectionId = oldCol, summary = "Old", etag = "\"e1\"", remoteHref = "${oldCol}def.ics")
+            val dst = TodoTask(id = "def-dst", uid = "u-def", collectionId = newCol, summary = "New", etag = "\"e2\"", remoteHref = "${newCol}def.ics")
+            repository.applyRemoteSyncResult(oldCol, listOf(src))
+            repository.applyRemoteSyncResult(newCol, listOf(dst))
+            repository.upsertLocalTask(src.copy(summary = "Old dirty"))
+            repository.upsertLocalTask(dst.copy(summary = "New dirty"))
+
+            repository.migrateCollectionUrl(oldCol, newCol, rebaseHref = { it?.replace(oldCol, newCol) })
+            val deferred = repository.getDeferredCollectionMigration("def-src")
+            assertThat(deferred).isNotNull()
+            assertThat(deferred!!.oldCollectionId).isEqualTo(oldCol)
+            assertThat(deferred.newCollectionId).isEqualTo(newCol)
+
+            // Still blocked while destination row is dirty.
+            assertThat(repository.resolveDeferredCollectionMigration("def-src", newCol, { it?.replace(oldCol, newCol) })).isFalse()
+            assertThat(repository.getTask("def-src")?.collectionId).isEqualTo(oldCol)
+
+            // Once destination row becomes synced, deferred migration resolves cleanly.
+            val dstOp = repository.getPendingOperations().single { it.taskId == "def-dst" }
+            repository.markMutationSynced("def-dst", newEtag = "\"e2-s\"", expectedMutationSeqId = dstOp.seqId)
+            assertThat(repository.resolveDeferredCollectionMigration("def-src", newCol, { it?.replace(oldCol, newCol) })).isTrue()
+            assertThat(repository.getDeferredCollectionMigration("def-src")).isNull()
+            assertThat(repository.getTask("def-src")?.collectionId).isEqualTo(newCol)
+            assertThat(repository.getTask("def-src")?.remoteHref).isEqualTo("${newCol}def.ics")
+            assertThat(repository.getPendingOperations().single { it.taskId == "def-src" }.collectionId).isEqualTo(newCol)
+        }
 }

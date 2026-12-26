@@ -122,3 +122,26 @@ data class PendingMutationEntity(
     val lastError: String? = null,
     val attemptedCreateHref: String? = null,
 )
+
+@Entity(tableName = "applied_collection_moves")
+data class AppliedCollectionMoveEntity(
+    @PrimaryKey val moveId: String,
+    val appliedAtEpochMs: Long,
+)
+
+@Entity(
+    tableName = "deferred_collection_migrations",
+    foreignKeys = [
+        ForeignKey(
+            entity = TaskEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["taskId"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
+)
+data class DeferredCollectionMigrationEntity(
+    @PrimaryKey val taskId: String,
+    val oldCollectionId: String,
+    val newCollectionId: String,
+)

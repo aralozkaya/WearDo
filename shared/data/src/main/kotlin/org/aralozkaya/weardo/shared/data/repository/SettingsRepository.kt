@@ -111,6 +111,7 @@ class InMemoryCredentialStore(initial: CalDavCredentials? = null) : CredentialSt
 data class PendingCollectionMove(
     val oldUrl: String,
     val newUrl: String,
+    val moveId: String = "",
 )
 
 interface SettingsRepository {
@@ -129,6 +130,7 @@ interface SettingsRepository {
         newUrl: String,
         canApply: (SyncConfig) -> Boolean,
         transform: (SyncConfig) -> SyncConfig,
+        moveId: String = java.util.UUID.randomUUID().toString(),
     ): SyncConfig? {
         var committed: SyncConfig? = null
         updateSyncConfig { current ->
@@ -152,8 +154,10 @@ interface SettingsRepository {
     suspend fun updateAppSettings(transform: (AppSettings) -> AppSettings)
     fun observeDirectories(): Flow<List<CalDavDirectory>>
     suspend fun saveDirectories(directories: List<CalDavDirectory>)
-    suspend fun saveDirectoriesFor(config: SyncConfig, directories: List<CalDavDirectory>) {
-        if (getSyncConfig() == config) saveDirectories(directories)
+    suspend fun saveDirectoriesFor(config: SyncConfig, directories: List<CalDavDirectory>): Boolean {
+        if (getSyncConfig() != config) return false
+        saveDirectories(directories)
+        return true
     }
 }
 
@@ -281,6 +285,7 @@ class DataStoreSettingsRepository(
         newUrl: String,
         canApply: (SyncConfig) -> Boolean,
         transform: (SyncConfig) -> SyncConfig,
+        moveId: String,
     ): SyncConfig? = accountWrites.relayMutex.withLock {
         withContext(ioDispatcher) {
             accountWrites.write {
@@ -289,6 +294,7 @@ class DataStoreSettingsRepository(
                 val current = decodeSyncConfig(previousPrefs, previousCredentials)
                 if (!canApply(current)) return@write null
                 val next = transform(current)
+                val effectiveMoveId = moveId.ifBlank { java.util.UUID.randomUUID().toString() }
                 val existingMoves = decodePendingCollectionMoves(previousPrefs)
                 val incomingToOld = existingMoves.any { it.newUrl == oldUrl }
                 val hasExistingFromOld = existingMoves.any { it.oldUrl == oldUrl }
@@ -296,14 +302,19 @@ class DataStoreSettingsRepository(
                 val composedExisting = existingMoves.mapNotNull { existing ->
                     when {
                         existing.oldUrl == oldUrl && shouldAddDirect -> null
-                        existing.newUrl == oldUrl -> if (existing.oldUrl == newUrl) null else existing.copy(newUrl = newUrl)
+                        existing.newUrl == oldUrl -> if (existing.oldUrl == newUrl) {
+                            null
+                        } else {
+                            existing.copy(newUrl = newUrl, moveId = java.util.UUID.randomUUID().toString())
+                        }
                         else -> existing
                     }
                 }
                 val updatedMoves = if (shouldAddDirect) {
-                    (composedExisting + PendingCollectionMove(oldUrl = oldUrl, newUrl = newUrl)).distinct()
+                    (composedExisting + PendingCollectionMove(oldUrl = oldUrl, newUrl = newUrl, moveId = effectiveMoveId))
+                        .distinctBy { it.oldUrl to it.newUrl }
                 } else {
-                    composedExisting.distinct()
+                    composedExisting.distinctBy { it.oldUrl to it.newUrl }
                 }
                 val encodedMoves = json.encodeToString(updatedMoves)
                 commitSyncConfigLocked(
@@ -332,13 +343,18 @@ class DataStoreSettingsRepository(
 
     override suspend fun clearPendingCollectionMoves(moves: List<PendingCollectionMove>) {
         if (moves.isEmpty()) return
-        val toRemove = moves.toSet()
         accountWrites.relayMutex.withLock {
             withContext(ioDispatcher) {
                 accountWrites.write {
                     preferencesDataStore.updateDataWithMoveRetry { prefs ->
                         val remaining = decodePendingCollectionMoves(prefs)
-                            .filterNot { it in toRemove }
+                            .filterNot { existing ->
+                                moves.any { target ->
+                                    existing.oldUrl == target.oldUrl &&
+                                        existing.newUrl == target.newUrl &&
+                                        (target.moveId.isBlank() || existing.moveId == target.moveId)
+                                }
+                            }
                         prefs.toMutablePreferences().apply {
                             if (remaining.isEmpty()) {
                                 remove(Keys.pendingCollectionMoves)
@@ -610,25 +626,27 @@ class DataStoreSettingsRepository(
             .distinctUntilChanged()
             .flowOn(ioDispatcher)
 
-    override suspend fun saveDirectories(directories: List<CalDavDirectory>) =
+    override suspend fun saveDirectories(directories: List<CalDavDirectory>) {
         replaceDirectories(directories, null)
+    }
 
-    override suspend fun saveDirectoriesFor(config: SyncConfig, directories: List<CalDavDirectory>) =
+    override suspend fun saveDirectoriesFor(config: SyncConfig, directories: List<CalDavDirectory>): Boolean =
         replaceDirectories(directories, config)
 
-    private suspend fun replaceDirectories(directories: List<CalDavDirectory>, expected: SyncConfig?) {
-        withContext(ioDispatcher) {
+    private suspend fun replaceDirectories(directories: List<CalDavDirectory>, expected: SyncConfig?): Boolean {
+        return withContext(ioDispatcher) {
             accountWrites.write {
                 if (expected != null && decodeSyncConfig(
                         preferencesDataStore.data.first(), credentialStore.getCredentials(),
                     ) != expected
-                ) return@write
+                ) return@write false
                 directoryDao.replaceAll(directories.map { it.toEntity() })
                 preferencesDataStore.updateDataWithMoveRetry { prefs ->
                     prefs.toMutablePreferences().apply {
                         this[Keys.directoriesInvalidationPending] = false
                     }
                 }
+                true
             }
         }
     }

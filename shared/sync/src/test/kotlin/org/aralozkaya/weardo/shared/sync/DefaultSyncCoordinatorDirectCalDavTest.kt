@@ -2744,14 +2744,11 @@ class DefaultSyncCoordinatorDirectCalDavTest {
 
             var migrationRan = false
             val trackingTaskRepo = object : org.aralozkaya.weardo.shared.data.repository.TaskRepository by taskRepository {
-                override suspend fun migrateCollectionUrl(
-                    oldCollectionId: String,
-                    newCollectionId: String,
-                    rebaseHref: (String?) -> String?,
-                    verifiedMembers: List<TodoTask>,
+                override suspend fun migrateCollectionUrls(
+                    migrations: List<org.aralozkaya.weardo.shared.data.repository.CollectionMigration>,
                 ) {
                     migrationRan = true
-                    taskRepository.migrateCollectionUrl(oldCollectionId, newCollectionId, rebaseHref, verifiedMembers)
+                    taskRepository.migrateCollectionUrls(migrations)
                 }
             }
             val racingCoordinator = DefaultSyncCoordinator(
@@ -2966,11 +2963,8 @@ class DefaultSyncCoordinatorDirectCalDavTest {
             }
 
             val crashingRepo = object : org.aralozkaya.weardo.shared.data.repository.TaskRepository by taskRepository {
-                override suspend fun migrateCollectionUrl(
-                    oldCollectionId: String,
-                    newCollectionId: String,
-                    rebaseHref: (String?) -> String?,
-                    verifiedMembers: List<TodoTask>,
+                override suspend fun migrateCollectionUrls(
+                    migrations: List<org.aralozkaya.weardo.shared.data.repository.CollectionMigration>,
                 ) {
                     throw RuntimeException("Simulated crash before Room migration")
                 }
@@ -2985,8 +2979,8 @@ class DefaultSyncCoordinatorDirectCalDavTest {
             val firstOutcome = crashingCoordinator.syncNow(SyncTrigger.PERIODIC)
             assertThat(firstOutcome).isInstanceOf(SyncOutcome.Failure::class.java)
             assertThat(settingsRepository.getSyncConfig().selectedCollectionUrls).containsExactly(newCol)
-            assertThat(settingsRepository.getPendingCollectionMoves()).containsExactly(
-                org.aralozkaya.weardo.shared.data.repository.PendingCollectionMove(oldCol, newCol),
+            assertThat(settingsRepository.getPendingCollectionMoves().map { it.oldUrl to it.newUrl }).containsExactly(
+                oldCol to newCol,
             )
             assertThat(taskRepository.getTask("int-move")?.collectionId).isEqualTo(oldCol)
 
@@ -3173,11 +3167,8 @@ class DefaultSyncCoordinatorDirectCalDavTest {
                 }
             }
             val crashingRepo = object : org.aralozkaya.weardo.shared.data.repository.TaskRepository by taskRepository {
-                override suspend fun migrateCollectionUrl(
-                    oldCollectionId: String,
-                    newCollectionId: String,
-                    rebaseHref: (String?) -> String?,
-                    verifiedMembers: List<TodoTask>,
+                override suspend fun migrateCollectionUrls(
+                    migrations: List<org.aralozkaya.weardo.shared.data.repository.CollectionMigration>,
                 ) {
                     throw RuntimeException("Simulated crash before Room migration")
                 }
@@ -3191,8 +3182,8 @@ class DefaultSyncCoordinatorDirectCalDavTest {
 
             assertThat(crashingCoordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Failure::class.java)
             assertThat(settingsRepository.getSyncConfig().selectedCollectionUrls).isEmpty()
-            assertThat(settingsRepository.getPendingCollectionMoves()).containsExactly(
-                org.aralozkaya.weardo.shared.data.repository.PendingCollectionMove(oldCol, newCol),
+            assertThat(settingsRepository.getPendingCollectionMoves().map { it.oldUrl to it.newUrl }).containsExactly(
+                oldCol to newCol,
             )
 
             // Sync #2: /old/tasks/ returns 404; empty-selection path resolves cached directory via move journal.
@@ -3315,8 +3306,8 @@ class DefaultSyncCoordinatorDirectCalDavTest {
 
             assertThat(partialCrashCoordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Failure::class.java)
             assertThat(settingsRepository.getSyncConfig().selectedCollectionUrls).containsExactly(colC)
-            assertThat(settingsRepository.getPendingCollectionMoves()).contains(
-                org.aralozkaya.weardo.shared.data.repository.PendingCollectionMove(colA, colC),
+            assertThat(settingsRepository.getPendingCollectionMoves().map { it.oldUrl to it.newUrl }).contains(
+                colA to colC,
             )
 
             // Sync #3: both A and B return 404; composed A -> C move recovers cleanly from C.
@@ -3688,8 +3679,348 @@ class DefaultSyncCoordinatorDirectCalDavTest {
             assertThat(migratedB.etag).isEqualTo("\"eb-2\"")
             assertThat(migratedB.syncState).isEqualTo(SyncState.SYNCED)
             assertThat(settingsRepository.getSyncConfig().selectedCollectionUrls).containsExactly(colD)
-            assertThat(settingsRepository.getPendingCollectionMoves()).containsExactly(
-                org.aralozkaya.weardo.shared.data.repository.PendingCollectionMove(colX, colY),
+            assertThat(settingsRepository.getPendingCollectionMoves().map { it.oldUrl to it.newUrl }).containsExactly(
+                colX to colY,
             )
+        }
+
+    @Test
+    fun directCalDav_unstagedCreateOnMovedCalendar_becomesConflictAndDoesNotAutoUpload() =
+        runTest(testDispatcher) {
+            val server = serverRule.server
+            val oldCol = server.url("/old/tasks/").toString()
+            val newCol = server.url("/new/tasks/").toString()
+            val draft = taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "draft-move",
+                    uid = "u-draft-move",
+                    collectionId = oldCol,
+                    summary = "Unstaged draft on old",
+                ),
+            )
+            settingsRepository.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = server.url("/").toString(),
+                    username = "alice",
+                    password = "secret",
+                    selectedCollectionUrls = listOf(oldCol),
+                )
+            }
+            val putTargets = CopyOnWriteArrayList<String>()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.method) {
+                    "PUT" -> {
+                        putTargets += request.target
+                        MockResponse.Builder().code(301).addHeader("Location", "/new/tasks/u-draft-move.ics").build()
+                    }
+                    "REPORT" -> when (request.target) {
+                        "/old/tasks/" -> MockResponse.Builder().code(301).addHeader("Location", "/new/tasks/").build()
+                        "/new/tasks/" -> MockResponse.Builder().code(207).body("""<D:multistatus xmlns:D="DAV:"/>""").build()
+                        else -> MockResponse.Builder().code(404).build()
+                    }
+                    else -> MockResponse.Builder().code(404).build()
+                }
+            }
+
+            val outcome = coordinator.syncNow(SyncTrigger.PERIODIC)
+            assertThat(outcome).isInstanceOf(SyncOutcome.Success::class.java)
+            // Must NOT have been PUT to /new/tasks/ automatically after the redirect!
+            assertThat(putTargets.none { it.startsWith("/new/tasks/") }).isTrue()
+            val after = taskRepository.getTask(draft.id)!!
+            assertThat(after.syncState).isEqualTo(SyncState.CONFLICT)
+        }
+
+    @Test
+    fun directCalDav_collidingDirtyTaskAfterRedirect_remainsResolvableOnceDestinationCleared() =
+        runTest(testDispatcher) {
+            val server = serverRule.server
+            val oldCol = server.url("/old/tasks/").toString()
+            val newCol = server.url("/new/tasks/").toString()
+            val srcTask = TodoTask(
+                id = "coll-src",
+                uid = "u-coll-res",
+                collectionId = oldCol,
+                summary = "Server V1",
+                etag = "\"e-1\"",
+                remoteHref = "${oldCol}u-coll-res.ics",
+                syncState = SyncState.SYNCED,
+            )
+            taskRepository.applyRemoteSyncResult(oldCol, listOf(srcTask))
+            taskRepository.upsertLocalTask(srcTask.copy(summary = "Old dirty edit"))
+            taskRepository.markMutationConflict(srcTask.id, "412 conflict")
+
+            val dstDirty = taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "coll-dst",
+                    uid = "u-coll-res",
+                    collectionId = newCol,
+                    summary = "Dest dirty edit",
+                ),
+            )
+            settingsRepository.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = server.url("/").toString(),
+                    username = "alice",
+                    password = "secret",
+                    selectedCollectionUrls = listOf(oldCol),
+                )
+            }
+            val movedIcs = IcsCodec.exportTasks(listOf(srcTask.copy(collectionId = newCol, remoteHref = "${newCol}u-coll-res.ics")))
+            val updatedIcs = IcsCodec.exportTasks(
+                listOf(srcTask.copy(collectionId = newCol, summary = "Old dirty edit", etag = "\"e-2\"", remoteHref = "${newCol}u-coll-res.ics")),
+            )
+            val movedReport = """
+                <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+                  <D:response>
+                    <D:href>u-coll-res.ics</D:href>
+                    <D:propstat>
+                      <D:prop><D:getetag>"e-1"</D:getetag><C:calendar-data><![CDATA[$movedIcs]]></C:calendar-data></D:prop>
+                      <D:status>HTTP/1.1 200 OK</D:status>
+                    </D:propstat>
+                  </D:response>
+                </D:multistatus>
+            """.trimIndent()
+            val updatedReport = """
+                <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+                  <D:response>
+                    <D:href>u-coll-res.ics</D:href>
+                    <D:propstat>
+                      <D:prop><D:getetag>"e-2"</D:getetag><C:calendar-data><![CDATA[$updatedIcs]]></C:calendar-data></D:prop>
+                      <D:status>HTTP/1.1 200 OK</D:status>
+                    </D:propstat>
+                  </D:response>
+                </D:multistatus>
+            """.trimIndent()
+
+            val putTargets = CopyOnWriteArrayList<String>()
+            val putDone = AtomicInteger(0)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.method) {
+                    "REPORT" -> when (request.target) {
+                        "/old/tasks/" -> MockResponse.Builder().code(301).addHeader("Location", "/new/tasks/").build()
+                        "/new/tasks/" -> MockResponse.Builder().code(207).body(if (putDone.get() > 0) updatedReport else movedReport).build()
+                        else -> MockResponse.Builder().code(404).build()
+                    }
+                    "PUT" -> {
+                        putTargets += request.target
+                        putDone.incrementAndGet()
+                        MockResponse.Builder().code(204).addHeader("ETag", "\"e-2\"").build()
+                    }
+                    else -> MockResponse.Builder().code(404).build()
+                }
+            }
+
+            // First Keep Local discovers redirect, records deferred migration, and refuses write while dstDirty exists.
+            val blocked = coordinator.resolveConflictKeepLocal(srcTask.id)
+            assertThat(blocked).isInstanceOf(SyncOutcome.Failure::class.java)
+            assertThat((blocked as SyncOutcome.Failure).retryable).isFalse()
+            assertThat(putTargets).isEmpty()
+            assertThat(settingsRepository.getSyncConfig().selectedCollectionUrls).containsExactly(newCol)
+            assertThat(taskRepository.getDeferredCollectionMigration(srcTask.id)?.newCollectionId).isEqualTo(newCol)
+
+            // Resolve destination dirty task so it becomes SYNCED.
+            val dstOp = taskRepository.getPendingOperations().single { it.taskId == dstDirty.id }
+            taskRepository.markMutationSynced(dstDirty.id, newEtag = "\"e-1\"", expectedMutationSeqId = dstOp.seqId)
+
+            // Even though oldCol is no longer in selectedCollectionUrls, Keep Local MUST now resolve cleanly!
+            val resolved = coordinator.resolveConflictKeepLocal(srcTask.id)
+            assertThat(resolved).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(putTargets).containsExactly("/new/tasks/u-coll-res.ics")
+            assertThat(taskRepository.getDeferredCollectionMigration(srcTask.id)).isNull()
+            val finalTask = taskRepository.getTask(srcTask.id)!!
+            assertThat(finalTask.collectionId).isEqualTo(newCol)
+            assertThat(finalTask.syncState).isEqualTo(SyncState.SYNCED)
+        }
+
+    @Test
+    fun directCalDav_cyclicReplayCrashAfterRoomCommit_doesNotSwapBackOnNextSync() =
+        runTest(testDispatcher) {
+            val server = serverRule.server
+            val colP = server.url("/p/tasks/").toString()
+            val colR = server.url("/r/tasks/").toString()
+            val taskP = TodoTask(id = "crr-p", uid = "u-crr-p", collectionId = colP, summary = "P", etag = "\"ep-1\"", remoteHref = "${colP}p.ics")
+            val taskR = TodoTask(id = "crr-r", uid = "u-crr-r", collectionId = colR, summary = "R", etag = "\"er-1\"", remoteHref = "${colR}r.ics")
+            taskRepository.applyRemoteSyncResult(colP, listOf(taskP))
+            taskRepository.applyRemoteSyncResult(colR, listOf(taskR))
+            taskRepository.upsertLocalTask(taskP.copy(summary = "P edited"))
+            taskRepository.upsertLocalTask(taskR.copy(summary = "R edited"))
+            settingsRepository.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = server.url("/").toString(),
+                    username = "alice",
+                    password = "secret",
+                    selectedCollectionUrls = listOf(colP, colR),
+                )
+            }
+            settingsRepository.saveDirectories(
+                listOf(
+                    CalDavDirectory(colP, "Cal P", setOf("VTODO"), supportsVTodo = true),
+                    CalDavDirectory(colR, "Cal R", setOf("VTODO"), supportsVTodo = true),
+                ),
+            )
+            // Seed a cyclic move journal P -> R, R -> P via intermediate Q and S.
+            val colQ = server.url("/q/tasks/").toString()
+            val colS = server.url("/s/tasks/").toString()
+            settingsRepository.commitCollectionMove(colP, colQ, canApply = { true }, transform = { it })
+            settingsRepository.commitCollectionMove(colR, colS, canApply = { true }, transform = { it })
+            settingsRepository.commitCollectionMove(colQ, colR, canApply = { true }, transform = { it })
+            settingsRepository.commitCollectionMove(colS, colP, canApply = { true }, transform = { it })
+
+            fun reportFor(t: TodoTask): String {
+                val ics = IcsCodec.exportTasks(listOf(t))
+                val href = t.remoteHref!!.substringAfterLast('/')
+                return """<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:response><D:href>$href</D:href><D:propstat><D:prop><D:getetag>${t.etag}</D:getetag><C:calendar-data><![CDATA[$ics]]></C:calendar-data></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"""
+            }
+
+            val putTargets = CopyOnWriteArrayList<String>()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.method) {
+                    "PUT" -> {
+                        putTargets += request.target
+                        MockResponse.Builder().code(204).addHeader("ETag", "\"updated\"").build()
+                    }
+                    "REPORT" -> when (request.target) {
+                        "/r/tasks/" -> MockResponse.Builder().code(207).body(
+                            reportFor(taskP.copy(collectionId = colR, remoteHref = "${colR}p.ics", etag = if ("/r/tasks/p.ics" in putTargets) "\"updated\"" else taskP.etag)),
+                        ).build()
+                        "/p/tasks/" -> MockResponse.Builder().code(207).body(
+                            reportFor(taskR.copy(collectionId = colP, remoteHref = "${colP}r.ics", etag = if ("/p/tasks/r.ics" in putTargets) "\"updated\"" else taskR.etag)),
+                        ).build()
+                        else -> MockResponse.Builder().code(404).build()
+                    }
+                    else -> MockResponse.Builder().code(404).build()
+                }
+            }
+
+            // Crash right before clearing the pending-move journal (after Room commit already succeeded!).
+            val crashOnClearSettings = object : org.aralozkaya.weardo.shared.data.repository.SettingsRepository by settingsRepository {
+                override suspend fun clearPendingCollectionMoves(
+                    moves: List<org.aralozkaya.weardo.shared.data.repository.PendingCollectionMove>,
+                ) {
+                    throw RuntimeException("Simulated crash before clearing move journal")
+                }
+            }
+            val crashingCoordinator = DefaultSyncCoordinator(
+                taskRepository = taskRepository,
+                settingsRepository = crashOnClearSettings,
+                calDavClient = calDavClient,
+                ioDispatcher = testDispatcher,
+            )
+            assertThat(crashingCoordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Failure::class.java)
+            assertThat(settingsRepository.getPendingCollectionMoves()).isNotEmpty()
+            assertThat(taskRepository.getTask("crr-p")?.collectionId).isEqualTo(colR)
+            assertThat(taskRepository.getTask("crr-r")?.collectionId).isEqualTo(colP)
+
+            // Retry sync MUST recognize applied moveIds, NOT swap rows back, clear journal, and push cleanly.
+            val retryOutcome = coordinator.syncNow(SyncTrigger.PERIODIC)
+            assertThat(retryOutcome).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(settingsRepository.getPendingCollectionMoves()).isEmpty()
+            assertThat(taskRepository.getTask("crr-p")?.collectionId).isEqualTo(colR)
+            assertThat(taskRepository.getTask("crr-r")?.collectionId).isEqualTo(colP)
+            assertThat(putTargets).containsExactly("/r/tasks/p.ics", "/p/tasks/r.ics")
+        }
+
+    @Test
+    fun directCalDav_directorySaveSkippedDueToConcurrentConfigChange_keepsJournalAndRecoversOnRetry() =
+        runTest(testDispatcher) {
+            val server = serverRule.server
+            val oldCol = server.url("/old/tasks/").toString()
+            val newCol = server.url("/new/tasks/").toString()
+            val existing = TodoTask(
+                id = "dir-skip",
+                uid = "u-dir-skip",
+                collectionId = oldCol,
+                summary = "Original",
+                etag = "\"e-1\"",
+                remoteHref = "${oldCol}u-dir-skip.ics",
+                syncState = SyncState.SYNCED,
+            )
+            taskRepository.applyRemoteSyncResult(oldCol, listOf(existing))
+            taskRepository.upsertLocalTask(existing.copy(summary = "Edited"))
+            settingsRepository.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = server.url("/").toString(),
+                    username = "alice",
+                    password = "secret",
+                    selectedCollectionUrls = emptyList(),
+                )
+            }
+            settingsRepository.saveDirectories(
+                listOf(CalDavDirectory(oldCol, "Old", setOf("VTODO"), supportsVTodo = true)),
+            )
+            settingsRepository.commitCollectionMove(oldCol, newCol, canApply = { true }, transform = { it })
+
+            val movedIcs = IcsCodec.exportTasks(listOf(existing.copy(collectionId = newCol, remoteHref = "${newCol}u-dir-skip.ics")))
+            val updatedIcs = IcsCodec.exportTasks(
+                listOf(existing.copy(collectionId = newCol, summary = "Edited", etag = "\"e-2\"", remoteHref = "${newCol}u-dir-skip.ics")),
+            )
+            val putDone = AtomicInteger(0)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.method) {
+                    "REPORT" -> when (request.target) {
+                        "/new/tasks/" -> {
+                            val ics = if (putDone.get() > 0) updatedIcs else movedIcs
+                            val etag = if (putDone.get() > 0) "\"e-2\"" else "\"e-1\""
+                            val body = """<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:response><D:href>u-dir-skip.ics</D:href><D:propstat><D:prop><D:getetag>$etag</D:getetag><C:calendar-data><![CDATA[$ics]]></C:calendar-data></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"""
+                            MockResponse.Builder().code(207).body(body).build()
+                        }
+                        else -> MockResponse.Builder().code(404).build()
+                    }
+                    "PUT" -> {
+                        putDone.incrementAndGet()
+                        MockResponse.Builder().code(204).addHeader("ETag", "\"e-2\"").build()
+                    }
+                    else -> MockResponse.Builder().code(404).build()
+                }
+            }
+
+            // Simulate concurrent config change making saveDirectoriesFor return false on first attempt.
+            val skipDirSettings = object : org.aralozkaya.weardo.shared.data.repository.SettingsRepository by settingsRepository {
+                override suspend fun saveDirectoriesFor(
+                    config: SyncConfig,
+                    directories: List<CalDavDirectory>,
+                ): Boolean = false
+            }
+            val firstCoordinator = DefaultSyncCoordinator(
+                taskRepository = taskRepository,
+                settingsRepository = skipDirSettings,
+                calDavClient = calDavClient,
+                ioDispatcher = testDispatcher,
+            )
+            val first = firstCoordinator.syncNow(SyncTrigger.PERIODIC)
+            assertThat(first).isInstanceOf(SyncOutcome.Failure::class.java)
+            assertThat((first as SyncOutcome.Failure).retryable).isTrue()
+            // Move journal MUST be retained and directory cache still holds oldCol.
+            assertThat(settingsRepository.getPendingCollectionMoves().map { it.oldUrl to it.newUrl })
+                .containsExactly(oldCol to newCol)
+            assertThat(settingsRepository.observeDirectories().first().map { it.url }).containsExactly(oldCol)
+
+            // Retry with normal settings: finishes directory cache update without re-running migration, clears journal.
+            var migrationCalls = 0
+            val countingRepo = object : org.aralozkaya.weardo.shared.data.repository.TaskRepository by taskRepository {
+                override suspend fun migrateCollectionUrls(
+                    migrations: List<org.aralozkaya.weardo.shared.data.repository.CollectionMigration>,
+                ) {
+                    migrationCalls++
+                    taskRepository.migrateCollectionUrls(migrations)
+                }
+            }
+            val retryCoordinator = DefaultSyncCoordinator(
+                taskRepository = countingRepo,
+                settingsRepository = settingsRepository,
+                calDavClient = calDavClient,
+                ioDispatcher = testDispatcher,
+            )
+            val second = retryCoordinator.syncNow(SyncTrigger.PERIODIC)
+            assertThat(second).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(migrationCalls).isEqualTo(0)
+            assertThat(settingsRepository.observeDirectories().first().map { it.url }).containsExactly(newCol)
+            assertThat(settingsRepository.getPendingCollectionMoves()).isEmpty()
+            assertThat(taskRepository.getTask("dir-skip")?.collectionId).isEqualTo(newCol)
+            assertThat(taskRepository.getTask("dir-skip")?.syncState).isEqualTo(SyncState.SYNCED)
         }
 }

@@ -800,22 +800,25 @@ class SettingsRepositoryTest {
         repo.commitCollectionMove(q, r, canApply = { true }, transform = { it })
         repo.commitCollectionMove(s, p, canApply = { true }, transform = { it })
 
-        assertThat(repo.getPendingCollectionMoves()).containsExactly(
-            org.aralozkaya.weardo.shared.data.repository.PendingCollectionMove(p, r),
-            org.aralozkaya.weardo.shared.data.repository.PendingCollectionMove(r, p),
-            org.aralozkaya.weardo.shared.data.repository.PendingCollectionMove(q, r),
-            org.aralozkaya.weardo.shared.data.repository.PendingCollectionMove(s, p),
+        val initialMoves = repo.getPendingCollectionMoves()
+        assertThat(initialMoves.all { it.moveId.isNotBlank() }).isTrue()
+        assertThat(initialMoves.map { it.oldUrl to it.newUrl }).containsExactly(
+            p to r,
+            r to p,
+            q to r,
+            s to p,
         )
 
         // Subsequent P -> T keeps P -> R without duplicating oldUrl = P while updating incoming R -> T and S -> T.
         repo.commitCollectionMove(p, t, canApply = { true }, transform = { it })
         val afterMove = repo.getPendingCollectionMoves()
+        assertThat(afterMove.all { it.moveId.isNotBlank() }).isTrue()
         assertThat(afterMove.map { it.oldUrl }).containsNoDuplicates()
-        assertThat(afterMove).containsExactly(
-            org.aralozkaya.weardo.shared.data.repository.PendingCollectionMove(p, r),
-            org.aralozkaya.weardo.shared.data.repository.PendingCollectionMove(q, r),
-            org.aralozkaya.weardo.shared.data.repository.PendingCollectionMove(r, t),
-            org.aralozkaya.weardo.shared.data.repository.PendingCollectionMove(s, t),
+        assertThat(afterMove.map { it.oldUrl to it.newUrl }).containsExactly(
+            p to r,
+            q to r,
+            r to t,
+            s to t,
         )
     }
 }

@@ -142,3 +142,24 @@ interface PendingMutationDao {
     @Query("UPDATE pending_mutations SET lastError = :lastError WHERE taskId = :taskId")
     suspend fun setLastErrorForTask(taskId: String, lastError: String?)
 }
+
+@Dao
+interface CollectionMoveDao {
+    @Query("SELECT moveId FROM applied_collection_moves WHERE moveId IN (:moveIds)")
+    suspend fun getAppliedMoveIds(moveIds: List<String>): List<String>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertAppliedMoves(moves: List<AppliedCollectionMoveEntity>)
+
+    @Query("SELECT * FROM deferred_collection_migrations WHERE taskId = :taskId LIMIT 1")
+    suspend fun getDeferredMigration(taskId: String): DeferredCollectionMigrationEntity?
+
+    @Query("SELECT * FROM deferred_collection_migrations")
+    suspend fun getAllDeferredMigrations(): List<DeferredCollectionMigrationEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertDeferredMigration(entity: DeferredCollectionMigrationEntity)
+
+    @Query("DELETE FROM deferred_collection_migrations WHERE taskId = :taskId")
+    suspend fun deleteDeferredMigration(taskId: String)
+}
