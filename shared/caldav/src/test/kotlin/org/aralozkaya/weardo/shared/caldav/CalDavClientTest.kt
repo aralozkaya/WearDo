@@ -1181,6 +1181,54 @@ class CalDavClientTest {
     }
 
     @Test
+    fun fetchTasks_rejectsCalendarDataOnCollectionSelfEntry() = runTest(testDispatcher) {
+        val server = serverRule.server
+        val collectionUrl = server.url("/dav/tasks/").toString()
+        val taskIcs = """
+            BEGIN:VCALENDAR
+            VERSION:2.0
+            PRODID:-//WearDo//Test//EN
+            BEGIN:VTODO
+            UID:self-entry-task
+            DTSTAMP:20261201T100000Z
+            SUMMARY:Must not be admitted
+            END:VTODO
+            END:VCALENDAR
+        """.trimIndent()
+        val selfWithCalendarData = """<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:response>
+    <D:href>/dav/tasks/</D:href>
+    <D:propstat>
+      <D:prop>
+        <D:getetag>"e-self"</D:getetag>
+        <C:calendar-data><![CDATA[$taskIcs]]></C:calendar-data>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>"""
+        server.enqueue(MockResponse.Builder().code(207).body(selfWithCalendarData).build())
+        val err = runCatching { client.fetchTasks(collectionUrl, creds) }.exceptionOrNull()
+        assertThat(err).isInstanceOf(CalDavSecurityException::class.java)
+
+        val selfMetadataOnly = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+              <D:response>
+                <D:href>/dav/tasks/</D:href>
+                <D:propstat>
+                  <D:prop><D:getetag>"e-meta"</D:getetag></D:prop>
+                  <D:status>HTTP/1.1 200 OK</D:status>
+                </D:propstat>
+              </D:response>
+            </D:multistatus>
+        """.trimIndent()
+        server.enqueue(MockResponse.Builder().code(207).body(selfMetadataOnly).build())
+        assertThat(client.fetchTasks(collectionUrl, creds).tasks).isEmpty()
+    }
+
+    @Test
     fun fetchTasks_isSameCollectionUrl_distinguishesQueryAndIgnoresTrailingSlash() = runTest(testDispatcher) {
         val server = serverRule.server
         val emptyMultistatus = """<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"/>"""

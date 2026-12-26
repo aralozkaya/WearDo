@@ -928,14 +928,17 @@ class CalDavClient(
                 }
             }
 
-            val rawIcs = calendarData ?: run {
-                if (!isCollectionSelf) {
-                    throw CalDavParseException(
-                        "Incomplete CalDAV REPORT response: missing calendar-data for $resolvedHref",
+            if (isCollectionSelf) {
+                if (calendarData != null) {
+                    throw CalDavSecurityException(
+                        "Refusing CalDAV REPORT calendar-data on collection self entry $resolvedHref.",
                     )
                 }
                 continue
             }
+            val rawIcs = calendarData ?: throw CalDavParseException(
+                "Incomplete CalDAV REPORT response: missing calendar-data for $resolvedHref",
+            )
             val parsedTasks = try {
                 icsCodec.parseTasks(rawIcs, defaultCollectionId = effectiveCollectionId)
             } catch (ex: IcsParseException) {

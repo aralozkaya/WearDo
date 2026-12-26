@@ -1,11 +1,15 @@
 package org.aralozkaya.weardo.shared.data.repository
 
 import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
@@ -103,6 +107,12 @@ class InMemoryCredentialStore(initial: CalDavCredentials? = null) : CredentialSt
     override fun observeCredentials(): Flow<CalDavCredentials?> = state.asStateFlow()
 }
 
+@Serializable
+data class PendingCollectionMove(
+    val oldUrl: String,
+    val newUrl: String,
+)
+
 interface SettingsRepository {
     suspend fun withRelayConsent(config: SyncConfig, publish: suspend () -> Unit) {
         if (config.relayFallbackEnabled && config == getSyncConfig() && pendingRelayWithdrawal() == null) publish()
@@ -114,13 +124,12 @@ interface SettingsRepository {
     fun observeSyncConfig(): Flow<SyncConfig>
     suspend fun getSyncConfig(): SyncConfig
     suspend fun updateSyncConfig(transform: (SyncConfig) -> SyncConfig)
-    suspend fun updateSyncConfigFor(
+    suspend fun commitCollectionMove(
+        oldUrl: String,
+        newUrl: String,
         canApply: (SyncConfig) -> Boolean,
-        beforeCommit: suspend () -> Unit = {},
         transform: (SyncConfig) -> SyncConfig,
     ): SyncConfig? {
-        if (!canApply(getSyncConfig())) return null
-        beforeCommit()
         var committed: SyncConfig? = null
         updateSyncConfig { current ->
             if (canApply(current)) {
@@ -131,6 +140,8 @@ interface SettingsRepository {
         }
         return committed
     }
+    suspend fun getPendingCollectionMoves(): List<PendingCollectionMove> = emptyList()
+    suspend fun clearPendingCollectionMove(oldUrl: String, newUrl: String) {}
     fun observeAppSettings(): Flow<AppSettings>
     suspend fun getAppSettings(): AppSettings
     suspend fun updateAppSettings(transform: (AppSettings) -> AppSettings)
@@ -150,12 +161,14 @@ class DataStoreSettingsRepository(
 
     private val accountWrites = AccountWrites.forDao(directoryDao)
     private val writeMutex = accountWrites.mutex
+    private val json = Json { ignoreUnknownKeys = true }
 
     private object Keys {
         val syncMode = stringPreferencesKey("sync_mode")
         val serverUrl = stringPreferencesKey("sync_server_url")
         val username = stringPreferencesKey("sync_username")
         val selectedCollections = stringSetPreferencesKey("sync_selected_collections")
+        val pendingCollectionMoves = stringPreferencesKey("sync_pending_collection_moves")
         val periodicIntervalMinutes = intPreferencesKey("sync_periodic_interval_minutes")
         val periodicSyncEnabled = booleanPreferencesKey("sync_periodic_enabled")
         val relayWithdrawal = stringPreferencesKey("sync_relay_withdrawal")
@@ -258,22 +271,12 @@ class DataStoreSettingsRepository(
         accountWrites.relayMutex.withLock { commitSyncConfig(transform) }
     }
 
-    override suspend fun updateSyncConfigFor(
+    override suspend fun commitCollectionMove(
+        oldUrl: String,
+        newUrl: String,
         canApply: (SyncConfig) -> Boolean,
-        beforeCommit: suspend () -> Unit,
         transform: (SyncConfig) -> SyncConfig,
     ): SyncConfig? = accountWrites.relayMutex.withLock {
-        val allowed = withContext(ioDispatcher) {
-            accountWrites.write {
-                val current = decodeSyncConfig(
-                    preferencesDataStore.data.first(),
-                    credentialStore.getCredentials(),
-                )
-                canApply(current)
-            }
-        }
-        if (!allowed) return@withLock null
-        beforeCommit()
         withContext(ioDispatcher) {
             accountWrites.write {
                 val previousPrefs = preferencesDataStore.data.first()
@@ -281,12 +284,54 @@ class DataStoreSettingsRepository(
                 val current = decodeSyncConfig(previousPrefs, previousCredentials)
                 if (!canApply(current)) return@write null
                 val next = transform(current)
-                if (next != current) {
-                    commitSyncConfigLocked(previousPrefs, previousCredentials, current) { next }
-                }
+                val updatedMoves = decodePendingCollectionMoves(previousPrefs)
+                    .filterNot { it.oldUrl == oldUrl && it.newUrl == newUrl } +
+                    PendingCollectionMove(oldUrl = oldUrl, newUrl = newUrl)
+                val encodedMoves = json.encodeToString(updatedMoves)
+                commitSyncConfigLocked(
+                    previousPrefs = previousPrefs,
+                    previousCredentials = previousCredentials,
+                    current = current,
+                    transform = { next },
+                    extraPrefs = { prefs ->
+                        prefs[Keys.pendingCollectionMoves] = encodedMoves
+                    },
+                )
                 decodeSyncConfig(preferencesDataStore.data.first(), credentialStore.getCredentials())
             }
         }
+    }
+
+    override suspend fun getPendingCollectionMoves(): List<PendingCollectionMove> =
+        withContext(ioDispatcher) {
+            accountWrites.read {
+                decodePendingCollectionMoves(preferencesDataStore.data.first())
+            }
+        }
+
+    override suspend fun clearPendingCollectionMove(oldUrl: String, newUrl: String) {
+        accountWrites.relayMutex.withLock {
+            withContext(ioDispatcher) {
+                accountWrites.write {
+                    preferencesDataStore.updateDataWithMoveRetry { prefs ->
+                        val remaining = decodePendingCollectionMoves(prefs)
+                            .filterNot { it.oldUrl == oldUrl && it.newUrl == newUrl }
+                        prefs.toMutablePreferences().apply {
+                            if (remaining.isEmpty()) {
+                                remove(Keys.pendingCollectionMoves)
+                            } else {
+                                this[Keys.pendingCollectionMoves] = json.encodeToString(remaining)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun decodePendingCollectionMoves(prefs: Preferences): List<PendingCollectionMove> {
+        val raw = prefs[Keys.pendingCollectionMoves] ?: return emptyList()
+        return runCatching { json.decodeFromString<List<PendingCollectionMove>>(raw) }.getOrDefault(emptyList())
     }
 
     private suspend fun commitSyncConfig(transform: (SyncConfig) -> SyncConfig) {
@@ -305,6 +350,7 @@ class DataStoreSettingsRepository(
         previousCredentials: CalDavCredentials?,
         current: SyncConfig,
         transform: (SyncConfig) -> SyncConfig,
+        extraPrefs: ((MutablePreferences) -> Unit)? = null,
     ) {
                 val rawUpdated = transform(current)
                 val normalized = rawUpdated.copy(
@@ -360,7 +406,9 @@ class DataStoreSettingsRepository(
                             }
                             if (accountChanged) {
                                 this[Keys.directoriesInvalidationPending] = true
+                                remove(Keys.pendingCollectionMoves)
                             }
+                            extraPrefs?.invoke(this)
                         }
                     }
                     if (accountChanged || current.mode != normalized.mode) accountWrites.generation++

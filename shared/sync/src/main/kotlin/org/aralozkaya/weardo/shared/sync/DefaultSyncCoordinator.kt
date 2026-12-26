@@ -128,12 +128,12 @@ class DefaultSyncCoordinator(
     override suspend fun resolveConflictKeepLocal(taskId: String): SyncOutcome = withContext(ioDispatcher) {
         val outcome = withSyncAccount {
             try {
-                val config = settingsRepository.getSyncConfig()
-                val task = taskRepository.getTask(taskId)
+                var config = settingsRepository.getSyncConfig()
+                var task = taskRepository.getTask(taskId)
                     ?: return@withSyncAccount syncNowInternal(SyncTrigger.LOCAL_MUTATION)
-                val pendingForTask = taskRepository.getPendingOperations().filter { it.taskId == taskId }
-                val pendingDelete = pendingForTask.lastOrNull { it.operation == MutationOperation.DELETE }
-                val isDeleteConflict = task.syncState == SyncState.PENDING_DELETE || pendingDelete != null
+                var pendingForTask = taskRepository.getPendingOperations().filter { it.taskId == taskId }
+                var pendingDelete = pendingForTask.lastOrNull { it.operation == MutationOperation.DELETE }
+                var isDeleteConflict = task.syncState == SyncState.PENDING_DELETE || pendingDelete != null
 
                 if (config.mode == SyncMode.DIRECT_CALDAV) {
                     val serverUrl = config.serverUrl.trim()
@@ -149,7 +149,7 @@ class DefaultSyncCoordinator(
                             retryable = false,
                         )
                     val credentials = CalDavCredentials(config.username, config.password)
-                    val targetCollections = try {
+                    var targetCollections = try {
                         resolveTargetCollections(config, serverUrl, credentials)
                     } catch (ex: CancellationException) {
                         throw ex
@@ -165,6 +165,21 @@ class DefaultSyncCoordinator(
                         return@withSyncAccount failureFromException(ex, "CalDAV discovery failed.", retryable = true)
                     } catch (ex: Exception) {
                         return@withSyncAccount failureFromException(ex, "CalDAV discovery failed.", retryable = true)
+                    }
+
+                    when (val replay = replayPendingCollectionMoves(config, credentials, serverHttpUrl, targetCollections)) {
+                        is PendingMoveReplayResult.Failed -> return@withSyncAccount replay.outcome
+                        is PendingMoveReplayResult.Completed -> {
+                            config = replay.config
+                            if (replay.replayedAny) {
+                                task = taskRepository.getTask(taskId)
+                                    ?: return@withSyncAccount syncNowInternal(SyncTrigger.LOCAL_MUTATION)
+                                pendingForTask = taskRepository.getPendingOperations().filter { it.taskId == taskId }
+                                pendingDelete = pendingForTask.lastOrNull { it.operation == MutationOperation.DELETE }
+                                isDeleteConflict = task.syncState == SyncState.PENDING_DELETE || pendingDelete != null
+                                targetCollections = resolveTargetCollections(config, serverUrl, credentials)
+                            }
+                        }
                     }
 
                     val pendingUpdate = pendingForTask.lastOrNull { it.operation != MutationOperation.DELETE }
@@ -608,13 +623,15 @@ class DefaultSyncCoordinator(
                 retryable = false,
             )
         val credentials = CalDavCredentials(config.username, config.password)
-        val expectedUpdatedAt = task.updatedAt
-        val pendingForTask = taskRepository.getPendingOperations().filter { it.taskId == task.id }
-        val pendingDelete = pendingForTask.lastOrNull { it.operation == MutationOperation.DELETE }
-        val expectedMutationSeqIds = pendingForTask.map { it.seqId }.toSet()
+        var activeConfig = config
+        var activeTask = task
+        var expectedUpdatedAt = activeTask.updatedAt
+        var pendingForTask = taskRepository.getPendingOperations().filter { it.taskId == activeTask.id }
+        var pendingDelete = pendingForTask.lastOrNull { it.operation == MutationOperation.DELETE }
+        var expectedMutationSeqIds = pendingForTask.map { it.seqId }.toSet()
 
-        val targetCollections = try {
-            resolveTargetCollections(config, serverUrl, credentials)
+        var targetCollections = try {
+            resolveTargetCollections(activeConfig, serverUrl, credentials)
         } catch (ex: CancellationException) {
             throw ex
         } catch (auth: CalDavAuthException) {
@@ -631,9 +648,28 @@ class DefaultSyncCoordinator(
             return failureFromException(ex, "CalDAV discovery failed.", retryable = true)
         }
 
+        when (val replay = replayPendingCollectionMoves(activeConfig, credentials, serverHttpUrl, targetCollections)) {
+            is PendingMoveReplayResult.Failed -> return replay.outcome
+            is PendingMoveReplayResult.Completed -> {
+                activeConfig = replay.config
+                if (replay.replayedAny) {
+                    val refreshed = taskRepository.getTask(task.id)
+                    if (refreshed?.syncState != SyncState.CONFLICT) {
+                        return SyncOutcome.Failure("This conflict is no longer current.", retryable = false)
+                    }
+                    activeTask = refreshed
+                    expectedUpdatedAt = activeTask.updatedAt
+                    pendingForTask = taskRepository.getPendingOperations().filter { it.taskId == activeTask.id }
+                    pendingDelete = pendingForTask.lastOrNull { it.operation == MutationOperation.DELETE }
+                    expectedMutationSeqIds = pendingForTask.map { it.seqId }.toSet()
+                    targetCollections = resolveTargetCollections(activeConfig, serverUrl, credentials)
+                }
+            }
+        }
+
         val collectionUrl = (pendingDelete?.collectionId ?: pendingForTask.lastOrNull()?.collectionId)
             ?.takeUnless { it == "local" }
-            ?: task.collectionId.takeUnless { it == "local" }
+            ?: activeTask.collectionId.takeUnless { it == "local" }
             ?: targetCollections.firstOrNull()
             ?: return SyncOutcome.Success(syncedCollections = 0, pulledTasks = 0, pushedMutations = 0)
 
@@ -674,7 +710,7 @@ class DefaultSyncCoordinator(
         }
         if (effectiveCollectionUrl != collectionUrl) {
             persistCanonicalCollectionRedirect(
-                config = config,
+                config = activeConfig,
                 oldUrl = collectionUrl,
                 newUrl = effectiveCollectionUrl,
                 verifiedMembers = fetchResult.tasks,
@@ -683,16 +719,17 @@ class DefaultSyncCoordinator(
                 retryable = true,
             )
         }
-        val expectedResolvedUrl = if (pendingDelete != null) {
-            val rawHref = pendingDelete.remoteHref?.takeIf { it.isNotBlank() }
-                ?: task.remoteHref?.takeIf { it.isNotBlank() }
+        val currentPendingDelete = pendingDelete
+        val expectedResolvedUrl = if (currentPendingDelete != null) {
+            val rawHref = currentPendingDelete.remoteHref?.takeIf { it.isNotBlank() }
+                ?: activeTask.remoteHref?.takeIf { it.isNotBlank() }
             val expectedHref = if (effectiveCollectionUrl != collectionUrl) {
                 rebaseCollectionHref(collectionUrl, effectiveCollectionUrl, rawHref)
             } else {
                 rawHref
             }
             try {
-                expectedHref?.let { resolveTaskUrlString(effectiveCollectionUrl, task.copy(remoteHref = it)) }
+                expectedHref?.let { resolveTaskUrlString(effectiveCollectionUrl, activeTask.copy(remoteHref = it)) }
             } catch (sec: CalDavSecurityException) {
                 return failureFromException(sec, "Insecure CalDAV task href rejected.", retryable = false)
             }
@@ -701,8 +738,8 @@ class DefaultSyncCoordinator(
         }
         val remoteMatch = try {
             fetchResult.tasks.firstOrNull { candidate ->
-                candidate.uid == task.uid &&
-                    candidate.recurrenceId.orEmpty() == task.recurrenceId.orEmpty() &&
+                candidate.uid == activeTask.uid &&
+                    candidate.recurrenceId.orEmpty() == activeTask.recurrenceId.orEmpty() &&
                     (expectedResolvedUrl == null || candidate.remoteHref?.let {
                         resolveTaskUrlString(effectiveCollectionUrl, candidate.copy(remoteHref = it))
                     } == expectedResolvedUrl)
@@ -711,7 +748,7 @@ class DefaultSyncCoordinator(
             return failureFromException(sec, "Insecure CalDAV task href rejected.", retryable = false)
         }
         val accepted = taskRepository.acceptServerConflictResolution(
-            taskId = task.id,
+            taskId = activeTask.id,
             expectedUpdatedAt = expectedUpdatedAt,
             expectedMutationSeqIds = expectedMutationSeqIds,
             collectionId = effectiveCollectionUrl,
@@ -972,7 +1009,7 @@ class DefaultSyncCoordinator(
                 password = config.password,
             )
 
-            val targetCollections = try {
+            var targetCollections = try {
                 resolveTargetCollections(config, serverUrl, credentials)
             } catch (ex: CancellationException) {
                 throw ex
@@ -1002,6 +1039,15 @@ class DefaultSyncCoordinator(
             }
 
             var activeConfig = config
+            when (val replay = replayPendingCollectionMoves(activeConfig, credentials, serverHttpUrl, targetCollections)) {
+                is PendingMoveReplayResult.Failed -> return replay.outcome
+                is PendingMoveReplayResult.Completed -> {
+                    activeConfig = replay.config
+                    if (replay.replayedAny) {
+                        targetCollections = resolveTargetCollections(activeConfig, serverUrl, credentials)
+                    }
+                }
+            }
             val defaultCollectionUrl = targetCollections.first()
             var pushedCount = priorPushedCount
             var conflictCount = priorConflictCount
@@ -2155,6 +2201,97 @@ class DefaultSyncCoordinator(
         return if (calDavClient.isWithinCollection(newHttp, rebased)) rebased.toString() else href
     }
 
+    private sealed interface PendingMoveReplayResult {
+        data class Completed(val config: SyncConfig, val replayedAny: Boolean) : PendingMoveReplayResult
+        data class Failed(val outcome: SyncOutcome.Failure) : PendingMoveReplayResult
+    }
+
+    private suspend fun replayPendingCollectionMoves(
+        config: SyncConfig,
+        credentials: CalDavCredentials,
+        serverHttpUrl: HttpUrl,
+        targetCollections: List<String>,
+    ): PendingMoveReplayResult {
+        val moves = settingsRepository.getPendingCollectionMoves()
+        if (moves.isEmpty()) return PendingMoveReplayResult.Completed(config, replayedAny = false)
+        var activeConfig = config
+        var replayedAny = false
+        for (move in moves) {
+            if (move.newUrl !in targetCollections) continue
+            val fetchResult = try {
+                calDavClient.fetchTasks(
+                    collectionUrl = move.newUrl,
+                    credentials = credentials,
+                    authorizedOrigin = serverHttpUrl,
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (auth: CalDavAuthException) {
+                return PendingMoveReplayResult.Failed(
+                    failureFromException(auth, "Authentication failed while replaying calendar move.", retryable = false),
+                )
+            } catch (sec: CalDavSecurityException) {
+                return PendingMoveReplayResult.Failed(
+                    failureFromException(sec, "Insecure CalDAV request rejected while replaying calendar move.", retryable = false),
+                )
+            } catch (parse: IcsParseException) {
+                return PendingMoveReplayResult.Failed(
+                    failureFromException(parse, "Malformed iCalendar response while replaying calendar move.", retryable = false),
+                )
+            } catch (parse: CalDavParseException) {
+                return PendingMoveReplayResult.Failed(
+                    failureFromException(parse, "Malformed CalDAV response while replaying calendar move.", retryable = false),
+                )
+            } catch (ex: CalDavException) {
+                return PendingMoveReplayResult.Failed(
+                    failureFromException(ex, "Failed replaying calendar move to ${move.newUrl}.", retryable = true),
+                )
+            } catch (ex: Exception) {
+                return PendingMoveReplayResult.Failed(
+                    failureFromException(ex, "Failed replaying calendar move to ${move.newUrl}.", retryable = true),
+                )
+            }
+            val effectiveUrl = try {
+                validateReportResult(
+                    requestedCollectionUrl = move.newUrl,
+                    fetchResult = fetchResult,
+                    serverHttpUrl = serverHttpUrl,
+                    targetCollections = targetCollections,
+                )
+            } catch (sec: CalDavSecurityException) {
+                return PendingMoveReplayResult.Failed(
+                    failureFromException(sec, "Insecure CalDAV REPORT redirect rejected.", retryable = false),
+                )
+            }
+            if (effectiveUrl != move.newUrl) {
+                activeConfig = persistCanonicalCollectionRedirect(
+                    config = activeConfig,
+                    oldUrl = move.newUrl,
+                    newUrl = effectiveUrl,
+                    verifiedMembers = fetchResult.tasks,
+                ) ?: return PendingMoveReplayResult.Failed(
+                    SyncOutcome.Failure("CalDAV selection changed while resolving redirect.", retryable = true),
+                )
+            }
+            taskRepository.migrateCollectionUrl(
+                oldCollectionId = move.oldUrl,
+                newCollectionId = effectiveUrl,
+                rebaseHref = { href -> rebaseCollectionHref(move.oldUrl, effectiveUrl, href) },
+                verifiedMembers = fetchResult.tasks,
+            )
+            val directories = settingsRepository.observeDirectories().first()
+            if (directories.any { it.url == move.oldUrl }) {
+                val updated = directories
+                    .map { if (it.url == move.oldUrl) it.copy(url = effectiveUrl) else it }
+                    .distinctBy { it.url }
+                settingsRepository.saveDirectoriesFor(activeConfig, updated)
+            }
+            settingsRepository.clearPendingCollectionMove(move.oldUrl, move.newUrl)
+            replayedAny = true
+        }
+        return PendingMoveReplayResult.Completed(activeConfig, replayedAny)
+    }
+
     private suspend fun persistCanonicalCollectionRedirect(
         config: SyncConfig,
         oldUrl: String,
@@ -2174,18 +2311,12 @@ class DefaultSyncCoordinator(
                 current.selectedCollectionUrls.isEmpty()
             }
         }
-        val updatedConfig = settingsRepository.updateSyncConfigFor(
+        // Persist selection change AND pending move marker atomically before mutating Room so an
+        // interrupted migration replays deterministically from newUrl without needing another redirect.
+        val updatedConfig = settingsRepository.commitCollectionMove(
+            oldUrl = oldUrl,
+            newUrl = newUrl,
             canApply = ::isAuthorized,
-            beforeCommit = {
-                // Migrate Room tasks and outbox rows BEFORE changing selectedCollectionUrls so a crash between
-                // the two steps retries oldUrl -> 301 -> newUrl and heals idempotently.
-                taskRepository.migrateCollectionUrl(
-                    oldCollectionId = oldUrl,
-                    newCollectionId = newUrl,
-                    rebaseHref = { href -> rebaseCollectionHref(oldUrl, newUrl, href) },
-                    verifiedMembers = verifiedMembers,
-                )
-            },
             transform = { current ->
                 if (expectsSelected) {
                     current.copy(
@@ -2199,6 +2330,12 @@ class DefaultSyncCoordinator(
                 }
             },
         ) ?: return null
+        taskRepository.migrateCollectionUrl(
+            oldCollectionId = oldUrl,
+            newCollectionId = newUrl,
+            rebaseHref = { href -> rebaseCollectionHref(oldUrl, newUrl, href) },
+            verifiedMembers = verifiedMembers,
+        )
         val directories = settingsRepository.observeDirectories().first()
         if (directories.any { it.url == oldUrl }) {
             val updated = directories
@@ -2206,6 +2343,7 @@ class DefaultSyncCoordinator(
                 .distinctBy { it.url }
             settingsRepository.saveDirectoriesFor(updatedConfig, updated)
         }
+        settingsRepository.clearPendingCollectionMove(oldUrl, newUrl)
         return updatedConfig
     }
 

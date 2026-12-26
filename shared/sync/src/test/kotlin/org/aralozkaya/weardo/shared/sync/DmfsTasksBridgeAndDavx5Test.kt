@@ -1379,6 +1379,13 @@ class DmfsTasksBridgeAndDavx5Test {
             val outcome = failCoordinator.syncNow(SyncTrigger.PERIODIC)
             assertThat(outcome).isInstanceOf(SyncOutcome.Failure::class.java)
             assertThat((outcome as SyncOutcome.Failure).retryable).isTrue()
+            val pending = taskRepository.getPendingOperations()
+            val delMut = pending.single { it.taskId == delTask.id }
+            assertThat(delMut.operation).isEqualTo(MutationOperation.DELETE)
+            val oversizedMut = pending.single { it.taskId == "oversized-after-del" }
+            assertThat(oversizedMut.operation).isEqualTo(MutationOperation.CREATE)
+            assertThat(oversizedMut.retryCount).isGreaterThan(0)
+            assertThat(oversizedMut.lastError).isNotEmpty()
         }
 
     class TestDmfsProvider : ContentProvider() {
