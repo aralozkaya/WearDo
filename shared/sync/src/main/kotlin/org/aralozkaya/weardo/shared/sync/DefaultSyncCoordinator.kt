@@ -189,8 +189,13 @@ class DefaultSyncCoordinator(
                         }
                         val latestServerTasks = fetchResult.tasks
                         val expectedHref = if (isDeleteConflict) {
-                            pendingDelete?.remoteHref?.takeIf { it.isNotBlank() }
+                            val rawHref = pendingDelete?.remoteHref?.takeIf { it.isNotBlank() }
                                 ?: task.remoteHref?.takeIf { it.isNotBlank() }
+                            if (effectiveCollectionUrl != collectionUrl) {
+                                rebaseCollectionHref(collectionUrl, effectiveCollectionUrl, rawHref)
+                            } else {
+                                rawHref
+                            }
                         } else {
                             null
                         }
@@ -207,8 +212,7 @@ class DefaultSyncCoordinator(
                         if (isDeleteConflict) {
                             if (serverMatch != null) {
                                 val candidateHref = serverMatch.remoteHref?.takeIf { it.isNotBlank() }
-                                    ?: pendingDelete?.remoteHref?.takeIf { it.isNotBlank() }
-                                    ?: task.remoteHref?.takeIf { it.isNotBlank() }
+                                    ?: expectedHref
                                 val targetUrl = resolveTaskUrlString(
                                     collectionUrl = effectiveCollectionUrl,
                                     task = task.copy(remoteHref = candidateHref),
@@ -241,25 +245,97 @@ class DefaultSyncCoordinator(
                                 else -> outcome
                             }
                         } else {
+                            val rebasedTaskHref = if (effectiveCollectionUrl != collectionUrl) {
+                                rebaseCollectionHref(collectionUrl, effectiveCollectionUrl, task.remoteHref)
+                            } else {
+                                task.remoteHref
+                            }
                             val taskForPush = task.copy(
                                 collectionId = effectiveCollectionUrl,
                                 etag = serverMatch?.etag,
-                                remoteHref = serverMatch?.remoteHref ?: task.remoteHref,
+                                remoteHref = serverMatch?.remoteHref ?: rebasedTaskHref,
                             )
-                            val upsertResult = calDavClient.upsertTaskWithUrl(
-                                collectionUrl = effectiveCollectionUrl,
-                                task = taskForPush,
-                                credentials = credentials,
-                                authorizedOrigin = serverHttpUrl,
-                            )
-                            taskRepository.markMutationSynced(
-                                taskId = task.id,
-                                newEtag = upsertResult.etag.ifBlank { null },
-                                newRemoteHref = upsertResult.finalUrl,
-                                newCollectionId = effectiveCollectionUrl,
-                                expectedMutationSeqId = pendingUpdate?.seqId,
-                                expectedOperation = pendingUpdate?.operation,
-                            )
+                            val isNewCreate = pendingUpdate?.operation == MutationOperation.CREATE && serverMatch == null
+                            val resolvedHref = resolveTaskUrlString(effectiveCollectionUrl, taskForPush)
+                            if (isNewCreate) {
+                                if (!taskRepository.stageCalDavCreate(task.id, pendingUpdate.seqId, effectiveCollectionUrl, resolvedHref)) {
+                                    return@withSyncAccount syncNowInternal(SyncTrigger.LOCAL_MUTATION)
+                                }
+                            }
+                            val (normalizedNewEtag, effectiveHref, cancelledNewCreate) = settingsRepository.withRemoteWrite {
+                                val upsertResult = calDavClient.upsertTaskWithUrl(
+                                    collectionUrl = effectiveCollectionUrl,
+                                    task = taskForPush,
+                                    credentials = credentials,
+                                    authorizedOrigin = serverHttpUrl,
+                                )
+                                val newEtag = upsertResult.etag.ifBlank { null }
+                                val finalHref = upsertResult.finalUrl
+                                val cancelled = withContext(NonCancellable) {
+                                    taskRepository.markMutationSynced(
+                                        taskId = task.id,
+                                        newEtag = newEtag,
+                                        newRemoteHref = finalHref,
+                                        newCollectionId = effectiveCollectionUrl,
+                                        expectedMutationSeqId = pendingUpdate?.seqId,
+                                        expectedOperation = pendingUpdate?.operation,
+                                    )
+                                    if (!isNewCreate) {
+                                        false
+                                    } else {
+                                        val remaining = taskRepository.getTask(task.id)
+                                        if (remaining == null) {
+                                            taskRepository.ensurePendingDeleteTombstone(
+                                                taskForPush.copy(
+                                                    collectionId = effectiveCollectionUrl,
+                                                    etag = newEtag,
+                                                    remoteHref = finalHref,
+                                                ),
+                                            )
+                                            true
+                                        } else {
+                                            remaining.syncState == SyncState.PENDING_DELETE ||
+                                                taskRepository.getPendingOperations().any {
+                                                    it.taskId == task.id && it.operation == MutationOperation.DELETE
+                                                }
+                                        }
+                                    }
+                                }
+                                Triple(newEtag, finalHref, cancelled)
+                            }
+                            currentCoroutineContext().ensureActive()
+                            if (cancelledNewCreate) {
+                                val strongNewEtag = EtagUtils.normalizeStrongEtag(normalizedNewEtag)
+                                if (strongNewEtag != null) {
+                                    try {
+                                        calDavClient.deleteTask(
+                                            taskUrl = effectiveHref,
+                                            etag = strongNewEtag,
+                                            credentials = credentials,
+                                            authorizedOrigin = serverHttpUrl,
+                                            authorizedCollectionUrl = effectiveCollectionUrl.toHttpUrlOrNull(),
+                                        )
+                                        taskRepository.markMutationSynced(
+                                            taskId = task.id,
+                                            newEtag = null,
+                                            expectedOperation = MutationOperation.DELETE,
+                                        )
+                                    } catch (_: CalDavNotFoundException) {
+                                        taskRepository.markMutationSynced(
+                                            taskId = task.id,
+                                            newEtag = null,
+                                            expectedOperation = MutationOperation.DELETE,
+                                        )
+                                    } catch (ce: CancellationException) {
+                                        throw ce
+                                    } catch (conflict: CalDavConflictException) {
+                                        return@withSyncAccount SyncOutcome.PartialConflict(
+                                            conflictCount = 1,
+                                            message = ErrorMessageFormatter.fromThrowable(conflict, "Precondition failed (HTTP 412)."),
+                                        )
+                                    }
+                                }
+                            }
                             when (val outcome = syncNowInternal(SyncTrigger.LOCAL_MUTATION)) {
                                 is SyncOutcome.Success -> outcome.copy(pushedMutations = outcome.pushedMutations + 1)
                                 else -> outcome
@@ -354,20 +430,81 @@ class DefaultSyncCoordinator(
                                 else -> nextOutcome
                             }
                         } else {
-                            val targetTask = task.copy(collectionId = targetCollectionId)
+                            val isCreateConflict = pendingUpdate?.operation == MutationOperation.CREATE ||
+                                task.syncState == SyncState.PENDING_CREATE
+                            val stagedCollectionId = if (targetCollectionId == "local") {
+                                bridge.resolveTargetCollectionId("local") ?: "local"
+                            } else {
+                                targetCollectionId
+                            }
+                            if (isCreateConflict &&
+                                pendingUpdate != null &&
+                                stagedCollectionId.startsWith(ContentResolverDmfsTasksBridge.COLLECTION_PREFIX) &&
+                                !taskRepository.stagePendingCreate(task.id, pendingUpdate.seqId, stagedCollectionId, attemptedHref = "")
+                            ) {
+                                return@withSyncAccount syncNowInternal(SyncTrigger.LOCAL_MUTATION)
+                            }
+                            val targetTask = task.copy(collectionId = stagedCollectionId)
                             val upsertResult = bridge.upsertTaskWithCollection(targetTask)
                                 ?: return@withSyncAccount SyncOutcome.Failure(
                                     reason = "Target DAVx5 task list is unavailable or disabled.",
                                     retryable = false,
                                 )
-                            taskRepository.markMutationSynced(
-                                taskId = task.id,
-                                newEtag = targetTask.etag,
-                                newRemoteHref = "${DmfsTasksContract.TASKS_URI}/${upsertResult.rowId}",
-                                newCollectionId = upsertResult.collectionId,
-                                expectedMutationSeqId = pendingUpdate?.seqId,
-                                expectedOperation = pendingUpdate?.operation,
-                            )
+                            val resolvedHref = "${DmfsTasksContract.TASKS_URI}/${upsertResult.rowId}"
+                            val cancelledNewInsert = withContext(NonCancellable) {
+                                taskRepository.markMutationSynced(
+                                    taskId = task.id,
+                                    newEtag = targetTask.etag,
+                                    newRemoteHref = resolvedHref,
+                                    newCollectionId = upsertResult.collectionId,
+                                    expectedMutationSeqId = pendingUpdate?.seqId,
+                                    expectedOperation = pendingUpdate?.operation,
+                                )
+                                if (!isCreateConflict || !upsertResult.created) {
+                                    false
+                                } else {
+                                    val remaining = taskRepository.getTask(task.id)
+                                    if (remaining == null) {
+                                        taskRepository.ensurePendingDeleteTombstone(
+                                            targetTask.copy(
+                                                collectionId = upsertResult.collectionId,
+                                                remoteHref = resolvedHref,
+                                            ),
+                                        )
+                                        true
+                                    } else {
+                                        remaining.syncState == SyncState.PENDING_DELETE ||
+                                            taskRepository.getPendingOperations().any {
+                                                it.taskId == task.id && it.operation == MutationOperation.DELETE
+                                            }
+                                    }
+                                }
+                            }
+                            currentCoroutineContext().ensureActive()
+                            if (cancelledNewInsert) {
+                                when (bridge.deleteTaskResult(task.uid, upsertResult.collectionId, resolvedHref)) {
+                                    DmfsDeleteResult.DELETED,
+                                    DmfsDeleteResult.ALREADY_ABSENT,
+                                    DmfsDeleteResult.REPLACED -> {
+                                        taskRepository.markMutationSynced(
+                                            taskId = task.id,
+                                            newEtag = null,
+                                            expectedOperation = MutationOperation.DELETE,
+                                        )
+                                    }
+                                    DmfsDeleteResult.FAILED -> {
+                                        val reason = "DAVx5 provider failed to delete cancelled task ${task.uid}."
+                                        val pendingDeleteSeqId = taskRepository.getPendingOperations()
+                                            .lastOrNull {
+                                                it.taskId == task.id && it.operation == MutationOperation.DELETE
+                                            }?.seqId
+                                        if (pendingDeleteSeqId != null) {
+                                            taskRepository.markMutationRetry(pendingDeleteSeqId, reason)
+                                        }
+                                        return@withSyncAccount SyncOutcome.Failure(reason = reason, retryable = true)
+                                    }
+                                }
+                            }
                             when (val nextOutcome = syncNowInternal(SyncTrigger.LOCAL_MUTATION)) {
                                 is SyncOutcome.Success -> nextOutcome.copy(pushedMutations = nextOutcome.pushedMutations + 1)
                                 else -> nextOutcome
@@ -511,8 +648,13 @@ class DefaultSyncCoordinator(
             persistCanonicalCollectionRedirect(config, collectionUrl, effectiveCollectionUrl)
         }
         val expectedResolvedUrl = if (pendingDelete != null) {
-            val expectedHref = pendingDelete.remoteHref?.takeIf { it.isNotBlank() }
+            val rawHref = pendingDelete.remoteHref?.takeIf { it.isNotBlank() }
                 ?: task.remoteHref?.takeIf { it.isNotBlank() }
+            val expectedHref = if (effectiveCollectionUrl != collectionUrl) {
+                rebaseCollectionHref(collectionUrl, effectiveCollectionUrl, rawHref)
+            } else {
+                rawHref
+            }
             try {
                 expectedHref?.let { resolveTaskUrlString(effectiveCollectionUrl, task.copy(remoteHref = it)) }
             } catch (sec: CalDavSecurityException) {
@@ -842,6 +984,7 @@ class DefaultSyncCoordinator(
                 }
 
                 var stagedMutation = mutation
+                val wasPreviouslyStaged = mutation.attemptedCreateHref != null
                 try {
                     when (mutation.operation) {
                         MutationOperation.CREATE,
@@ -1056,7 +1199,7 @@ class DefaultSyncCoordinator(
                             taskId = mutation.taskId,
                             errorMessage = conflictMsg,
                             expectedMutation = stagedMutation,
-                            clearStagedCreate = mutation.operation == MutationOperation.CREATE,
+                            clearStagedCreate = mutation.operation == MutationOperation.CREATE && !wasPreviouslyStaged,
                         )
                     ) {
                         conflictCount++
@@ -1251,6 +1394,7 @@ class DefaultSyncCoordinator(
                             continue
                         }
                         var stagedMutation = mutation
+                        val wasPreviouslyStaged = mutation.attemptedCreateHref != null
                         val upsertResult = if (mutation.operation == MutationOperation.CREATE) {
                             val stagedCollectionId = if (effectivePayload.collectionId == "local") {
                                 bridge.resolveTargetCollectionId("local") ?: "local"
@@ -1277,41 +1421,58 @@ class DefaultSyncCoordinator(
                             val resolvedCollectionId = upsertResult.collectionId
                             val resolvedHref = "${DmfsTasksContract.TASKS_URI}/$rowId"
                             if (mutation.operation == MutationOperation.CREATE && !upsertResult.created) {
-                                val cancelled = withContext(NonCancellable) {
+                                val cancelledDelete = withContext(NonCancellable) {
                                     val remaining = taskRepository.getTask(mutation.taskId)
-                                    val pendingDeleteSeqId = taskRepository.getPendingOperations()
+                                    val pendingDelete = taskRepository.getPendingOperations()
                                         .lastOrNull {
                                             it.taskId == mutation.taskId && it.operation == MutationOperation.DELETE
-                                        }?.seqId
+                                        }
                                     when {
                                         remaining == null -> {
-                                            taskRepository.markMutationSynced(
-                                                taskId = mutation.taskId,
-                                                newEtag = null,
-                                                expectedMutationSeqId = mutation.seqId,
-                                                expectedOperation = mutation.operation,
-                                            )
-                                            true
+                                            if (!wasPreviouslyStaged) {
+                                                taskRepository.markMutationSynced(
+                                                    taskId = mutation.taskId,
+                                                    newEtag = null,
+                                                    expectedMutationSeqId = mutation.seqId,
+                                                    expectedOperation = mutation.operation,
+                                                )
+                                            }
+                                            true to null
                                         }
-                                        pendingDeleteSeqId != null -> {
-                                            taskRepository.markMutationSynced(
-                                                taskId = mutation.taskId,
-                                                newEtag = null,
-                                                expectedMutationSeqId = pendingDeleteSeqId,
-                                                expectedOperation = MutationOperation.DELETE,
-                                            )
-                                            true
+                                        pendingDelete != null -> {
+                                            if (!wasPreviouslyStaged) {
+                                                taskRepository.markMutationSynced(
+                                                    taskId = mutation.taskId,
+                                                    newEtag = null,
+                                                    expectedMutationSeqId = pendingDelete.seqId,
+                                                    expectedOperation = MutationOperation.DELETE,
+                                                )
+                                            }
+                                            true to pendingDelete
                                         }
-                                        else -> false
+                                        else -> false to null
                                     }
                                 }
-                                if (!cancelled) {
+                                if (cancelledDelete.first) {
+                                    if (wasPreviouslyStaged) {
+                                        val reason = "Cannot safely delete DAVx5 task ${mutation.taskUid} without verifying create ownership."
+                                        if (taskRepository.markMutationConflict(
+                                                taskId = mutation.taskId,
+                                                errorMessage = reason,
+                                                expectedMutation = cancelledDelete.second,
+                                            )
+                                        ) {
+                                            conflictCount++
+                                            lastConflictMessage = reason
+                                        }
+                                    }
+                                } else {
                                     val reason = "A task with UID ${mutation.taskUid} already exists in DAVx5 list $resolvedCollectionId."
                                     if (taskRepository.markMutationConflict(
                                             taskId = mutation.taskId,
                                             errorMessage = reason,
                                             expectedMutation = stagedMutation,
-                                            clearStagedCreate = true,
+                                            clearStagedCreate = !wasPreviouslyStaged,
                                         )
                                     ) {
                                         conflictCount++
@@ -1622,6 +1783,11 @@ class DefaultSyncCoordinator(
                 )
                 continue
             }
+            if (mutation.operation == MutationOperation.CREATE &&
+                !taskRepository.stagePendingCreate(mutation.taskId, mutation.seqId, mutation.collectionId, attemptedHref = "")
+            ) {
+                continue
+            }
             val delivered = dataLayer.sendTaskMutation(
                 peer.id,
                 WearTaskMutationPayload(
@@ -1701,25 +1867,32 @@ class DefaultSyncCoordinator(
                                 remote.collectionId == mutation.collectionId
                         }
                     }
-                    if (currentLocalTask == null) {
+                    val pendingDelete = taskRepository.getPendingOperations()
+                        .lastOrNull { it.taskId == mutation.taskId && it.operation == MutationOperation.DELETE }
+                    val isCancelledCreate = currentLocalTask == null ||
+                        (mutation.operation == MutationOperation.CREATE &&
+                            (currentLocalTask.syncState == SyncState.PENDING_DELETE || pendingDelete != null))
+                    if (isCancelledCreate) {
                         // A UID match in another list cannot establish ownership of this create.
-                        val tombstoneCollectionId = mutation.collectionId
-                        val tombstoneEtag = mutation.expectedEtag
-                        val tombstoneHref = mutation.remoteHref
-                        val tombstoneTask = (effectivePayload ?: TodoTask(
-                            id = mutation.taskId,
-                            uid = mutation.taskUid,
-                            collectionId = tombstoneCollectionId,
-                            summary = "",
-                        )).copy(
-                            id = mutation.taskId,
-                            uid = mutation.taskUid,
-                            collectionId = tombstoneCollectionId,
-                            etag = tombstoneEtag,
-                            remoteHref = tombstoneHref,
-                        )
-                        taskRepository.ensurePendingDeleteTombstone(tombstoneTask)
-                        if (taskRepository.getTask(mutation.taskId)?.syncState == SyncState.PENDING_DELETE) {
+                        val tombstoneCollectionId = pendingDelete?.collectionId ?: mutation.collectionId
+                        val tombstoneEtag = pendingDelete?.expectedEtag ?: mutation.expectedEtag
+                        val tombstoneHref = pendingDelete?.remoteHref ?: mutation.remoteHref
+                        if (currentLocalTask == null) {
+                            val tombstoneTask = (effectivePayload ?: TodoTask(
+                                id = mutation.taskId,
+                                uid = mutation.taskUid,
+                                collectionId = tombstoneCollectionId,
+                                summary = "",
+                            )).copy(
+                                id = mutation.taskId,
+                                uid = mutation.taskUid,
+                                collectionId = tombstoneCollectionId,
+                                etag = tombstoneEtag,
+                                remoteHref = tombstoneHref,
+                            )
+                            taskRepository.ensurePendingDeleteTombstone(tombstoneTask)
+                        }
+                        if (taskRepository.getTask(mutation.taskId)?.syncState == SyncState.PENDING_DELETE || pendingDelete != null) {
                             try {
                                 dataLayer.sendTaskMutation(
                                     peer.id,
@@ -1731,7 +1904,7 @@ class DefaultSyncCoordinator(
                                         task = null,
                                         expectedEtag = tombstoneEtag,
                                         createdAtEpochMs = System.currentTimeMillis(),
-                                        mutationSeqId = mutation.seqId,
+                                        mutationSeqId = pendingDelete?.seqId ?: mutation.seqId,
                                     ),
                                 )
                             } catch (ce: CancellationException) {
@@ -1824,11 +1997,34 @@ class DefaultSyncCoordinator(
         return fetchResult.collectionUrl
     }
 
+    private fun rebaseCollectionHref(oldUrl: String, newUrl: String, href: String?): String? {
+        if (href.isNullOrBlank()) return null
+        val oldHttp = oldUrl.toHttpUrlOrNull() ?: return href
+        val newHttp = newUrl.toHttpUrlOrNull() ?: return href
+        val oldBase = if (oldHttp.encodedPath.endsWith("/")) oldHttp else oldHttp.newBuilder().addPathSegment("").build()
+        val hrefHttp = oldBase.resolve(href) ?: href.toHttpUrlOrNull() ?: return href
+        if (calDavClient.isWithinCollection(newHttp, hrefHttp)) return hrefHttp.toString()
+        if (!calDavClient.isWithinCollection(oldHttp, hrefHttp)) return href
+        val oldPrefix = oldHttp.encodedPath.let { if (it.endsWith("/")) it else "$it/" }
+        val newPrefix = newHttp.encodedPath.let { if (it.endsWith("/")) it else "$it/" }
+        val suffix = hrefHttp.encodedPath.removePrefix(oldPrefix)
+        val rebased = newHttp.newBuilder()
+            .encodedPath(newPrefix + suffix)
+            .encodedQuery(hrefHttp.encodedQuery)
+            .build()
+        return if (calDavClient.isWithinCollection(newHttp, rebased)) rebased.toString() else href
+    }
+
     private suspend fun persistCanonicalCollectionRedirect(
         config: SyncConfig,
         oldUrl: String,
         newUrl: String,
     ) {
+        // Migrate Room tasks and outbox rows BEFORE changing selectedCollectionUrls so a crash between
+        // the two steps retries oldUrl -> 301 -> newUrl and heals idempotently.
+        taskRepository.migrateCollectionUrl(oldUrl, newUrl) { href ->
+            rebaseCollectionHref(oldUrl, newUrl, href)
+        }
         if (oldUrl in config.selectedCollectionUrls) {
             settingsRepository.updateSyncConfig { current ->
                 current.copy(

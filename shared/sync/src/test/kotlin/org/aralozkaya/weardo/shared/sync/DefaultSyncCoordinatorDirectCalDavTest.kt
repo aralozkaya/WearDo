@@ -2293,4 +2293,118 @@ class DefaultSyncCoordinatorDirectCalDavTest {
         assertThat(server.requestCount).isEqualTo(0)
         assertThat(taskRepository.getPendingOperations().single().collectionId).isEqualTo("local")
     }
+
+    @Test
+    fun directCalDav_permanent301ReportRedirect_migratesDirtyTaskAndPushesToNewUrl() = runTest(testDispatcher) {
+        val server = serverRule.server
+        val oldCol = server.url("/old/tasks/").toString()
+        val newCol = server.url("/new/tasks/").toString()
+        val existing = TodoTask(
+            id = "move-dirty",
+            uid = "u-move-dirty",
+            collectionId = oldCol,
+            summary = "Original",
+            etag = "\"e-1\"",
+            remoteHref = "${oldCol}u-move-dirty.ics",
+            syncState = SyncState.SYNCED,
+        )
+        taskRepository.applyRemoteSyncResult(oldCol, listOf(existing))
+        taskRepository.upsertLocalTask(existing.copy(summary = "Local edit before move"))
+
+        settingsRepository.updateSyncConfig {
+            it.copy(
+                mode = SyncMode.DIRECT_CALDAV,
+                serverUrl = server.url("/").toString(),
+                username = "alice",
+                password = "secret",
+                selectedCollectionUrls = listOf(oldCol),
+            )
+        }
+
+        // First sync: PUT to oldCol fails with 301-aware transient 503? No, use a clean pull first, then dirty edit,
+        // or return 301 on PUT? Better: simulate dirty task created after selection change? No: PUT gets 503? Wait:
+        // pull fails if PUT returns 503. Instead, intercept PUT as 307/301? No, just seed dirty task and have
+        // REPORT return 301 -> newCol via a second pull: PUT succeeds or simulate clean redirect then check.
+        val movedIcs = IcsCodec.exportTasks(listOf(existing.copy(collectionId = newCol, summary = "Original")))
+        val movedReport = """
+            <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+              <D:response>
+                <D:href>u-move-dirty.ics</D:href>
+                <D:propstat>
+                  <D:prop><D:getetag>"e-1"</D:getetag><C:calendar-data><![CDATA[$movedIcs]]></C:calendar-data></D:prop>
+                  <D:status>HTTP/1.1 200 OK</D:status>
+                </D:propstat>
+              </D:response>
+            </D:multistatus>
+        """.trimIndent()
+        val putTargets = CopyOnWriteArrayList<String>()
+        val reportCount = AtomicInteger(0)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.method) {
+                "REPORT" -> {
+                    if (request.target == "/old/tasks/") {
+                        MockResponse.Builder().code(301).addHeader("Location", "/new/tasks/").build()
+                    } else {
+                        reportCount.incrementAndGet()
+                        MockResponse.Builder().code(207).body(movedReport).build()
+                    }
+                }
+                "PUT" -> {
+                    putTargets += request.target
+                    MockResponse.Builder().code(204).addHeader("ETag", "\"e-2\"").build()
+                }
+                else -> MockResponse.Builder().code(404).build()
+            }
+        }
+
+        // First push happens on oldCol; pull discovers 301 -> newCol and migrates task + selection.
+        assertThat(coordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Success::class.java)
+        assertThat(settingsRepository.getSyncConfig().selectedCollectionUrls).containsExactly(newCol)
+        val migratedTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+            .filter { it.uid == "u-move-dirty" }
+        assertThat(migratedTasks).hasSize(1)
+        assertThat(migratedTasks.single().collectionId).isEqualTo(newCol)
+        assertThat(migratedTasks.single().remoteHref).isEqualTo("${newCol}u-move-dirty.ics")
+
+        // Verify next edit pushes directly to newCol without duplicating rows.
+        taskRepository.upsertLocalTask(migratedTasks.single().copy(summary = "Edited on new URL"))
+        assertThat(coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)).isInstanceOf(SyncOutcome.Success::class.java)
+        assertThat(putTargets.last()).isEqualTo("/new/tasks/u-move-dirty.ics")
+    }
+
+    @Test
+    fun directCalDav_retriedStagedCreateRejectedWith412_preservesStagingMarker() = runTest(testDispatcher) {
+        val server = serverRule.server
+        val colUrl = server.url("/dav/tasks/").toString()
+        settingsRepository.updateSyncConfig {
+            it.copy(
+                mode = SyncMode.DIRECT_CALDAV,
+                serverUrl = server.url("/dav/").toString(),
+                username = "alice",
+                password = "secret",
+                selectedCollectionUrls = listOf(colUrl),
+            )
+        }
+        val draft = taskRepository.upsertLocalTask(
+            TodoTask(id = "retry-412", uid = "retry-412", collectionId = "local", summary = "Uncertain prior create"),
+        )
+        val seq = taskRepository.getPendingOperations().single { it.taskId == draft.id }.seqId
+        val stagedHref = "${colUrl}retry-412.ics"
+        assertThat(taskRepository.stagePendingCreate(draft.id, seq, colUrl, stagedHref)).isTrue()
+
+        server.enqueue(MockResponse.Builder().code(412).build())
+        server.enqueue(MockResponse.Builder().code(207).body("""<D:multistatus xmlns:D="DAV:"/>""").build())
+
+        val outcome = coordinator.syncNow(SyncTrigger.PERIODIC)
+        assertThat(outcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+        assertThat(taskRepository.getTask(draft.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+        assertThat(taskRepository.getPendingOperations().single().attemptedCreateHref).isEqualTo(stagedHref)
+
+        // Deleting the draft after an uncertain retry must keep a DELETE tombstone rather than dropping locally.
+        taskRepository.deleteLocalTask(draft.id)
+        val cleanup = taskRepository.getPendingOperations().single { it.taskId == draft.id }
+        assertThat(cleanup.operation).isEqualTo(MutationOperation.DELETE)
+        assertThat(cleanup.collectionId).isEqualTo(colUrl)
+        assertThat(cleanup.remoteHref).isEqualTo(stagedHref)
+    }
 }

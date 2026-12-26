@@ -325,9 +325,11 @@ class CalDavClient(
     }
 
     internal fun isSameCollectionUrl(a: HttpUrl, b: HttpUrl): Boolean =
-        a.hasSameOriginAs(b) && a.encodedPath.trimEnd('/') == b.encodedPath.trimEnd('/')
+        a.hasSameOriginAs(b) &&
+            a.encodedPath.trimEnd('/') == b.encodedPath.trimEnd('/') &&
+            a.encodedQuery == b.encodedQuery
 
-    internal fun isWithinCollection(collectionUrl: HttpUrl, resourceUrl: HttpUrl): Boolean {
+    fun isWithinCollection(collectionUrl: HttpUrl, resourceUrl: HttpUrl): Boolean {
         if (!collectionUrl.hasSameOriginAs(resourceUrl)) return false
         val prefix = collectionUrl.encodedPath.let { if (it.endsWith("/")) it else "$it/" }
         val targetPath = resourceUrl.encodedPath

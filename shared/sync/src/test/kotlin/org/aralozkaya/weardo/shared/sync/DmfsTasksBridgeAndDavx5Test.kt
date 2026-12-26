@@ -921,6 +921,64 @@ class DmfsTasksBridgeAndDavx5Test {
         }
 
     @Test
+    fun davx5_retriedStagedCreateCollision_preservesRecoveryMarker_andKeepLocalHandlesCancelledNewInsert() =
+        runTest(testDispatcher) {
+            val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+                .create(DmfsTasksContract.AUTHORITY).get()
+            val listId = provider.insertTaskList("Tasks")
+            val collection = ContentResolverDmfsTasksBridge.collectionIdForList(listId)
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+
+            // 1. Retried previously staged CREATE hitting existing row preserves attemptedCreateHref
+            val existingRowUri = provider.insertRawTask(
+                ContentValues().apply {
+                    put(DmfsTasksContract.Tasks.LIST_ID, listId)
+                    put(DmfsTasksContract.Tasks.UID, "uncertain-uid")
+                    put(DmfsTasksContract.Tasks.SYNC_ID, "uncertain-uid")
+                    put(DmfsTasksContract.Tasks.TITLE, "Existing")
+                    put(DmfsTasksContract.Tasks.STATUS, DmfsTasksContract.STATUS_NEEDS_ACTION)
+                },
+            )
+            val draft = taskRepository.upsertLocalTask(
+                TodoTask(id = "uncertain-draft", uid = "uncertain-uid", collectionId = "local", summary = "Uncertain"),
+            )
+            val seq = taskRepository.getPendingOperations().single { it.taskId == draft.id }.seqId
+            assertThat(taskRepository.stagePendingCreate(draft.id, seq, collection, attemptedHref = "")).isTrue()
+
+            val retryOutcome = coordinator.syncNow(SyncTrigger.PERIODIC)
+            assertThat(retryOutcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            assertThat(taskRepository.getPendingOperations().single().attemptedCreateHref).isEqualTo("")
+            taskRepository.deleteLocalTask(draft.id)
+            assertThat(taskRepository.getPendingOperations().single().operation).isEqualTo(MutationOperation.DELETE)
+
+            // Clean up for Keep Local race test
+            taskRepository.markMutationSynced(draft.id, newEtag = null, expectedOperation = MutationOperation.DELETE)
+            provider.delete(ContentUris.withAppendedId(DmfsTasksContract.TASKS_URI, existingRowUri), null, null)
+
+            // 2. Keep Local on conflicted CREATE when colliding row disappeared and delete races insert
+            val keepRace = taskRepository.upsertLocalTask(
+                TodoTask(id = "keep-race", uid = "keep-race", collectionId = "local", summary = "Keep race"),
+            )
+            taskRepository.markMutationConflict(keepRace.id, "Prior collision", clearStagedCreate = true)
+            val racingBridge = object : DmfsTasksBridge by bridge {
+                override suspend fun upsertTaskWithCollection(task: TodoTask): DmfsUpsertResult? {
+                    val result = bridge.upsertTaskWithCollection(task)
+                    taskRepository.deleteLocalTask(task.id)
+                    return result
+                }
+            }
+            val racingCoordinator = DefaultSyncCoordinator(
+                taskRepository, settingsRepository, CalDavClient(ioDispatcher = testDispatcher),
+                dmfsTasksBridge = racingBridge, ioDispatcher = testDispatcher,
+            )
+            val raceOutcome = racingCoordinator.resolveConflictKeepLocal(keepRace.id)
+            assertThat(raceOutcome).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(provider.allTaskRows()).isEmpty()
+            assertThat(taskRepository.getTask(keepRace.id)).isNull()
+            assertThat(taskRepository.getPendingOperations()).isEmpty()
+        }
+
+    @Test
     fun coincidentAbsoluteAlarmsSurviveProviderRoundTrip() = runTest(testDispatcher) {
         val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
             .create(DmfsTasksContract.AUTHORITY).get()

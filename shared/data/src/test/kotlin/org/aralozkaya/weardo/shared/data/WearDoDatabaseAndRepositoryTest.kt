@@ -1295,4 +1295,82 @@ class WearDoDatabaseAndRepositoryTest {
             )
             assertThat(repository.getTask("b-suppressed")).isNull()
         }
+
+    @Test
+    fun migrateCollectionUrl_movesTasksRemindersAndOutboxAndHandlesCollisions(): Unit =
+        runTest(testDispatcher) {
+            val oldCol = "https://cal.example.com/old/tasks/"
+            val newCol = "https://cal.example.com/new/tasks/"
+            val clean = TodoTask(
+                id = "m-clean",
+                uid = "u-clean",
+                collectionId = oldCol,
+                summary = "Clean task",
+                etag = "\"e-c\"",
+                remoteHref = "${oldCol}clean.ics",
+                reminders = listOf(
+                    TaskReminder(id = "rem-clean", offsetMinutes = -10, relation = ReminderRelation.END, action = ReminderAction.DISPLAY),
+                ),
+                syncState = SyncState.SYNCED,
+                updatedAt = now,
+            )
+            val dupCleanNew = TodoTask(
+                id = "m-dup-new",
+                uid = "u-dup",
+                collectionId = newCol,
+                summary = "New clean dup",
+                etag = "\"e-dn\"",
+                remoteHref = "${newCol}dup.ics",
+                syncState = SyncState.SYNCED,
+                updatedAt = now,
+            )
+            val dupDirtyOld = TodoTask(
+                id = "m-dup-old",
+                uid = "u-dup",
+                collectionId = oldCol,
+                summary = "Old dirty edit",
+                etag = "\"e-do\"",
+                remoteHref = "${oldCol}dup.ics",
+                updatedAt = now,
+            )
+            val staged = TodoTask(
+                id = "m-staged",
+                uid = "u-staged",
+                collectionId = "local",
+                summary = "Staged create",
+                updatedAt = now,
+            )
+            repository.applyRemoteSyncResult(oldCol, listOf(clean))
+            repository.applyRemoteSyncResult(newCol, listOf(dupCleanNew))
+            repository.upsertLocalTask(dupDirtyOld)
+            repository.upsertLocalTask(staged)
+            val stagedSeq = repository.getPendingOperations().single { it.taskId == staged.id }.seqId
+            assertThat(repository.stagePendingCreate(staged.id, stagedSeq, oldCol, "${oldCol}staged.ics")).isTrue()
+
+            repository.migrateCollectionUrl(oldCol, newCol) { href ->
+                href?.replace(oldCol, newCol)
+            }
+
+            val migratedClean = repository.getTask("m-clean")!!
+            assertThat(migratedClean.collectionId).isEqualTo(newCol)
+            assertThat(migratedClean.remoteHref).isEqualTo("${newCol}clean.ics")
+            assertThat(migratedClean.reminders).hasSize(1)
+
+            val migratedDirty = repository.getTask("m-dup-old")!!
+            assertThat(migratedDirty.collectionId).isEqualTo(newCol)
+            assertThat(migratedDirty.summary).isEqualTo("Old dirty edit")
+            assertThat(migratedDirty.remoteHref).isEqualTo("${newCol}dup.ics")
+            assertThat(repository.getTask("m-dup-new")).isNull()
+
+            val dirtyMut = repository.getPendingOperations().single { it.taskId == "m-dup-old" }
+            assertThat(dirtyMut.collectionId).isEqualTo(newCol)
+            assertThat(dirtyMut.remoteHref).isEqualTo("${newCol}dup.ics")
+            assertThat(dirtyMut.payload?.collectionId).isEqualTo(newCol)
+            assertThat(dirtyMut.payload?.remoteHref).isEqualTo("${newCol}dup.ics")
+
+            val stagedMut = repository.getPendingOperations().single { it.taskId == staged.id }
+            assertThat(stagedMut.collectionId).isEqualTo(newCol)
+            assertThat(stagedMut.remoteHref).isEqualTo("${newCol}staged.ics")
+            assertThat(stagedMut.attemptedCreateHref).isEqualTo("${newCol}staged.ics")
+        }
 }

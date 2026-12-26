@@ -81,6 +81,13 @@ interface TaskDao {
         remoteHref: String?,
         updatedAt: Instant,
     )
+
+    @Query("UPDATE tasks SET collectionId = :collectionId, remoteHref = :remoteHref WHERE id = :id")
+    suspend fun updateCollectionAndHref(
+        id: String,
+        collectionId: String,
+        remoteHref: String?,
+    )
 }
 
 @Dao

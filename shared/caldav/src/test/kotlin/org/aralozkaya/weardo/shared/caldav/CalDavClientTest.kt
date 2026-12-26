@@ -1139,6 +1139,25 @@ class CalDavClientTest {
     }
 
     @Test
+    fun fetchTasks_isSameCollectionUrl_distinguishesQueryAndIgnoresTrailingSlash() = runTest(testDispatcher) {
+        val server = serverRule.server
+        val emptyMultistatus = """<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"/>"""
+        server.enqueue(MockResponse.Builder().code(301).addHeader("Location", "/tasks/?list=B").build())
+        server.enqueue(MockResponse.Builder().code(207).body(emptyMultistatus).build())
+
+        val queryChanged = client.fetchTasks(server.url("/tasks/?list=A").toString(), creds)
+        assertThat(queryChanged.redirected).isTrue()
+        assertThat(queryChanged.permanentRedirect).isTrue()
+        assertThat(queryChanged.collectionUrl).endsWith("/tasks/?list=B")
+
+        server.enqueue(MockResponse.Builder().code(301).addHeader("Location", "/tasks/?list=A").build())
+        server.enqueue(MockResponse.Builder().code(207).body(emptyMultistatus).build())
+
+        val slashOnly = client.fetchTasks(server.url("/tasks?list=A").toString(), creds)
+        assertThat(slashOnly.redirected).isFalse()
+    }
+
+    @Test
     fun fetchTasks_nonMultistatusHttp200Xml_throwsParseException() = runTest(testDispatcher) {
         val server = serverRule.server
         server.enqueue(

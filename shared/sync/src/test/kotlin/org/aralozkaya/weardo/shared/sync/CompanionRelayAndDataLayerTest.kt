@@ -820,7 +820,7 @@ class CompanionRelayAndDataLayerTest {
 
             // Delete the local PENDING_CREATE task while sendTaskMutation(CREATE) is in-flight
             taskRepository.deleteLocalTask("w-relay-ghost")
-            assertThat(taskRepository.getTask("w-relay-ghost")).isNull()
+            assertThat(taskRepository.getTask("w-relay-ghost")?.syncState).isEqualTo(SyncState.PENDING_DELETE)
             allowCreateMutationFinish.complete(Unit)
 
             val outcome1 = sync1.await()
@@ -1501,6 +1501,75 @@ class CompanionRelayAndDataLayerTest {
         assertThat(taskRepository.getTask(task.id)).isNull()
         assertThat(taskRepository.getPendingOperations()).isEmpty()
     }
+
+    @Test
+    fun companionRelaySync_cancelledCreateProcessExitBeforeSnapshot_retainsDurableDeleteForNextSync() =
+        runTest(testDispatcher) {
+            val created = taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "w-relay-crash",
+                    uid = "u-relay-crash",
+                    collectionId = "local",
+                    summary = "Watch create before crash",
+                ),
+            )
+            val sentMutations = mutableListOf<WearTaskMutationPayload>()
+            var failSnapshotWithCancel = true
+            val layer = object : WearDataLayerClient {
+                private var echoedId: String? = null
+                override suspend fun isWatchAppInstalled(): Boolean = true
+                override suspend fun getConnectedNodes(): List<WearNodeInfo> =
+                    listOf(WearNodeInfo("phone-1", "Pixel 9", isNearby = true))
+                override suspend fun pushSyncConfig(config: SyncConfig): Boolean = true
+                override suspend fun readLatestSyncConfig(): SyncConfig? = null
+                override suspend fun publishTasksSnapshot(snapshot: WearTasksSnapshotPayload): Boolean = true
+                override suspend fun readLatestTasksSnapshot(nodeId: String): WearTasksSnapshotPayload? =
+                    WearTasksSnapshotPayload(
+                        tasks = emptyList(),
+                        directories = emptyList(),
+                        generatedAtEpochMs = System.currentTimeMillis(),
+                        completeCollectionIds = setOf("local"),
+                        fullDavx5Inventory = true,
+                        requestId = echoedId,
+                    )
+                override suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int {
+                    if (failSnapshotWithCancel) {
+                        taskRepository.deleteLocalTask(created.id)
+                        throw kotlinx.coroutines.CancellationException("Simulated process exit")
+                    }
+                    echoedId = request.requestId
+                    return 1
+                }
+                override suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int {
+                    sentMutations += mutation
+                    return 1
+                }
+            }
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.COMPANION_RELAY) }
+            val coordinator1 = DefaultSyncCoordinator(
+                taskRepository, settingsRepository, CalDavClient(ioDispatcher = testDispatcher),
+                wearDataLayerClient = layer, ioDispatcher = testDispatcher,
+            )
+
+            val caught = runCatching { coordinator1.syncNow(SyncTrigger.LOCAL_MUTATION) }.exceptionOrNull()
+            assertThat(caught).isInstanceOf(kotlinx.coroutines.CancellationException::class.java)
+            assertThat(taskRepository.getTask(created.id)?.syncState).isEqualTo(SyncState.PENDING_DELETE)
+            assertThat(taskRepository.getPendingOperations().single().operation).isEqualTo(MutationOperation.DELETE)
+
+            // Fresh coordinator after restart replays DELETE and retires it cleanly on full inventory.
+            failSnapshotWithCancel = false
+            val coordinator2 = DefaultSyncCoordinator(
+                taskRepository, settingsRepository, CalDavClient(ioDispatcher = testDispatcher),
+                wearDataLayerClient = layer, ioDispatcher = testDispatcher,
+            )
+            assertThat(coordinator2.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(sentMutations.map { it.operation to it.taskUid }).containsExactly(
+                MutationOperation.CREATE.name to "u-relay-crash",
+                MutationOperation.DELETE.name to "u-relay-crash",
+            ).inOrder()
+            assertThat(taskRepository.getTask(created.id)).isNull()
+            assertThat(taskRepository.getPendingOperations()).isEmpty()
+        }
 
     private class FakeWearDataLayerClient(
         var nodes: List<WearNodeInfo>,
