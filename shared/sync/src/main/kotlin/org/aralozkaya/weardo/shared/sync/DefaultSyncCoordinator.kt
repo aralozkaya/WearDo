@@ -217,6 +217,9 @@ class DefaultSyncCoordinator(
                     val preMoveHref = (if (isDeleteConflict) pendingDelete?.remoteHref else null)
                         ?.takeIf { it.isNotBlank() }
                         ?: task.remoteHref
+                    var stagedMutation = pendingUpdate
+                    var wasPreviouslyStaged = pendingUpdate?.attemptedCreateHref != null
+                    var isNewCreateAttempt = false
                     try {
                         val fetchResult = calDavClient.fetchTasks(
                             collectionUrl = collectionUrl,
@@ -344,11 +347,13 @@ class DefaultSyncCoordinator(
                                 remoteHref = serverMatch?.remoteHref ?: rebasedTaskHref,
                             )
                             val isNewCreate = pendingUpdate?.operation == MutationOperation.CREATE && serverMatch == null
+                            isNewCreateAttempt = isNewCreate
                             val resolvedHref = resolveTaskUrlString(effectiveCollectionUrl, taskForPush)
                             if (isNewCreate) {
                                 if (!taskRepository.stageCalDavCreate(task.id, pendingUpdate.seqId, effectiveCollectionUrl, resolvedHref)) {
                                     return@withSyncAccount syncNowInternal(SyncTrigger.LOCAL_MUTATION)
                                 }
+                                stagedMutation = pendingUpdate.copy(collectionId = effectiveCollectionUrl)
                             }
                             val (normalizedNewEtag, effectiveHref, cancelledNewCreate) = settingsRepository.withRemoteWrite {
                                 val upsertResult = calDavClient.upsertTaskWithUrl(
@@ -438,7 +443,12 @@ class DefaultSyncCoordinator(
                         throw ex
                     } catch (conflict: CalDavConflictException) {
                         val msg = ErrorMessageFormatter.fromThrowable(conflict, "Precondition failed (HTTP 412).")
-                        taskRepository.markMutationConflict(task.id, msg)
+                        taskRepository.markMutationConflict(
+                            taskId = task.id,
+                            errorMessage = msg,
+                            expectedMutation = stagedMutation,
+                            clearStagedCreate = isNewCreateAttempt && !wasPreviouslyStaged,
+                        )
                         SyncOutcome.PartialConflict(conflictCount = 1, message = msg)
                     } catch (auth: CalDavAuthException) {
                         failureFromException(auth, "Authentication failed while resolving conflict.", retryable = false)
@@ -536,6 +546,8 @@ class DefaultSyncCoordinator(
                         } else {
                             val isCreateConflict = pendingUpdate?.operation == MutationOperation.CREATE ||
                                 task.syncState == SyncState.PENDING_CREATE
+                            val wasPreviouslyStaged = pendingUpdate?.attemptedCreateHref != null
+                            var stagedMutation = pendingUpdate
                             val stagedCollectionId = if (targetCollectionId == "local") {
                                 bridge.resolveTargetCollectionId("local") ?: "local"
                             } else {
@@ -543,13 +555,15 @@ class DefaultSyncCoordinator(
                             }
                             if (isCreateConflict &&
                                 pendingUpdate != null &&
-                                stagedCollectionId.startsWith(ContentResolverDmfsTasksBridge.COLLECTION_PREFIX) &&
-                                !taskRepository.stagePendingCreate(task.id, pendingUpdate.seqId, stagedCollectionId, attemptedHref = "")
+                                stagedCollectionId.startsWith(ContentResolverDmfsTasksBridge.COLLECTION_PREFIX)
                             ) {
-                                return@withSyncAccount syncNowInternal(SyncTrigger.LOCAL_MUTATION)
+                                if (!taskRepository.stagePendingCreate(task.id, pendingUpdate.seqId, stagedCollectionId, attemptedHref = "")) {
+                                    return@withSyncAccount syncNowInternal(SyncTrigger.LOCAL_MUTATION)
+                                }
+                                stagedMutation = pendingUpdate.copy(collectionId = stagedCollectionId)
                             }
                             val targetTask = task.copy(collectionId = stagedCollectionId)
-                            val upsertResult = (if (isCreateConflict) {
+                            var upsertResult = (if (isCreateConflict) {
                                 bridge.createTaskWithCollection(targetTask)
                             } else {
                                 val expectedRemoteHref = pendingUpdate?.remoteHref?.takeIf { it.isNotBlank() }
@@ -560,16 +574,37 @@ class DefaultSyncCoordinator(
                                 retryable = false,
                             )
                             if (isCreateConflict && !upsertResult.created) {
+                                val reason = "A task with UID ${task.uid} already exists in DAVx5. Remove the duplicate or accept the provider version."
+                                taskRepository.markMutationConflict(
+                                    taskId = task.id,
+                                    errorMessage = reason,
+                                    expectedMutation = stagedMutation,
+                                    clearStagedCreate = !wasPreviouslyStaged,
+                                )
                                 return@withSyncAccount SyncOutcome.PartialConflict(
                                     conflictCount = 1,
-                                    message = "A task with UID ${task.uid} already exists in DAVx5. Remove the duplicate or accept the provider version.",
+                                    message = reason,
                                 )
                             }
                             if (!isCreateConflict && upsertResult.replaced) {
-                                return@withSyncAccount SyncOutcome.PartialConflict(
-                                    conflictCount = 1,
-                                    message = "Original DAVx5 task row for ${task.uid} was replaced or removed.",
-                                )
+                                if (upsertResult.rowId.isNotBlank()) {
+                                    return@withSyncAccount SyncOutcome.PartialConflict(
+                                        conflictCount = 1,
+                                        message = "Original DAVx5 task row for ${task.uid} was replaced or removed.",
+                                    )
+                                }
+                                val recreated = bridge.createTaskWithCollection(targetTask)
+                                    ?: return@withSyncAccount SyncOutcome.Failure(
+                                        reason = "Target DAVx5 task list is unavailable or disabled.",
+                                        retryable = false,
+                                    )
+                                if (!recreated.created) {
+                                    return@withSyncAccount SyncOutcome.PartialConflict(
+                                        conflictCount = 1,
+                                        message = "Original DAVx5 task row for ${task.uid} was replaced or removed.",
+                                    )
+                                }
+                                upsertResult = recreated
                             }
                             val resolvedHref = "${DmfsTasksContract.TASKS_URI}/${upsertResult.rowId}"
                             val cancelledNewInsert = withContext(NonCancellable) {
@@ -581,7 +616,7 @@ class DefaultSyncCoordinator(
                                     expectedMutationSeqId = pendingUpdate?.seqId,
                                     expectedOperation = pendingUpdate?.operation,
                                 )
-                                if (!isCreateConflict || !upsertResult.created) {
+                                if (!upsertResult.created) {
                                     false
                                 } else {
                                     val remaining = taskRepository.getTask(task.id)
@@ -1161,19 +1196,25 @@ class DefaultSyncCoordinator(
             }
 
             var activeConfig = config
+            var pushedCount = priorPushedCount
+            var conflictCount = priorConflictCount
+            var lastConflictMessage: String? = priorConflictMessage
             when (val replay = replayPendingCollectionMoves(activeConfig, credentials, serverHttpUrl, targetCollections)) {
                 is PendingMoveReplayResult.Failed -> return replay.outcome
                 is PendingMoveReplayResult.Completed -> {
                     activeConfig = replay.config
+                    if (replay.conflictedCount > 0) {
+                        conflictCount += replay.conflictedCount
+                        if (lastConflictMessage == null) {
+                            lastConflictMessage = "Calendar moved; verify task before syncing."
+                        }
+                    }
                     if (replay.replayedAny) {
                         targetCollections = resolveTargetCollections(activeConfig, serverUrl, credentials)
                     }
                 }
             }
             val defaultCollectionUrl = targetCollections.first()
-            var pushedCount = priorPushedCount
-            var conflictCount = priorConflictCount
-            var lastConflictMessage: String? = priorConflictMessage
 
             val pendingMutations = taskRepository.getPendingOperations()
             for (mutation in pendingMutations) {
@@ -1466,6 +1507,12 @@ class DefaultSyncCoordinator(
                     if (effectiveCollectionUrl == collectionUrl) {
                         return failureFromException(redirectEx, "Insecure CalDAV request rejected.", retryable = false)
                     }
+                    val dirtyInOld = taskRepository.getPendingOperations()
+                        .filter { it.collectionId == collectionUrl }
+                        .map { it.taskId }
+                        .distinct()
+                        .filter { taskRepository.getTask(it)?.syncState != SyncState.CONFLICT }
+                        .toSet()
                     val updatedConfig = persistCanonicalCollectionRedirect(
                         config = activeConfig,
                         oldUrl = collectionUrl,
@@ -1476,6 +1523,9 @@ class DefaultSyncCoordinator(
                         "CalDAV selection changed while resolving redirect.",
                         retryable = true,
                     )
+                    val newlyConflicted = dirtyInOld.count {
+                        taskRepository.getTask(it)?.syncState == SyncState.CONFLICT
+                    }
                     activeConfig = updatedConfig
                     taskRepository.applyRemoteSyncResult(
                         collectionId = effectiveCollectionUrl,
@@ -1486,8 +1536,8 @@ class DefaultSyncCoordinator(
                         config = activeConfig,
                         allowRedirectRetry = false,
                         priorPushedCount = pushedCount,
-                        priorConflictCount = conflictCount,
-                        priorConflictMessage = lastConflictMessage,
+                        priorConflictCount = conflictCount + newlyConflicted,
+                        priorConflictMessage = lastConflictMessage ?: "Calendar moved; verify task before syncing.",
                     )
                 } catch (sec: CalDavSecurityException) {
                     return failureFromException(sec, "Insecure CalDAV request rejected.", retryable = false)
@@ -1521,6 +1571,12 @@ class DefaultSyncCoordinator(
                         targetCollections = targetCollections,
                     )
                     if (effectiveCollectionUrl != collectionUrl) {
+                        val dirtyInOld = taskRepository.getPendingOperations()
+                            .filter { it.collectionId == collectionUrl }
+                            .map { it.taskId }
+                            .distinct()
+                            .filter { taskRepository.getTask(it)?.syncState != SyncState.CONFLICT }
+                            .toSet()
                         val updatedConfig = persistCanonicalCollectionRedirect(
                             config = activeConfig,
                             oldUrl = collectionUrl,
@@ -1530,6 +1586,15 @@ class DefaultSyncCoordinator(
                             reason = "CalDAV selection changed while resolving redirect.",
                             retryable = true,
                         )
+                        val newlyConflicted = dirtyInOld.count {
+                            taskRepository.getTask(it)?.syncState == SyncState.CONFLICT
+                        }
+                        if (newlyConflicted > 0) {
+                            conflictCount += newlyConflicted
+                            if (lastConflictMessage == null) {
+                                lastConflictMessage = "Calendar moved; verify task before syncing."
+                            }
+                        }
                         activeConfig = updatedConfig
                     }
                     taskRepository.applyRemoteSyncResult(
@@ -2341,7 +2406,11 @@ class DefaultSyncCoordinator(
     }
 
     private sealed interface PendingMoveReplayResult {
-        data class Completed(val config: SyncConfig, val replayedAny: Boolean) : PendingMoveReplayResult
+        data class Completed(
+            val config: SyncConfig,
+            val replayedAny: Boolean,
+            val conflictedCount: Int = 0,
+        ) : PendingMoveReplayResult
         data class Failed(val outcome: SyncOutcome.Failure) : PendingMoveReplayResult
     }
 
@@ -2489,7 +2558,17 @@ class DefaultSyncCoordinator(
                 moveId = move.moveId.takeIf { it.isNotBlank() },
             )
         }
+        val oldCollectionIds = migrations.map { it.oldCollectionId }.toSet()
+        val dirtyTaskIdsBefore = taskRepository.getPendingOperations()
+            .filter { it.collectionId in oldCollectionIds }
+            .map { it.taskId }
+            .distinct()
+            .filter { taskRepository.getTask(it)?.syncState != SyncState.CONFLICT }
+            .toSet()
         taskRepository.migrateCollectionUrls(migrations)
+        val replayConflicted = dirtyTaskIdsBefore.count {
+            taskRepository.getTask(it)?.syncState == SyncState.CONFLICT
+        }
 
         val moveByOld = latestApplicableMoves.associate { it.oldUrl to it.newUrl }
         val stepBMoveIds = latestApplicableMoves.mapNotNull { it.moveId.takeIf { id -> id.isNotBlank() } }.distinct()
@@ -2510,7 +2589,7 @@ class DefaultSyncCoordinator(
             taskRepository.markCollectionMoveDirectoriesApplied(stepBMoveIds)
         }
         settingsRepository.clearPendingCollectionMoves(latestApplicableMoves)
-        return PendingMoveReplayResult.Completed(activeConfig, replayedAny = true)
+        return PendingMoveReplayResult.Completed(activeConfig, replayedAny = true, conflictedCount = replayConflicted)
     }
 
     private suspend fun commitCanonicalCollectionRedirectConfig(

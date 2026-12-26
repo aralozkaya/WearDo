@@ -2476,14 +2476,23 @@ class DefaultSyncCoordinatorDirectCalDavTest {
             }
 
             val outcome = coordinator.syncNow(SyncTrigger.PERIODIC)
-            assertThat(outcome).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(outcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
             assertThat(settingsRepository.getSyncConfig().selectedCollectionUrls).containsExactly(newCol)
-            assertThat(putTargets).containsExactly("/old/tasks/u-move.ics", "/new/tasks/u-move.ics").inOrder()
+            // Must NOT automatically PUT to /new/tasks/ after redirect without explicit user confirmation.
+            assertThat(putTargets).containsExactly("/old/tasks/u-move.ics")
             assertThat(reportTargets).contains("/old/tasks/")
             assertThat(reportTargets).contains("/new/tasks/")
+            val conflicted = taskRepository.getTask("move-put-redir")!!
+            assertThat(conflicted.collectionId).isEqualTo(newCol)
+            assertThat(conflicted.remoteHref).isEqualTo("${newCol}u-move.ics")
+            assertThat(conflicted.syncState).isEqualTo(SyncState.CONFLICT)
+
+            // Explicit Keep Local against /new/tasks/ now succeeds and pushes the edit.
+            val resolved = coordinator.resolveConflictKeepLocal("move-put-redir")
+            assertThat(resolved).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(putTargets).containsExactly("/old/tasks/u-move.ics", "/new/tasks/u-move.ics").inOrder()
             val synced = taskRepository.getTask("move-put-redir")!!
             assertThat(synced.collectionId).isEqualTo(newCol)
-            assertThat(synced.remoteHref).isEqualTo("${newCol}u-move.ics")
             assertThat(synced.etag).isEqualTo("\"e-2\"")
             assertThat(synced.syncState).isEqualTo(SyncState.SYNCED)
         }
@@ -2705,10 +2714,10 @@ class DefaultSyncCoordinatorDirectCalDavTest {
 
             val outcome = coordinator.syncNow(SyncTrigger.PERIODIC)
             assertThat(outcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
-            assertThat((outcome as SyncOutcome.PartialConflict).conflictCount).isEqualTo(1)
+            assertThat((outcome as SyncOutcome.PartialConflict).conflictCount).isEqualTo(2)
             assertThat(taskRepository.getTask("task-a")?.syncState).isEqualTo(SyncState.CONFLICT)
-            assertThat(taskRepository.getTask("task-b")?.syncState).isEqualTo(SyncState.SYNCED)
-            assertThat(taskRepository.getTask("task-b")?.etag).isEqualTo("\"e-b2\"")
+            assertThat(taskRepository.getTask("task-b")?.syncState).isEqualTo(SyncState.CONFLICT)
+            assertThat(putBCompleted.get()).isEqualTo(0)
         }
 
     @Test
@@ -3007,13 +3016,18 @@ class DefaultSyncCoordinatorDirectCalDavTest {
             }
 
             val secondOutcome = coordinator.syncNow(SyncTrigger.PERIODIC)
-            assertThat(secondOutcome).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(secondOutcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
             assertThat(settingsRepository.getPendingCollectionMoves()).isEmpty()
-            assertThat(putTargets).containsExactly("/new/tasks/u-int.ics")
+            assertThat(putTargets).isEmpty()
             val migrated = taskRepository.getTask("int-move")!!
             assertThat(migrated.collectionId).isEqualTo(newCol)
-            assertThat(migrated.etag).isEqualTo("\"e-2\"")
-            assertThat(migrated.syncState).isEqualTo(SyncState.SYNCED)
+            assertThat(migrated.syncState).isEqualTo(SyncState.CONFLICT)
+
+            val resolved = coordinator.resolveConflictKeepLocal("int-move")
+            assertThat(resolved).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(putTargets).containsExactly("/new/tasks/u-int.ics")
+            assertThat(taskRepository.getTask("int-move")?.etag).isEqualTo("\"e-2\"")
+            assertThat(taskRepository.getTask("int-move")?.syncState).isEqualTo(SyncState.SYNCED)
         }
 
     @Test
@@ -3208,11 +3222,15 @@ class DefaultSyncCoordinatorDirectCalDavTest {
                 }
             }
 
-            assertThat(coordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(coordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.PartialConflict::class.java)
             assertThat(settingsRepository.getPendingCollectionMoves()).isEmpty()
-            assertThat(putTargets).containsExactly("/new/tasks/u-auto.ics")
+            assertThat(putTargets).isEmpty()
             assertThat(settingsRepository.observeDirectories().first().map { it.url }).containsExactly(newCol)
             assertThat(taskRepository.getTask("auto-move")?.collectionId).isEqualTo(newCol)
+            assertThat(taskRepository.getTask("auto-move")?.syncState).isEqualTo(SyncState.CONFLICT)
+
+            assertThat(coordinator.resolveConflictKeepLocal("auto-move")).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(putTargets).containsExactly("/new/tasks/u-auto.ics")
             assertThat(taskRepository.getTask("auto-move")?.etag).isEqualTo("\"e-2\"")
         }
 
@@ -3332,8 +3350,13 @@ class DefaultSyncCoordinatorDirectCalDavTest {
                 }
             }
 
-            assertThat(coordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(coordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.PartialConflict::class.java)
             assertThat(settingsRepository.getPendingCollectionMoves()).isEmpty()
+            assertThat(putTargets).isEmpty()
+            assertThat(taskRepository.getTask("chain-move")?.collectionId).isEqualTo(colC)
+            assertThat(taskRepository.getTask("chain-move")?.syncState).isEqualTo(SyncState.CONFLICT)
+
+            assertThat(coordinator.resolveConflictKeepLocal("chain-move")).isInstanceOf(SyncOutcome.Success::class.java)
             assertThat(putTargets).containsExactly("/c/tasks/u-chain.ics")
             val finalTask = taskRepository.getTask("chain-move")!!
             assertThat(finalTask.collectionId).isEqualTo(colC)
@@ -3568,18 +3591,23 @@ class DefaultSyncCoordinatorDirectCalDavTest {
             }
 
             val outcome = coordinator.syncNow(SyncTrigger.PERIODIC)
-            assertThat(outcome).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(outcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
             assertThat(settingsRepository.getPendingCollectionMoves()).isEmpty()
+            assertThat(putTargets).isEmpty()
+            assertThat(taskRepository.getTask("cyc-p")?.collectionId).isEqualTo(colR)
+            assertThat(taskRepository.getTask("cyc-q")?.collectionId).isEqualTo(colR)
+            assertThat(taskRepository.getTask("cyc-r")?.collectionId).isEqualTo(colP)
+            assertThat(taskRepository.getTask("cyc-s")?.collectionId).isEqualTo(colP)
+            for (id in listOf("cyc-p", "cyc-q", "cyc-r", "cyc-s")) {
+                assertThat(taskRepository.getTask(id)?.syncState).isEqualTo(SyncState.CONFLICT)
+                assertThat(coordinator.resolveConflictKeepLocal(id)).isInstanceOf(SyncOutcome.Success::class.java)
+            }
             assertThat(putTargets).containsExactly(
                 "/r/tasks/p.ics",
                 "/r/tasks/q.ics",
                 "/p/tasks/r.ics",
                 "/p/tasks/s.ics",
             )
-            assertThat(taskRepository.getTask("cyc-p")?.collectionId).isEqualTo(colR)
-            assertThat(taskRepository.getTask("cyc-q")?.collectionId).isEqualTo(colR)
-            assertThat(taskRepository.getTask("cyc-r")?.collectionId).isEqualTo(colP)
-            assertThat(taskRepository.getTask("cyc-s")?.collectionId).isEqualTo(colP)
         }
 
     @Test
@@ -3671,17 +3699,20 @@ class DefaultSyncCoordinatorDirectCalDavTest {
             }
 
             val outcome = coordinator.syncNow(SyncTrigger.PERIODIC)
-            assertThat(outcome).isInstanceOf(SyncOutcome.Success::class.java)
-            assertThat(putTargets).containsExactly("/d/tasks/u-refresh-b.ics")
+            assertThat(outcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            assertThat(putTargets).isEmpty()
             assertThat(requestedTargets.none { it.contains("/y/tasks/") }).isTrue()
             val migratedB = taskRepository.getTask("refresh-b")!!
             assertThat(migratedB.collectionId).isEqualTo(colD)
-            assertThat(migratedB.etag).isEqualTo("\"eb-2\"")
-            assertThat(migratedB.syncState).isEqualTo(SyncState.SYNCED)
+            assertThat(migratedB.syncState).isEqualTo(SyncState.CONFLICT)
             assertThat(settingsRepository.getSyncConfig().selectedCollectionUrls).containsExactly(colD)
             assertThat(settingsRepository.getPendingCollectionMoves().map { it.oldUrl to it.newUrl }).containsExactly(
                 colX to colY,
             )
+            assertThat(coordinator.resolveConflictKeepLocal("refresh-b")).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(putTargets).containsExactly("/d/tasks/u-refresh-b.ics")
+            assertThat(taskRepository.getTask("refresh-b")?.etag).isEqualTo("\"eb-2\"")
+            assertThat(taskRepository.getTask("refresh-b")?.syncState).isEqualTo(SyncState.SYNCED)
         }
 
     @Test
@@ -3724,7 +3755,7 @@ class DefaultSyncCoordinatorDirectCalDavTest {
             }
 
             val outcome = coordinator.syncNow(SyncTrigger.PERIODIC)
-            assertThat(outcome).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(outcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
             // Must NOT have been PUT to /new/tasks/ automatically after the redirect!
             assertThat(putTargets.none { it.startsWith("/new/tasks/") }).isTrue()
             val after = taskRepository.getTask(draft.id)!!
@@ -3914,12 +3945,15 @@ class DefaultSyncCoordinatorDirectCalDavTest {
             assertThat(taskRepository.getTask("crr-p")?.collectionId).isEqualTo(colR)
             assertThat(taskRepository.getTask("crr-r")?.collectionId).isEqualTo(colP)
 
-            // Retry sync MUST recognize applied moveIds, NOT swap rows back, clear journal, and push cleanly.
+            // Retry sync MUST recognize applied moveIds, NOT swap rows back, clear journal, and NOT auto-PUT.
             val retryOutcome = coordinator.syncNow(SyncTrigger.PERIODIC)
             assertThat(retryOutcome).isInstanceOf(SyncOutcome.Success::class.java)
             assertThat(settingsRepository.getPendingCollectionMoves()).isEmpty()
             assertThat(taskRepository.getTask("crr-p")?.collectionId).isEqualTo(colR)
             assertThat(taskRepository.getTask("crr-r")?.collectionId).isEqualTo(colP)
+            assertThat(putTargets).isEmpty()
+            assertThat(coordinator.resolveConflictKeepLocal("crr-p")).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(coordinator.resolveConflictKeepLocal("crr-r")).isInstanceOf(SyncOutcome.Success::class.java)
             assertThat(putTargets).containsExactly("/r/tasks/p.ics", "/p/tasks/r.ics")
         }
 
@@ -4022,6 +4056,8 @@ class DefaultSyncCoordinatorDirectCalDavTest {
             assertThat(settingsRepository.observeDirectories().first().map { it.url }).containsExactly(newCol)
             assertThat(settingsRepository.getPendingCollectionMoves()).isEmpty()
             assertThat(taskRepository.getTask("dir-skip")?.collectionId).isEqualTo(newCol)
+            assertThat(taskRepository.getTask("dir-skip")?.syncState).isEqualTo(SyncState.CONFLICT)
+            assertThat(coordinator.resolveConflictKeepLocal("dir-skip")).isInstanceOf(SyncOutcome.Success::class.java)
             assertThat(taskRepository.getTask("dir-skip")?.syncState).isEqualTo(SyncState.SYNCED)
         }
 
@@ -4174,12 +4210,15 @@ class DefaultSyncCoordinatorDirectCalDavTest {
             assertThat(dirsAfterCrash).containsExactlyEntriesIn(mapOf("Cal P" to colR, "Cal R" to colP))
             assertThat(settingsRepository.getPendingCollectionMoves()).isNotEmpty()
 
-            // Replay MUST NOT swap directory name↔URL pairing back to (Cal P -> P, Cal R -> R).
+            // Replay MUST NOT swap directory name↔URL pairing back to (Cal P -> P, Cal R -> R) or auto-PUT.
             val retry = coordinator.syncNow(SyncTrigger.PERIODIC)
             assertThat(retry).isInstanceOf(SyncOutcome.Success::class.java)
             assertThat(settingsRepository.getPendingCollectionMoves()).isEmpty()
             val dirsAfterReplay = settingsRepository.observeDirectories().first().associate { it.displayName to it.url }
             assertThat(dirsAfterReplay).containsExactlyEntriesIn(mapOf("Cal P" to colR, "Cal R" to colP))
+            assertThat(putTargets).isEmpty()
+            assertThat(coordinator.resolveConflictKeepLocal("cdir-p")).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(coordinator.resolveConflictKeepLocal("cdir-r")).isInstanceOf(SyncOutcome.Success::class.java)
             assertThat(putTargets).containsExactly("/r/tasks/p.ics", "/p/tasks/r.ics")
         }
 }

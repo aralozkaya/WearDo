@@ -816,11 +816,13 @@ class DmfsTasksBridgeAndDavx5Test {
             assertThat(taskRepository.getTask(localCreate.id)?.syncState).isEqualTo(SyncState.CONFLICT)
             assertThat(provider.allTaskRows().single()[DmfsTasksContract.Tasks.TITLE]).isEqualTo("Pre-existing task")
 
-            // Keep Local on a conflicted CREATE must NOT overwrite the pre-existing same-UID provider row.
+            // Keep Local on a conflicted CREATE must NOT overwrite the pre-existing same-UID provider row,
+            // and must clear a fresh staging marker so deleting the rejected draft cancels cleanly.
             val blockedKeep = coordinator.resolveConflictKeepLocal(localCreate.id)
             assertThat(blockedKeep).isInstanceOf(SyncOutcome.PartialConflict::class.java)
             assertThat(provider.allTaskRows().single()[DmfsTasksContract.Tasks.TITLE]).isEqualTo("Pre-existing task")
             assertThat(taskRepository.getTask(localCreate.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+            assertThat(taskRepository.getPendingOperations().single { it.taskId == localCreate.id }.attemptedCreateHref).isNull()
 
             // Once the colliding provider row is removed, Keep Local creates the draft cleanly.
             val existingId = provider.allTaskRows().single()[DmfsTasksContract.Tasks.ID] as Long
@@ -829,6 +831,50 @@ class DmfsTasksBridgeAndDavx5Test {
             assertThat(keepOutcome).isInstanceOf(SyncOutcome.Success::class.java)
             assertThat(provider.allTaskRows().single()[DmfsTasksContract.Tasks.TITLE]).isEqualTo("Attempted create")
             assertThat(taskRepository.getPendingOperations()).isEmpty()
+
+            // Deleting a rejected fresh draft removes it cleanly without creating a DELETE tombstone.
+            val freshProviderId = provider.insertRawTask(
+                ContentValues().apply {
+                    put(DmfsTasksContract.Tasks.LIST_ID, listId)
+                    put(DmfsTasksContract.Tasks.UID, "fresh-uid")
+                    put(DmfsTasksContract.Tasks.SYNC_ID, "fresh-uid")
+                    put(DmfsTasksContract.Tasks.TITLE, "Pre-existing fresh")
+                    put(DmfsTasksContract.Tasks.STATUS, DmfsTasksContract.STATUS_NEEDS_ACTION)
+                },
+            )
+            val rejectedFresh = taskRepository.upsertLocalTask(
+                TodoTask(id = "local-dup-fresh-del", uid = "fresh-uid", collectionId = "local", summary = "Fresh rejected"),
+            )
+            assertThat(coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            assertThat(coordinator.resolveConflictKeepLocal(rejectedFresh.id)).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            assertThat(taskRepository.getPendingOperations().single { it.taskId == rejectedFresh.id }.attemptedCreateHref).isNull()
+            taskRepository.deleteLocalTask(rejectedFresh.id)
+            assertThat(taskRepository.getTask(rejectedFresh.id)).isNull()
+            assertThat(taskRepository.getPendingOperations().none { it.taskId == rejectedFresh.id }).isTrue()
+            provider.delete(ContentUris.withAppendedId(DmfsTasksContract.TASKS_URI, freshProviderId), null, null)
+
+            // Previously staged uncertain CREATE preserves its staging marker on Keep Local rejection.
+            val uncertainProviderId = provider.insertRawTask(
+                ContentValues().apply {
+                    put(DmfsTasksContract.Tasks.LIST_ID, listId)
+                    put(DmfsTasksContract.Tasks.UID, "uncertain-uid-keep")
+                    put(DmfsTasksContract.Tasks.SYNC_ID, "uncertain-uid-keep")
+                    put(DmfsTasksContract.Tasks.TITLE, "Pre-existing uncertain")
+                    put(DmfsTasksContract.Tasks.STATUS, DmfsTasksContract.STATUS_NEEDS_ACTION)
+                },
+            )
+            val uncertainDraft = taskRepository.upsertLocalTask(
+                TodoTask(id = "local-dup-uncertain", uid = "uncertain-uid-keep", collectionId = "local", summary = "Uncertain"),
+            )
+            val uncertainSeq = taskRepository.getPendingOperations().single { it.taskId == uncertainDraft.id }.seqId
+            assertThat(taskRepository.stagePendingCreate(uncertainDraft.id, uncertainSeq, collection, attemptedHref = "")).isTrue()
+            taskRepository.markMutationConflict(uncertainDraft.id, "Prior uncertain attempt")
+            assertThat(coordinator.resolveConflictKeepLocal(uncertainDraft.id)).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            assertThat(taskRepository.getPendingOperations().single { it.taskId == uncertainDraft.id }.attemptedCreateHref).isEqualTo("")
+            taskRepository.deleteLocalTask(uncertainDraft.id)
+            assertThat(taskRepository.getPendingOperations().single { it.taskId == uncertainDraft.id }.operation).isEqualTo(MutationOperation.DELETE)
+            taskRepository.markMutationSynced(uncertainDraft.id, newEtag = null, expectedOperation = MutationOperation.DELETE)
+            provider.delete(ContentUris.withAppendedId(DmfsTasksContract.TASKS_URI, uncertainProviderId), null, null)
 
             // 2. Cancelled colliding CREATE retires locally without deleting or overwriting existing row
             val cancelCreate = taskRepository.upsertLocalTask(
@@ -1001,6 +1047,55 @@ class DmfsTasksBridgeAndDavx5Test {
         assertThat(provider.allAlarmRows()).hasSize(2)
         assertThat(taskRepository.getTask(task.id)?.reminders?.map { it.description }).containsExactly("One", "Two")
     }
+
+    @Test
+    fun davx5_keepLocalOnUpdate_recreatesAbsentRowViaCreateOnly_andRefusesSameUidSuccessor() =
+        runTest(testDispatcher) {
+            val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+                .create(DmfsTasksContract.AUTHORITY).get()
+            val listId = provider.insertTaskList("Tasks")
+            val collection = ContentResolverDmfsTasksBridge.collectionIdForList(listId)
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+
+            val task = taskRepository.upsertLocalTask(
+                TodoTask(id = "recreate-1", uid = "u-recreate-1", collectionId = collection, summary = "V1"),
+            )
+            assertThat(coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)).isInstanceOf(SyncOutcome.Success::class.java)
+            val initialRowId = provider.allTaskRows().single()[DmfsTasksContract.Tasks.ID] as Long
+
+            // Delete original row from provider and edit locally -> normal sync marks CONFLICT.
+            provider.delete(ContentUris.withAppendedId(DmfsTasksContract.TASKS_URI, initialRowId), null, null)
+            taskRepository.upsertLocalTask(taskRepository.getTask(task.id)!!.copy(summary = "V2 after removal"))
+            assertThat(coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            assertThat(taskRepository.getTask(task.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+
+            // Keep Local recreates the absent row via create-only path cleanly.
+            val recreated = coordinator.resolveConflictKeepLocal(task.id)
+            assertThat(recreated).isInstanceOf(SyncOutcome.Success::class.java)
+            val recreatedRow = provider.allTaskRows().single()
+            assertThat(recreatedRow[DmfsTasksContract.Tasks.TITLE]).isEqualTo("V2 after removal")
+            val recreatedRowId = recreatedRow[DmfsTasksContract.Tasks.ID] as Long
+            assertThat(taskRepository.getTask(task.id)?.remoteHref).isEqualTo("${DmfsTasksContract.TASKS_URI}/$recreatedRowId")
+            assertThat(taskRepository.getPendingOperations()).isEmpty()
+
+            // Now replace with a DIFFERENT same-UID successor row -> Keep Local must NOT overwrite it.
+            provider.delete(ContentUris.withAppendedId(DmfsTasksContract.TASKS_URI, recreatedRowId), null, null)
+            provider.insertRawTask(
+                ContentValues().apply {
+                    put(DmfsTasksContract.Tasks.LIST_ID, listId)
+                    put(DmfsTasksContract.Tasks.UID, "u-recreate-1")
+                    put(DmfsTasksContract.Tasks.SYNC_ID, "u-recreate-1")
+                    put(DmfsTasksContract.Tasks.TITLE, "Successor task")
+                    put(DmfsTasksContract.Tasks.STATUS, DmfsTasksContract.STATUS_NEEDS_ACTION)
+                },
+            )
+            taskRepository.upsertLocalTask(taskRepository.getTask(task.id)!!.copy(summary = "V3 conflicting edit"))
+            assertThat(coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            val blocked = coordinator.resolveConflictKeepLocal(task.id)
+            assertThat(blocked).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            assertThat(provider.allTaskRows().single()[DmfsTasksContract.Tasks.TITLE]).isEqualTo("Successor task")
+            assertThat(taskRepository.getTask(task.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+        }
 
     @Test
     fun unreadableAlarmTable_preservesSyncedAbsoluteRemindersAndKeepsEditsPending() = runTest(testDispatcher) {

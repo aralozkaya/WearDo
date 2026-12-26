@@ -1427,14 +1427,16 @@ class WearDoDatabaseAndRepositoryTest {
             val migratedDirty = repository.getTask("m-dup-old")!!
             assertThat(migratedDirty.collectionId).isEqualTo(newCol)
             assertThat(migratedDirty.summary).isEqualTo("Old dirty edit local")
-            assertThat(migratedDirty.syncState).isEqualTo(SyncState.PENDING_UPDATE)
+            assertThat(migratedDirty.syncState).isEqualTo(SyncState.CONFLICT)
+            assertThat(migratedDirty.etag).isNull()
             assertThat(migratedDirty.remoteHref).isEqualTo("${newCol}dup.ics")
             assertThat(repository.getTask("m-dup-new")).isNull()
 
             val dirtyMut = repository.getPendingOperations().single { it.taskId == "m-dup-old" }
             assertThat(dirtyMut.collectionId).isEqualTo(newCol)
             assertThat(dirtyMut.remoteHref).isEqualTo("${newCol}dup.ics")
-            assertThat(dirtyMut.expectedEtag).isEqualTo("\"e-do\"")
+            assertThat(dirtyMut.expectedEtag).isNull()
+            assertThat(dirtyMut.lastError).isNotNull()
             assertThat(dirtyMut.payload?.collectionId).isEqualTo(newCol)
             assertThat(dirtyMut.payload?.remoteHref).isEqualTo("${newCol}dup.ics")
 
@@ -1715,9 +1717,9 @@ class WearDoDatabaseAndRepositoryTest {
             // Replaying the same batch with the same moveIds MUST be a no-op (never swap back!).
             repository.migrateCollectionUrls(batch)
             assertThat(repository.getTask("idem-p")?.collectionId).isEqualTo(colR)
-            assertThat(repository.getTask("idem-p")?.syncState).isEqualTo(SyncState.PENDING_UPDATE)
+            assertThat(repository.getTask("idem-p")?.syncState).isEqualTo(SyncState.CONFLICT)
             assertThat(repository.getTask("idem-r")?.collectionId).isEqualTo(colP)
-            assertThat(repository.getTask("idem-r")?.syncState).isEqualTo(SyncState.PENDING_UPDATE)
+            assertThat(repository.getTask("idem-r")?.syncState).isEqualTo(SyncState.CONFLICT)
         }
 
     @Test
