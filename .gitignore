@@ -1,0 +1,64 @@
+# IDE / Editor
+.idea/
+**/.idea/
+*.iml
+*.iws
+*.ipr
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Gradle / Kotlin / Build / Test outputs
+.gradle/
+**/.gradle/
+.kotlin/
+**/.kotlin/
+/build/
+**/build/
+/captures/
+.externalNativeBuild/
+.cxx/
+*.hprof
+release-assets/
+trivy-results.sarif
+
+# Signed APK / AAB / Release outputs
+WearDoCompanion/app/release/
+WearDoWatch/app/release/
+WearDoCompanion/app/debug/
+WearDoWatch/app/debug/
+*.apk
+*.ap_
+*.aab
+*.dex
+mapping.txt
+output-metadata.json
+native-debug-symbols.zip
+
+# Secrets & Local configuration
+local.properties
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+.env
+.env.*
+secrets.properties
+keystore.properties
+google-services.json
+
+# AI agent / scratch / temp artifacts
+.agents/
+.claude/
+.gemini/
+scratch/
+window_dump.xml
+*.log
+*.tmp
+*.bak
+hs_err_pid*.log
+replay_pid*.log

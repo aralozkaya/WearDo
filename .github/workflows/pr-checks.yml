@@ -1,0 +1,51 @@
+name: PR Checks
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+concurrency:
+  group: pr-checks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  shared-tests:
+    name: Shared Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Android & Gradle
+        uses: ./.github/actions/setup-android-gradle
+
+      - name: Run buildSrc versioning tests
+        run: ./gradlew -p buildSrc test --no-daemon --stacktrace
+
+      - name: Run shared unit tests
+        run: >
+          ./gradlew
+          :shared:model:test
+          :shared:caldav:test
+          :shared:data:testDebugUnitTest
+          :shared:sync:testDebugUnitTest
+          --no-daemon --stacktrace
+
+      - name: Upload shared test reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: shared-test-reports
+          if-no-files-found: ignore
+          retention-days: 7
+          path: |
+            shared/*/build/test-results/**/*.xml
+            shared/*/build/reports/tests/**
