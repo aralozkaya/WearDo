@@ -27,6 +27,7 @@ import android.util.Log
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import org.aralozkaya.weardo.shared.data.db.MutationOperation
+import org.aralozkaya.weardo.shared.data.repository.PendingCollectionMove
 import org.aralozkaya.weardo.shared.data.repository.PendingMutation
 import org.aralozkaya.weardo.shared.data.repository.SettingsRepository
 import org.aralozkaya.weardo.shared.data.repository.TaskRepository
@@ -625,10 +626,10 @@ class DefaultSyncCoordinator(
         val credentials = CalDavCredentials(config.username, config.password)
         var activeConfig = config
         var activeTask = task
-        var expectedUpdatedAt = activeTask.updatedAt
+        val expectedUpdatedAt = activeTask.updatedAt
         var pendingForTask = taskRepository.getPendingOperations().filter { it.taskId == activeTask.id }
         var pendingDelete = pendingForTask.lastOrNull { it.operation == MutationOperation.DELETE }
-        var expectedMutationSeqIds = pendingForTask.map { it.seqId }.toSet()
+        val expectedMutationSeqIds = pendingForTask.map { it.seqId }.toSet()
 
         var targetCollections = try {
             resolveTargetCollections(activeConfig, serverUrl, credentials)
@@ -658,10 +659,8 @@ class DefaultSyncCoordinator(
                         return SyncOutcome.Failure("This conflict is no longer current.", retryable = false)
                     }
                     activeTask = refreshed
-                    expectedUpdatedAt = activeTask.updatedAt
                     pendingForTask = taskRepository.getPendingOperations().filter { it.taskId == activeTask.id }
                     pendingDelete = pendingForTask.lastOrNull { it.operation == MutationOperation.DELETE }
-                    expectedMutationSeqIds = pendingForTask.map { it.seqId }.toSet()
                     targetCollections = resolveTargetCollections(activeConfig, serverUrl, credentials)
                 }
             }
@@ -1474,7 +1473,14 @@ class DefaultSyncCoordinator(
                 .filter { it.supportsVTodo && belongsToConfiguredOrigin(it.url) }
                 .map { it.url }
             if (cachedVTodo.isNotEmpty()) {
-                return cachedVTodo.distinct()
+                val pendingMoves = settingsRepository.getPendingCollectionMoves()
+                return if (pendingMoves.isEmpty()) {
+                    cachedVTodo.distinct()
+                } else {
+                    cachedVTodo
+                        .map { resolvePendingMoveTarget(it, pendingMoves, ::belongsToConfiguredOrigin) }
+                        .distinct()
+                }
             }
             val discovered = calDavClient.discoverVTodoDirectories(
                 principalOrHomeUrl = serverUrl,
@@ -2206,6 +2212,23 @@ class DefaultSyncCoordinator(
         data class Failed(val outcome: SyncOutcome.Failure) : PendingMoveReplayResult
     }
 
+    private fun resolvePendingMoveTarget(
+        startUrl: String,
+        pendingMoves: List<PendingCollectionMove>,
+        belongsToOrigin: (String) -> Boolean,
+    ): String {
+        var current = startUrl
+        val visited = hashSetOf(current)
+        while (true) {
+            val next = pendingMoves
+                .lastOrNull { it.oldUrl == current && belongsToOrigin(it.newUrl) }
+                ?.newUrl
+                ?: return current
+            if (!visited.add(next)) return current
+            current = next
+        }
+    }
+
     private suspend fun replayPendingCollectionMoves(
         config: SyncConfig,
         credentials: CalDavCredentials,
@@ -2215,12 +2238,16 @@ class DefaultSyncCoordinator(
         val moves = settingsRepository.getPendingCollectionMoves()
         if (moves.isEmpty()) return PendingMoveReplayResult.Completed(config, replayedAny = false)
         var activeConfig = config
+        var activeTargets = targetCollections
         var replayedAny = false
         for (move in moves) {
-            if (move.newUrl !in targetCollections) continue
+            val resolvedTarget = resolvePendingMoveTarget(move.newUrl, moves) { url ->
+                url.toHttpUrlOrNull()?.let { isSameOrigin(serverHttpUrl, it) } == true
+            }
+            if (resolvedTarget !in activeTargets) continue
             val fetchResult = try {
                 calDavClient.fetchTasks(
-                    collectionUrl = move.newUrl,
+                    collectionUrl = resolvedTarget,
                     credentials = credentials,
                     authorizedOrigin = serverHttpUrl,
                 )
@@ -2244,34 +2271,35 @@ class DefaultSyncCoordinator(
                 )
             } catch (ex: CalDavException) {
                 return PendingMoveReplayResult.Failed(
-                    failureFromException(ex, "Failed replaying calendar move to ${move.newUrl}.", retryable = true),
+                    failureFromException(ex, "Failed replaying calendar move to $resolvedTarget.", retryable = true),
                 )
             } catch (ex: Exception) {
                 return PendingMoveReplayResult.Failed(
-                    failureFromException(ex, "Failed replaying calendar move to ${move.newUrl}.", retryable = true),
+                    failureFromException(ex, "Failed replaying calendar move to $resolvedTarget.", retryable = true),
                 )
             }
             val effectiveUrl = try {
                 validateReportResult(
-                    requestedCollectionUrl = move.newUrl,
+                    requestedCollectionUrl = resolvedTarget,
                     fetchResult = fetchResult,
                     serverHttpUrl = serverHttpUrl,
-                    targetCollections = targetCollections,
+                    targetCollections = activeTargets,
                 )
             } catch (sec: CalDavSecurityException) {
                 return PendingMoveReplayResult.Failed(
                     failureFromException(sec, "Insecure CalDAV REPORT redirect rejected.", retryable = false),
                 )
             }
-            if (effectiveUrl != move.newUrl) {
+            if (effectiveUrl != resolvedTarget) {
                 activeConfig = persistCanonicalCollectionRedirect(
                     config = activeConfig,
-                    oldUrl = move.newUrl,
+                    oldUrl = resolvedTarget,
                     newUrl = effectiveUrl,
                     verifiedMembers = fetchResult.tasks,
                 ) ?: return PendingMoveReplayResult.Failed(
                     SyncOutcome.Failure("CalDAV selection changed while resolving redirect.", retryable = true),
                 )
+                activeTargets = activeTargets.map { if (it == resolvedTarget) effectiveUrl else it }.distinct()
             }
             taskRepository.migrateCollectionUrl(
                 oldCollectionId = move.oldUrl,
@@ -2286,7 +2314,10 @@ class DefaultSyncCoordinator(
                     .distinctBy { it.url }
                 settingsRepository.saveDirectoriesFor(activeConfig, updated)
             }
-            settingsRepository.clearPendingCollectionMove(move.oldUrl, move.newUrl)
+            settingsRepository.clearPendingCollectionMove(move.oldUrl, effectiveUrl)
+            if (effectiveUrl != move.newUrl) {
+                settingsRepository.clearPendingCollectionMove(move.oldUrl, move.newUrl)
+            }
             replayedAny = true
         }
         return PendingMoveReplayResult.Completed(activeConfig, replayedAny)

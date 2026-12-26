@@ -284,9 +284,15 @@ class DataStoreSettingsRepository(
                 val current = decodeSyncConfig(previousPrefs, previousCredentials)
                 if (!canApply(current)) return@write null
                 val next = transform(current)
-                val updatedMoves = decodePendingCollectionMoves(previousPrefs)
-                    .filterNot { it.oldUrl == oldUrl && it.newUrl == newUrl } +
-                    PendingCollectionMove(oldUrl = oldUrl, newUrl = newUrl)
+                val composedExisting = decodePendingCollectionMoves(previousPrefs)
+                    .mapNotNull { existing ->
+                        when {
+                            existing.oldUrl == oldUrl && existing.newUrl == newUrl -> null
+                            existing.newUrl == oldUrl -> if (existing.oldUrl == newUrl) null else existing.copy(newUrl = newUrl)
+                            else -> existing
+                        }
+                    }
+                val updatedMoves = (composedExisting + PendingCollectionMove(oldUrl = oldUrl, newUrl = newUrl)).distinct()
                 val encodedMoves = json.encodeToString(updatedMoves)
                 commitSyncConfigLocked(
                     previousPrefs = previousPrefs,
