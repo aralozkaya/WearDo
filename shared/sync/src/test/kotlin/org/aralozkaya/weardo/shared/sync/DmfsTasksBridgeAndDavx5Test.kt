@@ -1118,7 +1118,10 @@ class DmfsTasksBridgeAndDavx5Test {
             assertThat(bridge.deleteTaskResult("uid-rel-keep", colId)).isEqualTo(DmfsDeleteResult.DELETED)
             assertThat(provider.allTaskRows()).isEmpty()
 
-            // When bridge returns FAILED, coordinator must NOT retire the DELETE tombstone
+            // When bridge returns FAILED, coordinator must NOT retire the DELETE tombstone,
+            // yet unrelated enabled lists must still push and pull.
+            val otherListId = provider.insertTaskList("OtherEnabled")
+            val otherCol = ContentResolverDmfsTasksBridge.collectionIdForList(otherListId)
             settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
             val syncedTask = TodoTask(
                 id = "fail-del",
@@ -1129,6 +1132,21 @@ class DmfsTasksBridgeAndDavx5Test {
             )
             taskRepository.applyRemoteSyncResult(colId, listOf(syncedTask))
             taskRepository.deleteLocalTask(syncedTask.id)
+            taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "push-after-del-fail",
+                    uid = "uid-push-after-del-fail",
+                    collectionId = otherCol,
+                    summary = "Pushed despite delete failure",
+                ),
+            )
+            provider.insertRawTask(
+                ContentValues().apply {
+                    put(DmfsTasksContract.Tasks.LIST_ID, otherListId)
+                    put(DmfsTasksContract.Tasks.UID, "uid-pull-after-del-fail")
+                    put(DmfsTasksContract.Tasks.TITLE, "Pulled despite delete failure")
+                },
+            )
 
             val failingDeleteBridge = object : DmfsTasksBridge by bridge {
                 override suspend fun deleteTaskResult(taskUid: String, collectionId: String, expectedRemoteHref: String?): DmfsDeleteResult =
@@ -1145,7 +1163,14 @@ class DmfsTasksBridgeAndDavx5Test {
             assertThat(outcome).isInstanceOf(SyncOutcome.Failure::class.java)
             assertThat((outcome as SyncOutcome.Failure).retryable).isTrue()
             assertThat(taskRepository.getTask(syncedTask.id)?.syncState).isEqualTo(SyncState.PENDING_DELETE)
-            assertThat(taskRepository.getPendingOperations().single().operation).isEqualTo(MutationOperation.DELETE)
+            assertThat(taskRepository.getPendingOperations().any {
+                it.taskId == syncedTask.id && it.operation == MutationOperation.DELETE
+            }).isTrue()
+            assertThat(provider.allTaskRows().any {
+                it[DmfsTasksContract.Tasks.LIST_ID] == otherListId &&
+                    it[DmfsTasksContract.Tasks.UID] == "uid-push-after-del-fail"
+            }).isTrue()
+            assertThat(taskRepository.getTask("uid-pull-after-del-fail")?.summary).isEqualTo("Pulled despite delete failure")
         }
 
     @Test

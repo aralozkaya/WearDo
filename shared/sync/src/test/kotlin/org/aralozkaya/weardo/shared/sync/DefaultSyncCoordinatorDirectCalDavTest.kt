@@ -2712,6 +2712,67 @@ class DefaultSyncCoordinatorDirectCalDavTest {
         }
 
     @Test
+    fun directCalDav_calendarMove_accountSwitchAfterMigration_doesNotRewriteSuccessorSelection() =
+        runTest(testDispatcher) {
+            val server = serverRule.server
+            val oldCol = server.url("/old/tasks/").toString()
+            settingsRepository.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = server.url("/").toString(),
+                    username = "alice",
+                    password = "secret",
+                    selectedCollectionUrls = listOf(oldCol),
+                )
+            }
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.method) {
+                    "REPORT" -> {
+                        if (request.target == "/old/tasks/") {
+                            MockResponse.Builder().code(301).addHeader("Location", "/new/tasks/").build()
+                        } else {
+                            MockResponse.Builder().code(207).body("""<D:multistatus xmlns:D="DAV:"/>""").build()
+                        }
+                    }
+                    else -> MockResponse.Builder().code(404).build()
+                }
+            }
+
+            var migrationRan = false
+            val switchingTaskRepo = object : org.aralozkaya.weardo.shared.data.repository.TaskRepository by taskRepository {
+                override suspend fun migrateCollectionUrl(
+                    oldCollectionId: String,
+                    newCollectionId: String,
+                    rebaseHref: (String?) -> String?,
+                    verifiedMembers: List<TodoTask>,
+                ) {
+                    migrationRan = true
+                    taskRepository.migrateCollectionUrl(oldCollectionId, newCollectionId, rebaseHref, verifiedMembers)
+                    settingsRepository.updateSyncConfig {
+                        it.copy(
+                            username = "bob",
+                            password = "bob-secret",
+                            selectedCollectionUrls = listOf(oldCol),
+                        )
+                    }
+                }
+            }
+            val racingCoordinator = DefaultSyncCoordinator(
+                taskRepository = switchingTaskRepo,
+                settingsRepository = settingsRepository,
+                calDavClient = calDavClient,
+                ioDispatcher = testDispatcher,
+            )
+
+            val outcome = racingCoordinator.syncNow(SyncTrigger.PERIODIC)
+            assertThat(migrationRan).isTrue()
+            assertThat(outcome).isInstanceOf(SyncOutcome.Failure::class.java)
+            val current = settingsRepository.getSyncConfig()
+            assertThat(current.username).isEqualTo("bob")
+            assertThat(current.selectedCollectionUrls).containsExactly(oldCol)
+        }
+
+    @Test
     fun directCalDav_retriedStagedCreateRejectedWith412_preservesStagingMarker() = runTest(testDispatcher) {
         val server = serverRule.server
         val colUrl = server.url("/dav/tasks/").toString()

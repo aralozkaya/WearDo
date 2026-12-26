@@ -114,6 +114,21 @@ interface SettingsRepository {
     fun observeSyncConfig(): Flow<SyncConfig>
     suspend fun getSyncConfig(): SyncConfig
     suspend fun updateSyncConfig(transform: (SyncConfig) -> SyncConfig)
+    suspend fun updateSyncConfigFor(
+        expected: SyncConfig,
+        transform: (SyncConfig) -> SyncConfig,
+    ): Boolean {
+        var applied = false
+        updateSyncConfig { current ->
+            if (current == expected) {
+                applied = true
+                transform(current)
+            } else {
+                current
+            }
+        }
+        return applied
+    }
     fun observeAppSettings(): Flow<AppSettings>
     suspend fun getAppSettings(): AppSettings
     suspend fun updateAppSettings(transform: (AppSettings) -> AppSettings)
@@ -241,12 +256,39 @@ class DataStoreSettingsRepository(
         accountWrites.relayMutex.withLock { commitSyncConfig(transform) }
     }
 
+    override suspend fun updateSyncConfigFor(
+        expected: SyncConfig,
+        transform: (SyncConfig) -> SyncConfig,
+    ): Boolean = accountWrites.relayMutex.withLock {
+        withContext(ioDispatcher) {
+            accountWrites.write {
+                val previousPrefs = preferencesDataStore.data.first()
+                val previousCredentials = credentialStore.getCredentials()
+                val current = decodeSyncConfig(previousPrefs, previousCredentials)
+                if (current != expected) return@write false
+                commitSyncConfigLocked(previousPrefs, previousCredentials, current, transform)
+                true
+            }
+        }
+    }
+
     private suspend fun commitSyncConfig(transform: (SyncConfig) -> SyncConfig) {
         withContext(ioDispatcher) {
             writeMutex.withLock {
                 val previousPrefs = preferencesDataStore.data.first()
                 val previousCredentials = credentialStore.getCredentials()
                 val current = decodeSyncConfig(previousPrefs, previousCredentials)
+                commitSyncConfigLocked(previousPrefs, previousCredentials, current, transform)
+            }
+        }
+    }
+
+    private suspend fun commitSyncConfigLocked(
+        previousPrefs: Preferences,
+        previousCredentials: CalDavCredentials?,
+        current: SyncConfig,
+        transform: (SyncConfig) -> SyncConfig,
+    ) {
                 val rawUpdated = transform(current)
                 val normalized = rawUpdated.copy(
                     serverUrl = rawUpdated.serverUrl.trim(),
@@ -328,8 +370,6 @@ class DataStoreSettingsRepository(
                         }
                     }
                 }
-            }
-        }
     }
 
     private suspend fun applyCredentials(credentials: CalDavCredentials?) {

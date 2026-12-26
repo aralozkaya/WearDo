@@ -987,6 +987,7 @@ class DefaultSyncCoordinator(
                 }
             }
 
+            var activeConfig = config
             val defaultCollectionUrl = targetCollections.first()
             var pushedCount = priorPushedCount
             var conflictCount = priorConflictCount
@@ -1280,19 +1281,24 @@ class DefaultSyncCoordinator(
                     if (effectiveCollectionUrl == collectionUrl) {
                         return failureFromException(redirectEx, "Insecure CalDAV request rejected.", retryable = false)
                     }
-                    persistCanonicalCollectionRedirect(
-                        config = config,
+                    val updatedConfig = persistCanonicalCollectionRedirect(
+                        config = activeConfig,
                         oldUrl = collectionUrl,
                         newUrl = effectiveCollectionUrl,
                         verifiedMembers = probeResult.tasks,
+                    ) ?: return failureFromException(
+                        redirectEx,
+                        "CalDAV selection changed while resolving redirect.",
+                        retryable = true,
                     )
+                    activeConfig = updatedConfig
                     taskRepository.applyRemoteSyncResult(
                         collectionId = effectiveCollectionUrl,
                         remoteTasks = probeResult.tasks,
                         deleteMissingSyncedTasks = true,
                     )
                     return syncDirectCalDav(
-                        config = settingsRepository.getSyncConfig(),
+                        config = activeConfig,
                         allowRedirectRetry = false,
                         priorPushedCount = pushedCount,
                         priorConflictCount = conflictCount,
@@ -1330,12 +1336,16 @@ class DefaultSyncCoordinator(
                         targetCollections = targetCollections,
                     )
                     if (effectiveCollectionUrl != collectionUrl) {
-                        persistCanonicalCollectionRedirect(
-                            config = config,
+                        val updatedConfig = persistCanonicalCollectionRedirect(
+                            config = activeConfig,
                             oldUrl = collectionUrl,
                             newUrl = effectiveCollectionUrl,
                             verifiedMembers = fetchResult.tasks,
+                        ) ?: return SyncOutcome.Failure(
+                            reason = "CalDAV selection changed while resolving redirect.",
+                            retryable = true,
                         )
+                        activeConfig = updatedConfig
                     }
                     taskRepository.applyRemoteSyncResult(
                         collectionId = effectiveCollectionUrl,
@@ -1640,7 +1650,9 @@ class DefaultSyncCoordinator(
                                             if (pendingDeleteSeqId != null) {
                                                 taskRepository.markMutationRetry(pendingDeleteSeqId, reason)
                                             }
-                                            return SyncOutcome.Failure(reason = reason, retryable = true)
+                                            blockedTaskIds += mutation.taskId
+                                            blockedFailure = blockedFailure ?: SyncOutcome.Failure(reason = reason, retryable = true)
+                                            continue
                                         }
                                     }
                                 } catch (ce: CancellationException) {
@@ -1729,7 +1741,8 @@ class DefaultSyncCoordinator(
                             DmfsDeleteResult.FAILED -> {
                                 val reason = "DAVx5 provider failed to delete task ${mutation.taskUid}."
                                 taskRepository.markMutationRetry(mutation.seqId, reason)
-                                return SyncOutcome.Failure(reason = reason, retryable = true)
+                                blockedTaskIds += mutation.taskId
+                                blockedFailure = blockedFailure ?: SyncOutcome.Failure(reason = reason, retryable = true)
                             }
                         }
                     }
@@ -2132,7 +2145,7 @@ class DefaultSyncCoordinator(
         oldUrl: String,
         newUrl: String,
         verifiedMembers: List<TodoTask>,
-    ) {
+    ): SyncConfig? {
         // Migrate Room tasks and outbox rows BEFORE changing selectedCollectionUrls so a crash between
         // the two steps retries oldUrl -> 301 -> newUrl and heals idempotently.
         taskRepository.migrateCollectionUrl(
@@ -2141,22 +2154,28 @@ class DefaultSyncCoordinator(
             rebaseHref = { href -> rebaseCollectionHref(oldUrl, newUrl, href) },
             verifiedMembers = verifiedMembers,
         )
-        if (oldUrl in config.selectedCollectionUrls) {
-            settingsRepository.updateSyncConfig { current ->
-                current.copy(
-                    selectedCollectionUrls = current.selectedCollectionUrls
-                        .map { if (it == oldUrl) newUrl else it }
-                        .distinct(),
-                )
+        val updatedConfig = if (oldUrl in config.selectedCollectionUrls) {
+            val candidate = config.copy(
+                selectedCollectionUrls = config.selectedCollectionUrls
+                    .map { if (it == oldUrl) newUrl else it }
+                    .distinct()
+                    .sorted(),
+            )
+            if (!settingsRepository.updateSyncConfigFor(config) { candidate }) {
+                return null
             }
+            candidate
+        } else {
+            config
         }
         val directories = settingsRepository.observeDirectories().first()
         if (directories.any { it.url == oldUrl }) {
             val updated = directories
                 .map { if (it.url == oldUrl) it.copy(url = newUrl) else it }
                 .distinctBy { it.url }
-            settingsRepository.saveDirectoriesFor(settingsRepository.getSyncConfig(), updated)
+            settingsRepository.saveDirectoriesFor(updatedConfig, updated)
         }
+        return updatedConfig
     }
 
     private fun isSameOrigin(expected: HttpUrl, actual: HttpUrl): Boolean =
