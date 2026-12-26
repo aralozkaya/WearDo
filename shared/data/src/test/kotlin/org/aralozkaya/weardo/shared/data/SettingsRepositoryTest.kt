@@ -782,4 +782,40 @@ class SettingsRepositoryTest {
             assertThat(realDao.getDirectories()).isEmpty()
             assertThat(repo.observeDirectories().first()).isEmpty()
         }
+
+    @Test
+    fun commitCollectionMove_preservesUniqueOldUrlInvariantAcrossCycleAndSubsequentMove() = runTest(testDispatcher) {
+        val prefs = PreferenceDataStoreFactory.create(scope = backgroundScope) {
+            File(tempFolder.newFolder(), "cycle_moves.preferences_pb")
+        }
+        val repo = DataStoreSettingsRepository(prefs, InMemoryCredentialStore(), database.directoryDao(), testDispatcher)
+        val p = "https://cal.example/p/"
+        val q = "https://cal.example/q/"
+        val r = "https://cal.example/r/"
+        val s = "https://cal.example/s/"
+        val t = "https://cal.example/t/"
+
+        repo.commitCollectionMove(p, q, canApply = { true }, transform = { it })
+        repo.commitCollectionMove(r, s, canApply = { true }, transform = { it })
+        repo.commitCollectionMove(q, r, canApply = { true }, transform = { it })
+        repo.commitCollectionMove(s, p, canApply = { true }, transform = { it })
+
+        assertThat(repo.getPendingCollectionMoves()).containsExactly(
+            org.aralozkaya.weardo.shared.data.repository.PendingCollectionMove(p, r),
+            org.aralozkaya.weardo.shared.data.repository.PendingCollectionMove(r, p),
+            org.aralozkaya.weardo.shared.data.repository.PendingCollectionMove(q, r),
+            org.aralozkaya.weardo.shared.data.repository.PendingCollectionMove(s, p),
+        )
+
+        // Subsequent P -> T keeps P -> R without duplicating oldUrl = P while updating incoming R -> T and S -> T.
+        repo.commitCollectionMove(p, t, canApply = { true }, transform = { it })
+        val afterMove = repo.getPendingCollectionMoves()
+        assertThat(afterMove.map { it.oldUrl }).containsNoDuplicates()
+        assertThat(afterMove).containsExactly(
+            org.aralozkaya.weardo.shared.data.repository.PendingCollectionMove(p, r),
+            org.aralozkaya.weardo.shared.data.repository.PendingCollectionMove(q, r),
+            org.aralozkaya.weardo.shared.data.repository.PendingCollectionMove(r, t),
+            org.aralozkaya.weardo.shared.data.repository.PendingCollectionMove(s, t),
+        )
+    }
 }

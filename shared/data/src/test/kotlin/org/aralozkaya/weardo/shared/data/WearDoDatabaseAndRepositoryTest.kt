@@ -1480,4 +1480,178 @@ class WearDoDatabaseAndRepositoryTest {
             assertThat(stagedMut.expectedEtag).isNull()
             assertThat(stagedMut.attemptedCreateHref).isEqualTo("${newCol}staged.ics")
         }
+
+    @Test
+    fun markMutationSynced_whenDirtyDestinationCollides_preservesOutboxAndMarksConflict() =
+        runTest(testDispatcher) {
+            val oldCol = "https://cal.example.com/old/"
+            val newCol = "https://cal.example.com/new/"
+            repository.applyRemoteSyncResult(
+                collectionId = oldCol,
+                remoteTasks = listOf(
+                    TodoTask(
+                        id = "src-match",
+                        uid = "uid-collide-1",
+                        collectionId = oldCol,
+                        summary = "Old v1",
+                        etag = "\"e-old-1\"",
+                        remoteHref = "${oldCol}c1.ics",
+                        syncState = SyncState.SYNCED,
+                    ),
+                    TodoTask(
+                        id = "src-stale",
+                        uid = "uid-collide-2",
+                        collectionId = oldCol,
+                        summary = "Old v2",
+                        etag = "\"e-old-2\"",
+                        remoteHref = "${oldCol}c2.ics",
+                        syncState = SyncState.SYNCED,
+                    ),
+                ),
+            )
+            repository.upsertLocalTask(repository.getTask("src-match")!!.copy(summary = "Old v1 edited"))
+            val matchOp = repository.getPendingOperations().single { it.taskId == "src-match" }
+            repository.upsertLocalTask(repository.getTask("src-stale")!!.copy(summary = "Old v2 edit 1"))
+            val staleSeq = repository.getPendingOperations().single { it.taskId == "src-stale" }.seqId
+            repository.upsertLocalTask(repository.getTask("src-stale")!!.copy(summary = "Old v2 edit 2"))
+
+            // Dirty colliding tasks in destination collection.
+            repository.upsertLocalTask(
+                TodoTask(
+                    id = "dst-match",
+                    uid = "uid-collide-1",
+                    collectionId = newCol,
+                    summary = "Dest dirty 1",
+                    updatedAt = now,
+                ),
+            )
+            repository.upsertLocalTask(
+                TodoTask(
+                    id = "dst-stale",
+                    uid = "uid-collide-2",
+                    collectionId = newCol,
+                    summary = "Dest dirty 2",
+                    updatedAt = now,
+                ),
+            )
+
+            // Matching-seqId completion refused due to dirty collision -> outbox preserved, original metadata kept.
+            repository.markMutationSynced(
+                taskId = "src-match",
+                newEtag = "\"e-new-1\"",
+                newRemoteHref = "${newCol}c1.ics",
+                newCollectionId = newCol,
+                expectedMutationSeqId = matchOp.seqId,
+                expectedOperation = matchOp.operation,
+            )
+            val srcMatch = repository.getTask("src-match")!!
+            assertThat(srcMatch.collectionId).isEqualTo(oldCol)
+            assertThat(srcMatch.syncState).isEqualTo(SyncState.CONFLICT)
+            assertThat(srcMatch.etag).isEqualTo("\"e-old-1\"")
+            assertThat(srcMatch.remoteHref).isEqualTo("${oldCol}c1.ics")
+            val srcMatchOp = repository.getPendingOperations().single { it.taskId == "src-match" }
+            assertThat(srcMatchOp.collectionId).isEqualTo(oldCol)
+            assertThat(srcMatchOp.lastError).contains("conflicts")
+            assertThat(repository.getTask("dst-match")?.summary).isEqualTo("Dest dirty 1")
+
+            // Stale-seqId completion refused due to dirty collision -> outbox preserved and stays bound to oldCol.
+            repository.markMutationSynced(
+                taskId = "src-stale",
+                newEtag = "\"e-new-2\"",
+                newRemoteHref = "${newCol}c2.ics",
+                newCollectionId = newCol,
+                expectedMutationSeqId = staleSeq,
+                expectedOperation = MutationOperation.UPDATE,
+            )
+            val srcStale = repository.getTask("src-stale")!!
+            assertThat(srcStale.collectionId).isEqualTo(oldCol)
+            assertThat(srcStale.syncState).isEqualTo(SyncState.CONFLICT)
+            assertThat(srcStale.etag).isEqualTo("\"e-old-2\"")
+            assertThat(srcStale.remoteHref).isEqualTo("${oldCol}c2.ics")
+            val srcStaleOp = repository.getPendingOperations().single { it.taskId == "src-stale" }
+            assertThat(srcStaleOp.collectionId).isEqualTo(oldCol)
+            assertThat(srcStaleOp.lastError).contains("conflicts")
+            assertThat(repository.getTask("dst-stale")?.summary).isEqualTo("Dest dirty 2")
+        }
+
+    @Test
+    fun migrateCollectionUrls_swapCycleWithFeeders_movesEachSourceToItsOwnDestinationAtomically() =
+        runTest(testDispatcher) {
+            val colP = "https://cal.example.com/p/"
+            val colQ = "https://cal.example.com/q/"
+            val colR = "https://cal.example.com/r/"
+            val colS = "https://cal.example.com/s/"
+
+            val taskP = TodoTask(id = "t-p", uid = "u-p", collectionId = colP, summary = "From P", etag = "\"ep\"", remoteHref = "${colP}p.ics")
+            val taskQ = TodoTask(id = "t-q", uid = "u-q", collectionId = colQ, summary = "From Q", etag = "\"eq\"", remoteHref = "${colQ}q.ics")
+            val taskR = TodoTask(id = "t-r", uid = "u-r", collectionId = colR, summary = "From R", etag = "\"er\"", remoteHref = "${colR}r.ics")
+            val taskS = TodoTask(id = "t-s", uid = "u-s", collectionId = colS, summary = "From S", etag = "\"es\"", remoteHref = "${colS}s.ics")
+            val colPColliding = TodoTask(id = "t-p-dup", uid = "u-dup", collectionId = colP, summary = "Dup P", etag = "\"edp\"", remoteHref = "${colP}dup.ics")
+            val colQColliding = TodoTask(id = "t-q-dup", uid = "u-dup", collectionId = colQ, summary = "Dup Q", etag = "\"edq\"", remoteHref = "${colQ}dup.ics")
+
+            repository.applyRemoteSyncResult(colP, listOf(taskP, colPColliding))
+            repository.applyRemoteSyncResult(colQ, listOf(taskQ, colQColliding))
+            repository.applyRemoteSyncResult(colR, listOf(taskR))
+            repository.applyRemoteSyncResult(colS, listOf(taskS))
+
+            repository.upsertLocalTask(taskP.copy(summary = "From P edited"))
+            repository.upsertLocalTask(taskQ.copy(summary = "From Q edited"))
+            repository.upsertLocalTask(taskR.copy(summary = "From R edited"))
+            repository.upsertLocalTask(taskS.copy(summary = "From S edited"))
+            repository.upsertLocalTask(colPColliding.copy(summary = "Dup P edited"))
+            repository.upsertLocalTask(colQColliding.copy(summary = "Dup Q edited"))
+
+            val verifiedR = listOf(
+                taskP.copy(collectionId = colR, remoteHref = "${colR}p.ics"),
+                taskQ.copy(collectionId = colR, remoteHref = "${colR}q.ics"),
+                colPColliding.copy(collectionId = colR, remoteHref = "${colR}dup.ics"),
+            )
+            val verifiedP = listOf(
+                taskR.copy(collectionId = colP, remoteHref = "${colP}r.ics"),
+                taskS.copy(collectionId = colP, remoteHref = "${colP}s.ics"),
+            )
+
+            repository.migrateCollectionUrls(
+                listOf(
+                    org.aralozkaya.weardo.shared.data.repository.CollectionMigration(
+                        oldCollectionId = colP,
+                        newCollectionId = colR,
+                        rebaseHref = { it?.replace(colP, colR) },
+                        verifiedMembers = verifiedR,
+                    ),
+                    org.aralozkaya.weardo.shared.data.repository.CollectionMigration(
+                        oldCollectionId = colR,
+                        newCollectionId = colP,
+                        rebaseHref = { it?.replace(colR, colP) },
+                        verifiedMembers = verifiedP,
+                    ),
+                    org.aralozkaya.weardo.shared.data.repository.CollectionMigration(
+                        oldCollectionId = colQ,
+                        newCollectionId = colR,
+                        rebaseHref = { it?.replace(colQ, colR) },
+                        verifiedMembers = verifiedR,
+                    ),
+                    org.aralozkaya.weardo.shared.data.repository.CollectionMigration(
+                        oldCollectionId = colS,
+                        newCollectionId = colP,
+                        rebaseHref = { it?.replace(colS, colP) },
+                        verifiedMembers = verifiedP,
+                    ),
+                ),
+            )
+
+            assertThat(repository.getTask("t-p")?.collectionId).isEqualTo(colR)
+            assertThat(repository.getTask("t-q")?.collectionId).isEqualTo(colR)
+            assertThat(repository.getTask("t-r")?.collectionId).isEqualTo(colP)
+            assertThat(repository.getTask("t-s")?.collectionId).isEqualTo(colP)
+            assertThat(repository.getTask("t-p-dup")?.collectionId).isEqualTo(colR)
+            // Colliding dirty task from Q must be restored out of staging back to Q as CONFLICT.
+            val dupQ = repository.getTask("t-q-dup")!!
+            assertThat(dupQ.collectionId).isEqualTo(colQ)
+            assertThat(dupQ.syncState).isEqualTo(SyncState.CONFLICT)
+            assertThat(repository.getPendingOperations().single { it.taskId == "t-q-dup" }.collectionId).isEqualTo(colQ)
+            // Zero rows left in any staging collection.
+            val allTasks = repository.observeTasks(TaskFilter(includeCompleted = true)).first()
+            assertThat(allTasks.none { it.collectionId.startsWith("__weardo_move_stage__") }).isTrue()
+        }
 }

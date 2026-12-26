@@ -142,6 +142,11 @@ interface SettingsRepository {
     }
     suspend fun getPendingCollectionMoves(): List<PendingCollectionMove> = emptyList()
     suspend fun clearPendingCollectionMove(oldUrl: String, newUrl: String) {}
+    suspend fun clearPendingCollectionMoves(moves: List<PendingCollectionMove>) {
+        for (move in moves) {
+            clearPendingCollectionMove(move.oldUrl, move.newUrl)
+        }
+    }
     fun observeAppSettings(): Flow<AppSettings>
     suspend fun getAppSettings(): AppSettings
     suspend fun updateAppSettings(transform: (AppSettings) -> AppSettings)
@@ -284,15 +289,22 @@ class DataStoreSettingsRepository(
                 val current = decodeSyncConfig(previousPrefs, previousCredentials)
                 if (!canApply(current)) return@write null
                 val next = transform(current)
-                val composedExisting = decodePendingCollectionMoves(previousPrefs)
-                    .mapNotNull { existing ->
-                        when {
-                            existing.oldUrl == oldUrl && existing.newUrl == newUrl -> null
-                            existing.newUrl == oldUrl -> if (existing.oldUrl == newUrl) null else existing.copy(newUrl = newUrl)
-                            else -> existing
-                        }
+                val existingMoves = decodePendingCollectionMoves(previousPrefs)
+                val incomingToOld = existingMoves.any { it.newUrl == oldUrl }
+                val hasExistingFromOld = existingMoves.any { it.oldUrl == oldUrl }
+                val shouldAddDirect = oldUrl != newUrl && !(hasExistingFromOld && incomingToOld)
+                val composedExisting = existingMoves.mapNotNull { existing ->
+                    when {
+                        existing.oldUrl == oldUrl && shouldAddDirect -> null
+                        existing.newUrl == oldUrl -> if (existing.oldUrl == newUrl) null else existing.copy(newUrl = newUrl)
+                        else -> existing
                     }
-                val updatedMoves = (composedExisting + PendingCollectionMove(oldUrl = oldUrl, newUrl = newUrl)).distinct()
+                }
+                val updatedMoves = if (shouldAddDirect) {
+                    (composedExisting + PendingCollectionMove(oldUrl = oldUrl, newUrl = newUrl)).distinct()
+                } else {
+                    composedExisting.distinct()
+                }
                 val encodedMoves = json.encodeToString(updatedMoves)
                 commitSyncConfigLocked(
                     previousPrefs = previousPrefs,
@@ -315,13 +327,18 @@ class DataStoreSettingsRepository(
             }
         }
 
-    override suspend fun clearPendingCollectionMove(oldUrl: String, newUrl: String) {
+    override suspend fun clearPendingCollectionMove(oldUrl: String, newUrl: String) =
+        clearPendingCollectionMoves(listOf(PendingCollectionMove(oldUrl, newUrl)))
+
+    override suspend fun clearPendingCollectionMoves(moves: List<PendingCollectionMove>) {
+        if (moves.isEmpty()) return
+        val toRemove = moves.toSet()
         accountWrites.relayMutex.withLock {
             withContext(ioDispatcher) {
                 accountWrites.write {
                     preferencesDataStore.updateDataWithMoveRetry { prefs ->
                         val remaining = decodePendingCollectionMoves(prefs)
-                            .filterNot { it.oldUrl == oldUrl && it.newUrl == newUrl }
+                            .filterNot { it in toRemove }
                         prefs.toMutablePreferences().apply {
                             if (remaining.isEmpty()) {
                                 remove(Keys.pendingCollectionMoves)
