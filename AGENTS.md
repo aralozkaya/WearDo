@@ -6,10 +6,10 @@ These rules apply to all contributors and AI agents working in `c:\Users\Aral\so
 
 ## 1. Toolchain & Gradle Build Rules
 
-- **Windows Build Environment**: Always export `JAVA_HOME` to Android Studio's JBR (`OpenJDK 25.0.4.1`) before invoking Gradle (on `part-1/shared-core`, only shared modules are present; full `:mobile`/`:wear`/`:e2e` tasks apply once Parts 2–3 land):
+- **Windows Build Environment**: Always export `JAVA_HOME` to Android Studio's JBR (`OpenJDK 25.0.4.1`) before invoking Gradle:
   ```powershell
   $env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
-  .\gradlew.bat :shared:model:test :shared:caldav:test :shared:data:testDebugUnitTest :shared:sync:testDebugUnitTest --no-daemon --max-workers=1 "-Dorg.gradle.jvmargs=-Xmx1536m -Dfile.encoding=UTF-8"
+  .\gradlew.bat :shared:model:test :shared:caldav:test :shared:data:testDebugUnitTest :shared:sync:testDebugUnitTest :mobile:feature:testDebugUnitTest :mobile:testDebugUnitTest :mobile:assembleDebug :wear:feature:testDebugUnitTest :wear:testDebugUnitTest :wear:assembleDebug :e2e:core:testDebugUnitTest :e2e:mobile:testDebugUnitTest :e2e:wear:testDebugUnitTest :e2e:crossapp:testDebugUnitTest --no-daemon --max-workers=1 "-Dorg.gradle.jvmargs=-Xmx1536m -Dfile.encoding=UTF-8"
   ```
 - **AGP 9.5.3 Built-in Kotlin**: AGP 9.x includes built-in Kotlin support.
   - **NEVER** apply `org.jetbrains.kotlin.android` or `org.jetbrains.kotlin.kapt`.

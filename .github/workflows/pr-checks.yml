@@ -30,13 +30,14 @@ jobs:
       - name: Run buildSrc versioning tests
         run: ./gradlew -p buildSrc test --no-daemon --stacktrace
 
-      - name: Run shared unit tests
+      - name: Run shared & core E2E unit tests
         run: >
           ./gradlew
           :shared:model:test
           :shared:caldav:test
           :shared:data:testDebugUnitTest
           :shared:sync:testDebugUnitTest
+          :e2e:core:testDebugUnitTest
           --no-daemon --stacktrace
 
       - name: Upload shared test reports
@@ -49,6 +50,8 @@ jobs:
           path: |
             shared/*/build/test-results/**/*.xml
             shared/*/build/reports/tests/**
+            e2e/core/build/test-results/**/*.xml
+            e2e/core/build/reports/tests/**
 
   mobile-check:
     name: Companion Build, Lint & Tests
@@ -83,3 +86,40 @@ jobs:
             WearDoCompanion/*/build/reports/tests/**
             WearDoCompanion/app/build/reports/lint-results-*.html
             WearDoCompanion/app/build/reports/lint-results-*.txt
+
+  wear-check:
+    name: Watch Build, Lint & Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Android & Gradle
+        uses: ./.github/actions/setup-android-gradle
+
+      - name: Build, lint, and test watch app
+        run: >
+          ./gradlew
+          :wear:feature:testDebugUnitTest
+          :wear:testDebugUnitTest
+          :wear:lintDebug
+          :wear:assembleDebug
+          :wear:assembleRelease
+          :e2e:wear:testDebugUnitTest
+          --no-daemon --stacktrace
+
+      - name: Upload watch test & lint reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: watch-reports
+          if-no-files-found: ignore
+          retention-days: 7
+          path: |
+            WearDoWatch/*/build/test-results/**/*.xml
+            WearDoWatch/*/build/reports/tests/**
+            WearDoWatch/app/build/reports/lint-results-*.html
+            WearDoWatch/app/build/reports/lint-results-*.txt
+            e2e/wear/build/test-results/**/*.xml
+            e2e/wear/build/reports/tests/**
