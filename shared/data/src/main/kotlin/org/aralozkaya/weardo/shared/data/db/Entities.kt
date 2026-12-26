@@ -127,6 +127,7 @@ data class PendingMutationEntity(
 data class AppliedCollectionMoveEntity(
     @PrimaryKey val moveId: String,
     val appliedAtEpochMs: Long,
+    @androidx.room.ColumnInfo(defaultValue = "0") val directoriesApplied: Boolean = false,
 )
 
 @Entity(

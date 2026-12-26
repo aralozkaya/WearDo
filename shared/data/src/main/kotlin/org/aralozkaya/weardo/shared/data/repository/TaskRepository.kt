@@ -130,6 +130,8 @@ interface TaskRepository {
         }
     }
     suspend fun getAppliedCollectionMoveIds(moveIds: Collection<String>): Set<String> = emptySet()
+    suspend fun getDirectoryAppliedCollectionMoveIds(moveIds: Collection<String>): Set<String> = emptySet()
+    suspend fun markCollectionMoveDirectoriesApplied(moveIds: Collection<String>) {}
     suspend fun getDeferredCollectionMigration(taskId: String): DeferredCollectionMigration? = null
     suspend fun resolveDeferredCollectionMigration(
         taskId: String,
@@ -1027,6 +1029,20 @@ class RoomTaskRepository(
             val filtered = moveIds.filter { it.isNotBlank() }.distinct()
             if (filtered.isEmpty()) return@withContext emptySet()
             collectionMoveDao.getAppliedMoveIds(filtered).toSet()
+        }
+
+    override suspend fun getDirectoryAppliedCollectionMoveIds(moveIds: Collection<String>): Set<String> =
+        withContext(ioDispatcher) {
+            val filtered = moveIds.filter { it.isNotBlank() }.distinct()
+            if (filtered.isEmpty()) return@withContext emptySet()
+            collectionMoveDao.getDirectoryAppliedMoveIds(filtered).toSet()
+        }
+
+    override suspend fun markCollectionMoveDirectoriesApplied(moveIds: Collection<String>) =
+        withContext(ioDispatcher) {
+            val filtered = moveIds.filter { it.isNotBlank() }.distinct()
+            if (filtered.isEmpty()) return@withContext
+            collectionMoveDao.markDirectoriesApplied(filtered)
         }
 
     override suspend fun getDeferredCollectionMigration(taskId: String): DeferredCollectionMigration? =

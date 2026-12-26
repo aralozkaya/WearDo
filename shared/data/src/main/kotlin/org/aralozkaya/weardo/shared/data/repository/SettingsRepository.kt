@@ -154,7 +154,11 @@ interface SettingsRepository {
     suspend fun updateAppSettings(transform: (AppSettings) -> AppSettings)
     fun observeDirectories(): Flow<List<CalDavDirectory>>
     suspend fun saveDirectories(directories: List<CalDavDirectory>)
-    suspend fun saveDirectoriesFor(config: SyncConfig, directories: List<CalDavDirectory>): Boolean {
+    suspend fun saveDirectoriesFor(
+        config: SyncConfig,
+        directories: List<CalDavDirectory>,
+        appliedMoveIds: Collection<String> = emptyList(),
+    ): Boolean {
         if (getSyncConfig() != config) return false
         saveDirectories(directories)
         return true
@@ -630,17 +634,25 @@ class DataStoreSettingsRepository(
         replaceDirectories(directories, null)
     }
 
-    override suspend fun saveDirectoriesFor(config: SyncConfig, directories: List<CalDavDirectory>): Boolean =
-        replaceDirectories(directories, config)
+    override suspend fun saveDirectoriesFor(
+        config: SyncConfig,
+        directories: List<CalDavDirectory>,
+        appliedMoveIds: Collection<String>,
+    ): Boolean = replaceDirectories(directories, config, appliedMoveIds)
 
-    private suspend fun replaceDirectories(directories: List<CalDavDirectory>, expected: SyncConfig?): Boolean {
+    private suspend fun replaceDirectories(
+        directories: List<CalDavDirectory>,
+        expected: SyncConfig?,
+        appliedMoveIds: Collection<String> = emptyList(),
+    ): Boolean {
         return withContext(ioDispatcher) {
             accountWrites.write {
                 if (expected != null && decodeSyncConfig(
                         preferencesDataStore.data.first(), credentialStore.getCredentials(),
                     ) != expected
                 ) return@write false
-                directoryDao.replaceAll(directories.map { it.toEntity() })
+                val moveIds = appliedMoveIds.filter { it.isNotBlank() }.distinct()
+                directoryDao.replaceAllAndMarkMoves(directories.map { it.toEntity() }, moveIds)
                 preferencesDataStore.updateDataWithMoveRetry { prefs ->
                     prefs.toMutablePreferences().apply {
                         this[Keys.directoriesInvalidationPending] = false

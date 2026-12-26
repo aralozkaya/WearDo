@@ -816,7 +816,15 @@ class DmfsTasksBridgeAndDavx5Test {
             assertThat(taskRepository.getTask(localCreate.id)?.syncState).isEqualTo(SyncState.CONFLICT)
             assertThat(provider.allTaskRows().single()[DmfsTasksContract.Tasks.TITLE]).isEqualTo("Pre-existing task")
 
-            // Explicit Keep Local resolves the CREATE collision by updating the provider row
+            // Keep Local on a conflicted CREATE must NOT overwrite the pre-existing same-UID provider row.
+            val blockedKeep = coordinator.resolveConflictKeepLocal(localCreate.id)
+            assertThat(blockedKeep).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            assertThat(provider.allTaskRows().single()[DmfsTasksContract.Tasks.TITLE]).isEqualTo("Pre-existing task")
+            assertThat(taskRepository.getTask(localCreate.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+
+            // Once the colliding provider row is removed, Keep Local creates the draft cleanly.
+            val existingId = provider.allTaskRows().single()[DmfsTasksContract.Tasks.ID] as Long
+            provider.delete(ContentUris.withAppendedId(DmfsTasksContract.TASKS_URI, existingId), null, null)
             val keepOutcome = coordinator.resolveConflictKeepLocal(localCreate.id)
             assertThat(keepOutcome).isInstanceOf(SyncOutcome.Success::class.java)
             assertThat(provider.allTaskRows().single()[DmfsTasksContract.Tasks.TITLE]).isEqualTo("Attempted create")
@@ -961,8 +969,8 @@ class DmfsTasksBridgeAndDavx5Test {
             )
             taskRepository.markMutationConflict(keepRace.id, "Prior collision", clearStagedCreate = true)
             val racingBridge = object : DmfsTasksBridge by bridge {
-                override suspend fun upsertTaskWithCollection(task: TodoTask): DmfsUpsertResult? {
-                    val result = bridge.upsertTaskWithCollection(task)
+                override suspend fun createTaskWithCollection(task: TodoTask): DmfsUpsertResult? {
+                    val result = bridge.createTaskWithCollection(task)
                     taskRepository.deleteLocalTask(task.id)
                     return result
                 }

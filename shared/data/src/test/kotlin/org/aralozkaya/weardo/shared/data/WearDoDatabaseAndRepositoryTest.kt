@@ -1751,4 +1751,37 @@ class WearDoDatabaseAndRepositoryTest {
             assertThat(repository.getTask("def-src")?.remoteHref).isEqualTo("${newCol}def.ics")
             assertThat(repository.getPendingOperations().single { it.taskId == "def-src" }.collectionId).isEqualTo(newCol)
         }
+
+    @Test
+    fun deferredCollectionMigration_survivesLocalEditAndToggle_andCascadesOnDelete() =
+        runTest(testDispatcher) {
+            val oldCol = "https://cal.example.com/old/"
+            val newCol = "https://cal.example.com/new/"
+            val src = TodoTask(id = "def-edit", uid = "u-def-edit", collectionId = oldCol, summary = "Old", etag = "\"e1\"", remoteHref = "${oldCol}def-edit.ics")
+            val dst = TodoTask(id = "def-edit-dst", uid = "u-def-edit", collectionId = newCol, summary = "New", etag = "\"e2\"", remoteHref = "${newCol}def-edit.ics")
+            repository.applyRemoteSyncResult(oldCol, listOf(src))
+            repository.applyRemoteSyncResult(newCol, listOf(dst))
+            repository.upsertLocalTask(src.copy(summary = "Old dirty"))
+            repository.upsertLocalTask(dst.copy(summary = "New dirty"))
+
+            repository.migrateCollectionUrl(oldCol, newCol, rebaseHref = { it?.replace(oldCol, newCol) })
+            assertThat(repository.getDeferredCollectionMigration("def-edit")).isNotNull()
+
+            // Editing and toggling the existing task must NOT cascade-delete its deferred migration record.
+            val current = repository.getTask("def-edit")!!
+            repository.upsertLocalTask(current.copy(summary = "Old dirty edited again"))
+            assertThat(repository.getDeferredCollectionMigration("def-edit")?.newCollectionId).isEqualTo(newCol)
+
+            repository.toggleComplete("def-edit")
+            val afterToggle = repository.getDeferredCollectionMigration("def-edit")
+            assertThat(afterToggle).isNotNull()
+            assertThat(afterToggle!!.oldCollectionId).isEqualTo(oldCol)
+            assertThat(afterToggle.newCollectionId).isEqualTo(newCol)
+
+            // Actual deletion removes the deferred migration record cleanly.
+            repository.deleteLocalTask("def-edit")
+            repository.markMutationSynced("def-edit", newEtag = null, expectedOperation = MutationOperation.DELETE)
+            assertThat(repository.getTask("def-edit")).isNull()
+            assertThat(repository.getDeferredCollectionMigration("def-edit")).isNull()
+        }
 }

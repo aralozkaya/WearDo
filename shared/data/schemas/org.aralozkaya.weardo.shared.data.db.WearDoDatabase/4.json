@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "database": {
     "version": 4,
-    "identityHash": "b0650d2c992610af16afb9e068ed7a29",
+    "identityHash": "6c6a3600b41bad7e7f77472d06480ad6",
     "entities": [
       {
         "tableName": "tasks",
@@ -434,7 +434,7 @@
       },
       {
         "tableName": "applied_collection_moves",
-        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`moveId` TEXT NOT NULL, `appliedAtEpochMs` INTEGER NOT NULL, PRIMARY KEY(`moveId`))",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`moveId` TEXT NOT NULL, `appliedAtEpochMs` INTEGER NOT NULL, `directoriesApplied` INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(`moveId`))",
         "fields": [
           {
             "fieldPath": "moveId",
@@ -447,6 +447,13 @@
             "columnName": "appliedAtEpochMs",
             "affinity": "INTEGER",
             "notNull": true
+          },
+          {
+            "fieldPath": "directoriesApplied",
+            "columnName": "directoriesApplied",
+            "affinity": "INTEGER",
+            "notNull": true,
+            "defaultValue": "0"
           }
         ],
         "primaryKey": {
@@ -502,7 +509,7 @@
     ],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'b0650d2c992610af16afb9e068ed7a29')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '6c6a3600b41bad7e7f77472d06480ad6')"
     ]
   }
 }

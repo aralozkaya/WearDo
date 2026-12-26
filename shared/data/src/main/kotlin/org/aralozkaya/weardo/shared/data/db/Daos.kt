@@ -5,6 +5,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
+import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 import org.aralozkaya.weardo.shared.model.SyncState
 import java.time.Instant
@@ -56,7 +57,7 @@ interface TaskDao {
     @Query("SELECT * FROM tasks WHERE collectionId = :collectionId")
     suspend fun getAllTasksForCollection(collectionId: String): List<TaskWithReminders>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertTask(task: TaskEntity)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -117,6 +118,20 @@ interface DirectoryDao {
             upsertDirectories(directories)
         }
     }
+
+    @Query("UPDATE applied_collection_moves SET directoriesApplied = 1 WHERE moveId IN (:moveIds)")
+    suspend fun markDirectoriesApplied(moveIds: List<String>)
+
+    @Transaction
+    suspend fun replaceAllAndMarkMoves(
+        directories: List<CalDavDirectoryEntity>,
+        appliedMoveIds: List<String>,
+    ) {
+        replaceAll(directories)
+        if (appliedMoveIds.isNotEmpty()) {
+            markDirectoriesApplied(appliedMoveIds)
+        }
+    }
 }
 
 @Dao
@@ -147,6 +162,12 @@ interface PendingMutationDao {
 interface CollectionMoveDao {
     @Query("SELECT moveId FROM applied_collection_moves WHERE moveId IN (:moveIds)")
     suspend fun getAppliedMoveIds(moveIds: List<String>): List<String>
+
+    @Query("SELECT moveId FROM applied_collection_moves WHERE directoriesApplied = 1 AND moveId IN (:moveIds)")
+    suspend fun getDirectoryAppliedMoveIds(moveIds: List<String>): List<String>
+
+    @Query("UPDATE applied_collection_moves SET directoriesApplied = 1 WHERE moveId IN (:moveIds)")
+    suspend fun markDirectoriesApplied(moveIds: List<String>)
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertAppliedMoves(moves: List<AppliedCollectionMoveEntity>)
