@@ -548,6 +548,7 @@ class DefaultSyncCoordinator(
                                 task.syncState == SyncState.PENDING_CREATE
                             val wasPreviouslyStaged = pendingUpdate?.attemptedCreateHref != null
                             var stagedMutation = pendingUpdate
+                            var effectiveOperation = pendingUpdate?.operation
                             val stagedCollectionId = if (targetCollectionId == "local") {
                                 bridge.resolveTargetCollectionId("local") ?: "local"
                             } else {
@@ -593,29 +594,59 @@ class DefaultSyncCoordinator(
                                         message = "Original DAVx5 task row for ${task.uid} was replaced or removed.",
                                     )
                                 }
-                                val recreated = bridge.createTaskWithCollection(targetTask)
+                                if (pendingUpdate != null &&
+                                    stagedCollectionId.startsWith(ContentResolverDmfsTasksBridge.COLLECTION_PREFIX)
+                                ) {
+                                    if (!taskRepository.stagePendingRecreation(task.id, pendingUpdate.seqId, stagedCollectionId)) {
+                                        return@withSyncAccount syncNowInternal(SyncTrigger.LOCAL_MUTATION)
+                                    }
+                                    stagedMutation = pendingUpdate.copy(
+                                        collectionId = stagedCollectionId,
+                                        operation = MutationOperation.CREATE,
+                                    )
+                                    effectiveOperation = MutationOperation.CREATE
+                                }
+                                val recreated = bridge.createTaskWithCollection(targetTask.copy(remoteHref = null))
                                     ?: return@withSyncAccount SyncOutcome.Failure(
                                         reason = "Target DAVx5 task list is unavailable or disabled.",
                                         retryable = false,
                                     )
                                 if (!recreated.created) {
+                                    val reason = "Original DAVx5 task row for ${task.uid} was replaced or removed."
+                                    taskRepository.markMutationConflict(
+                                        taskId = task.id,
+                                        errorMessage = reason,
+                                        expectedMutation = stagedMutation,
+                                        clearStagedCreate = true,
+                                    )
                                     return@withSyncAccount SyncOutcome.PartialConflict(
                                         conflictCount = 1,
-                                        message = "Original DAVx5 task row for ${task.uid} was replaced or removed.",
+                                        message = reason,
                                     )
                                 }
                                 upsertResult = recreated
                             }
                             val resolvedHref = "${DmfsTasksContract.TASKS_URI}/${upsertResult.rowId}"
                             val cancelledNewInsert = withContext(NonCancellable) {
-                                taskRepository.markMutationSynced(
-                                    taskId = task.id,
-                                    newEtag = targetTask.etag,
-                                    newRemoteHref = resolvedHref,
-                                    newCollectionId = upsertResult.collectionId,
-                                    expectedMutationSeqId = pendingUpdate?.seqId,
-                                    expectedOperation = pendingUpdate?.operation,
-                                )
+                                if (upsertResult.remindersVerified) {
+                                    taskRepository.markMutationSynced(
+                                        taskId = task.id,
+                                        newEtag = targetTask.etag,
+                                        newRemoteHref = resolvedHref,
+                                        newCollectionId = upsertResult.collectionId,
+                                        expectedMutationSeqId = pendingUpdate?.seqId,
+                                        expectedOperation = effectiveOperation,
+                                    )
+                                } else {
+                                    val reason = upsertResult.reminderVerificationError
+                                        ?: "DAVx5 did not store the absolute reminders."
+                                    taskRepository.recordCommittedProviderWriteForRetry(
+                                        taskId = task.id,
+                                        collectionId = upsertResult.collectionId,
+                                        remoteHref = resolvedHref,
+                                        errorMessage = reason,
+                                    )
+                                }
                                 if (!upsertResult.created) {
                                     false
                                 } else {
@@ -660,6 +691,11 @@ class DefaultSyncCoordinator(
                                         return@withSyncAccount SyncOutcome.Failure(reason = reason, retryable = true)
                                     }
                                 }
+                            }
+                            if (!upsertResult.remindersVerified && !cancelledNewInsert) {
+                                val reason = upsertResult.reminderVerificationError
+                                    ?: "DAVx5 did not store the absolute reminders."
+                                return@withSyncAccount SyncOutcome.Failure(reason = reason, retryable = true)
                             }
                             when (val nextOutcome = syncNowInternal(SyncTrigger.LOCAL_MUTATION)) {
                                 is SyncOutcome.Success -> nextOutcome.copy(pushedMutations = nextOutcome.pushedMutations + 1)
@@ -1864,14 +1900,25 @@ class DefaultSyncCoordinator(
                                 continue
                             }
                             val cancelledCreate = withContext(NonCancellable) {
-                                taskRepository.markMutationSynced(
-                                    taskId = mutation.taskId,
-                                    newEtag = effectivePayload.etag,
-                                    newRemoteHref = resolvedHref,
-                                    newCollectionId = resolvedCollectionId,
-                                    expectedMutationSeqId = mutation.seqId,
-                                    expectedOperation = mutation.operation,
-                                )
+                                if (upsertResult.remindersVerified) {
+                                    taskRepository.markMutationSynced(
+                                        taskId = mutation.taskId,
+                                        newEtag = effectivePayload.etag,
+                                        newRemoteHref = resolvedHref,
+                                        newCollectionId = resolvedCollectionId,
+                                        expectedMutationSeqId = mutation.seqId,
+                                        expectedOperation = mutation.operation,
+                                    )
+                                } else {
+                                    val reason = upsertResult.reminderVerificationError
+                                        ?: "DAVx5 did not store the absolute reminders."
+                                    taskRepository.recordCommittedProviderWriteForRetry(
+                                        taskId = mutation.taskId,
+                                        collectionId = resolvedCollectionId,
+                                        remoteHref = resolvedHref,
+                                        errorMessage = reason,
+                                    )
+                                }
                                 val remaining = taskRepository.getTask(mutation.taskId)
                                 if (remaining == null) {
                                     unresolvedPushedUids.remove(mutation.taskId)
@@ -1934,6 +1981,11 @@ class DefaultSyncCoordinator(
                                         retryable = true,
                                     )
                                 }
+                            }
+                            if (!upsertResult.remindersVerified && !cancelledCreate) {
+                                val reason = upsertResult.reminderVerificationError
+                                    ?: "DAVx5 did not store the absolute reminders."
+                                return SyncOutcome.Failure(reason = reason, retryable = true)
                             }
                             pushedCount++
                         } else {

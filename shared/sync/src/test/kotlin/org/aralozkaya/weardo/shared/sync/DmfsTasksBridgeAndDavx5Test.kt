@@ -1491,6 +1491,162 @@ class DmfsTasksBridgeAndDavx5Test {
             assertThat(oversizedMut.lastError).isNotEmpty()
         }
 
+    @Test
+    fun dmfsTasksBridge_defaultCreateAndUpdate_refuseImplicitUpsertFallback() = runTest(testDispatcher) {
+        var upsertCalled = false
+        val minimalBridge = object : DmfsTasksBridge {
+            override suspend fun checkAvailability(): DmfsAvailability = DmfsAvailability.Available
+            override suspend fun fetchAllTasks(): DmfsFetchResult = DmfsFetchResult(emptyList(), emptyMap())
+            override suspend fun upsertTask(task: TodoTask): String? {
+                upsertCalled = true
+                return "1"
+            }
+            override suspend fun deleteTask(taskUid: String, collectionId: String): Boolean = true
+        }
+        val task = TodoTask(id = "d-1", uid = "u-d-1", collectionId = "dmfs:1", summary = "Test")
+
+        val createErr = runCatching { minimalBridge.createTaskWithCollection(task) }.exceptionOrNull()
+        assertThat(createErr).isInstanceOf(UnsupportedOperationException::class.java)
+
+        val updateErr = runCatching { minimalBridge.updateTaskWithCollection(task, "${DmfsTasksContract.TASKS_URI}/1") }.exceptionOrNull()
+        assertThat(updateErr).isInstanceOf(UnsupportedOperationException::class.java)
+        assertThat(upsertCalled).isFalse()
+    }
+
+    @Test
+    fun davx5_postWriteAlarmVerificationFailure_recordsCommittedRowAndRepairsOnRetryWithoutCreateConflict() =
+        runTest(testDispatcher) {
+            val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+                .create(DmfsTasksContract.AUTHORITY).get()
+            val listId = provider.insertTaskList("StrictAlarms")
+            val collection = ContentResolverDmfsTasksBridge.collectionIdForList(listId)
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+            val trigger = Instant.parse("2028-01-01T09:00:00Z")
+            val task = taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "alarm-verify-1",
+                    uid = "u-alarm-verify-1",
+                    collectionId = collection,
+                    summary = "With absolute alarm",
+                    reminders = listOf(
+                        TaskReminder(
+                            id = "abs-1",
+                            offsetMinutes = 0,
+                            relation = ReminderRelation.START,
+                            action = ReminderAction.DISPLAY,
+                            triggerAt = trigger,
+                        ),
+                    ),
+                ),
+            )
+
+            // Sync #1: provider commits the task row, but post-write alarm verification fails.
+            var failVerificationOnce = true
+            val verifyingBridge = object : DmfsTasksBridge by bridge {
+                override suspend fun createTaskWithCollection(task: TodoTask): DmfsUpsertResult? {
+                    val actual = bridge.createTaskWithCollection(task) ?: return null
+                    if (failVerificationOnce) {
+                        failVerificationOnce = false
+                        return actual.copy(
+                            remindersVerified = false,
+                            reminderVerificationError = "DAVx5 did not store the absolute reminders.",
+                        )
+                    }
+                    return actual
+                }
+            }
+            val firstCoordinator = DefaultSyncCoordinator(
+                taskRepository = taskRepository,
+                settingsRepository = settingsRepository,
+                calDavClient = CalDavClient(ioDispatcher = testDispatcher),
+                dmfsTasksBridge = verifyingBridge,
+                ioDispatcher = testDispatcher,
+            )
+
+            val firstOutcome = firstCoordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+            assertThat(firstOutcome).isInstanceOf(SyncOutcome.Failure::class.java)
+            assertThat((firstOutcome as SyncOutcome.Failure).retryable).isTrue()
+            val rowAfterFirst = provider.allTaskRows().single()
+            val committedRowId = rowAfterFirst[DmfsTasksContract.Tasks.ID] as Long
+            val committedHref = "${DmfsTasksContract.TASKS_URI}/$committedRowId"
+
+            val afterFirst = taskRepository.getTask(task.id)!!
+            assertThat(afterFirst.syncState).isEqualTo(SyncState.PENDING_UPDATE)
+            assertThat(afterFirst.remoteHref).isEqualTo(committedHref)
+            val mutAfterFirst = taskRepository.getPendingOperations().single { it.taskId == task.id }
+            assertThat(mutAfterFirst.operation).isEqualTo(MutationOperation.UPDATE)
+            assertThat(mutAfterFirst.remoteHref).isEqualTo(committedHref)
+
+            // Sync #2: retries as an UPDATE against the committed rowId (no duplicate, no CREATE conflict!).
+            val secondOutcome = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+            assertThat(secondOutcome).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(provider.allTaskRows()).hasSize(1)
+            assertThat(provider.allTaskRows().single()[DmfsTasksContract.Tasks.ID]).isEqualTo(committedRowId)
+            assertThat(provider.allAlarmRows()).hasSize(1)
+            assertThat(taskRepository.getTask(task.id)?.syncState).isEqualTo(SyncState.SYNCED)
+            assertThat(taskRepository.getPendingOperations()).isEmpty()
+        }
+
+    @Test
+    fun davx5_keepLocalUpdateRecreationInterruptedBeforeAck_preservesActionableDeleteConflictInsteadOfRetiringAsReplaced() =
+        runTest(testDispatcher) {
+            val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+                .create(DmfsTasksContract.AUTHORITY).get()
+            val listId = provider.insertTaskList("Tasks")
+            val collection = ContentResolverDmfsTasksBridge.collectionIdForList(listId)
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+
+            val task = taskRepository.upsertLocalTask(
+                TodoTask(id = "rec-int-1", uid = "u-rec-int-1", collectionId = collection, summary = "Row A"),
+            )
+            assertThat(coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)).isInstanceOf(SyncOutcome.Success::class.java)
+            val rowAId = provider.allTaskRows().single()[DmfsTasksContract.Tasks.ID] as Long
+
+            // Delete row A from provider and edit locally -> normal sync marks CONFLICT.
+            provider.delete(ContentUris.withAppendedId(DmfsTasksContract.TASKS_URI, rowAId), null, null)
+            taskRepository.upsertLocalTask(taskRepository.getTask(task.id)!!.copy(summary = "Recreated Row B"))
+            assertThat(coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            assertThat(taskRepository.getTask(task.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+
+            // Keep Local inserts row B then crashes BEFORE Room can acknowledge row B's HREF.
+            val crashAfterInsertBridge = object : DmfsTasksBridge by bridge {
+                override suspend fun createTaskWithCollection(task: TodoTask): DmfsUpsertResult? {
+                    val inserted = bridge.createTaskWithCollection(task)
+                    checkNotNull(inserted)
+                    throw RuntimeException("Simulated crash after inserting row B")
+                }
+            }
+            val crashingCoordinator = DefaultSyncCoordinator(
+                taskRepository = taskRepository,
+                settingsRepository = settingsRepository,
+                calDavClient = CalDavClient(ioDispatcher = testDispatcher),
+                dmfsTasksBridge = crashAfterInsertBridge,
+                ioDispatcher = testDispatcher,
+            )
+            val crashOutcome = crashingCoordinator.resolveConflictKeepLocal(task.id)
+            assertThat(crashOutcome).isInstanceOf(SyncOutcome.Failure::class.java)
+            val rowBRow = provider.allTaskRows().single()
+            assertThat(rowBRow[DmfsTasksContract.Tasks.TITLE]).isEqualTo("Recreated Row B")
+            val stagedMut = taskRepository.getPendingOperations().single { it.taskId == task.id }
+            assertThat(stagedMut.operation).isEqualTo(MutationOperation.CREATE)
+            assertThat(stagedMut.remoteHref).isNull()
+            assertThat(stagedMut.attemptedCreateHref).isEqualTo("")
+
+            // Deleting the local task must NOT retire as REPLACED against row A or resurrect row B.
+            taskRepository.deleteLocalTask(task.id)
+            val deleteOutcome = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+            assertThat(deleteOutcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            assertThat(provider.allTaskRows()).hasSize(1)
+            assertThat(taskRepository.getTask(task.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+
+            // Confirming Keep Local on the delete conflict deletes row B cleanly.
+            val confirmed = coordinator.resolveConflictKeepLocal(task.id)
+            assertThat(confirmed).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(provider.allTaskRows()).isEmpty()
+            assertThat(taskRepository.getTask(task.id)).isNull()
+            assertThat(taskRepository.getPendingOperations()).isEmpty()
+        }
+
     class TestDmfsProvider : ContentProvider() {
         var denyRead = false
         var rejectAlarmsQuery = false

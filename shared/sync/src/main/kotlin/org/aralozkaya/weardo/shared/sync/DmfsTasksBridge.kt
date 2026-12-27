@@ -130,6 +130,8 @@ data class DmfsUpsertResult(
     val collectionId: String,
     val created: Boolean = true,
     val replaced: Boolean = false,
+    val remindersVerified: Boolean = true,
+    val reminderVerificationError: String? = null,
 )
 
 enum class DmfsDeleteResult {
@@ -153,12 +155,19 @@ interface DmfsTasksBridge {
             ?: return DmfsUpsertResult(rowId = rowId, collectionId = task.collectionId)
         return DmfsUpsertResult(rowId = rowId, collectionId = targetCollectionId)
     }
-    suspend fun createTaskWithCollection(task: TodoTask): DmfsUpsertResult? =
-        upsertTaskWithCollection(task)
+    suspend fun createTaskWithCollection(task: TodoTask): DmfsUpsertResult? {
+        throw UnsupportedOperationException(
+            "DmfsTasksBridge adapter must explicitly implement createTaskWithCollection.",
+        )
+    }
     suspend fun updateTaskWithCollection(
         task: TodoTask,
         expectedRemoteHref: String? = task.remoteHref,
-    ): DmfsUpsertResult? = upsertTaskWithCollection(task)
+    ): DmfsUpsertResult? {
+        throw UnsupportedOperationException(
+            "DmfsTasksBridge adapter must explicitly implement updateTaskWithCollection.",
+        )
+    }
     suspend fun deleteTask(taskUid: String, collectionId: String): Boolean
     // UID-only adapters cannot safely act on a delete bound to a specific provider row.
     suspend fun deleteTaskResult(taskUid: String, collectionId: String, expectedRemoteHref: String? = null): DmfsDeleteResult {
@@ -375,15 +384,34 @@ class ContentResolverDmfsTasksBridge(
             )
         }
         if (absoluteTimes.isNotEmpty()) {
-            val stored = mutableListOf<Long>()
-            queryAlarms().use { cursor ->
-                while (cursor.moveToNext()) {
-                    if (cursor.getLongOrNull(DmfsTasksContract.Alarms.TASK_ID) == rowId) {
-                        cursor.getLongOrNull(DmfsTasksContract.Alarms.ALARM_TIME)?.let(stored::add)
+            val verificationError = try {
+                val stored = mutableListOf<Long>()
+                queryAlarms().use { cursor ->
+                    while (cursor.moveToNext()) {
+                        if (cursor.getLongOrNull(DmfsTasksContract.Alarms.TASK_ID) == rowId) {
+                            cursor.getLongOrNull(DmfsTasksContract.Alarms.ALARM_TIME)?.let(stored::add)
+                        }
                     }
                 }
+                if (absoluteTimes.all { stored.remove(it) }) {
+                    null
+                } else {
+                    "DAVx5 did not store the absolute reminders."
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (ex: Exception) {
+                ex.message?.takeIf { it.isNotBlank() } ?: "Could not verify DAVx5 absolute reminders."
             }
-            check(absoluteTimes.all { stored.remove(it) }) { "DAVx5 did not store the absolute reminders." }
+            if (verificationError != null) {
+                return@withContext DmfsUpsertResult(
+                    rowId = rowId.toString(),
+                    collectionId = resolvedCollectionId,
+                    created = inserted,
+                    remindersVerified = false,
+                    reminderVerificationError = verificationError,
+                )
+            }
         }
         DmfsUpsertResult(rowId = rowId.toString(), collectionId = resolvedCollectionId, created = inserted)
     }
