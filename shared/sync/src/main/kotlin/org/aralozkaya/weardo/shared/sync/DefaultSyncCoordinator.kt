@@ -561,7 +561,7 @@ class DefaultSyncCoordinator(
                                 if (!taskRepository.stagePendingCreate(task.id, pendingUpdate.seqId, stagedCollectionId, attemptedHref = "")) {
                                     return@withSyncAccount syncNowInternal(SyncTrigger.LOCAL_MUTATION)
                                 }
-                                stagedMutation = pendingUpdate.copy(collectionId = stagedCollectionId)
+                                stagedMutation = pendingUpdate.copy(collectionId = stagedCollectionId, attemptedCreateHref = "")
                             }
                             val targetTask = task.copy(collectionId = stagedCollectionId)
                             var upsertResult = (if (isCreateConflict) {
@@ -608,6 +608,8 @@ class DefaultSyncCoordinator(
                                     stagedMutation = pendingUpdate.copy(
                                         collectionId = stagedCollectionId,
                                         operation = MutationOperation.CREATE,
+                                        remoteHref = null,
+                                        attemptedCreateHref = "",
                                     )
                                     effectiveOperation = MutationOperation.CREATE
                                 }
@@ -714,6 +716,12 @@ class DefaultSyncCoordinator(
                         }
                     } catch (ex: DmfsBatchTooLargeException) {
                         SyncOutcome.Failure(checkNotNull(ex.message), retryable = false)
+                    } catch (ex: DmfsAlarmPreflightException) {
+                        SyncOutcome.Failure(
+                            reason = ex.message?.takeIf { it.isNotBlank() }
+                                ?: "Could not read DAVx5 alarms before writing task.",
+                            retryable = ex.retryable,
+                        )
                     } catch (_: SecurityException) {
                         SyncOutcome.Failure(
                             reason = "Permission denied writing to org.dmfs.tasks provider.",
@@ -1770,6 +1778,7 @@ class DefaultSyncCoordinator(
         // A task the provider cannot accept atomically stays queued without withholding unrelated work.
         var blockedFailure: SyncOutcome.Failure? = null
         val blockedTaskIds = mutableSetOf<String>()
+        val unverifiedReminderTaskRefs = mutableSetOf<WearTaskRef>()
         val pending = taskRepository.getPendingOperations()
         for (mutation in pending) {
             if (mutation.taskId in blockedTaskIds) continue
@@ -1995,6 +2004,9 @@ class DefaultSyncCoordinator(
                             if (!upsertResult.remindersVerified && !cancelledCreate) {
                                 val reason = upsertResult.reminderVerificationError
                                     ?: "DAVx5 did not store the absolute reminders."
+                                unverifiedReminderTaskRefs += WearTaskRef.of(
+                                    effectivePayload.copy(collectionId = resolvedCollectionId),
+                                )
                                 blockedTaskIds += mutation.taskId
                                 blockedFailure = blockedFailure ?: SyncOutcome.Failure(reason = reason, retryable = true)
                                 continue
@@ -2081,6 +2093,16 @@ class DefaultSyncCoordinator(
                 taskRepository.markMutationRetry(mutation.seqId, reason)
                 blockedTaskIds += mutation.taskId
                 blockedFailure = blockedFailure ?: SyncOutcome.Failure(reason, retryable = false)
+            } catch (ex: DmfsAlarmPreflightException) {
+                val reason = ex.message?.takeIf { it.isNotBlank() }
+                    ?: "Could not read DAVx5 alarms before writing task."
+                taskRepository.markMutationRetry(mutation.seqId, reason)
+                if (mutation.collectionId.startsWith(ContentResolverDmfsTasksBridge.COLLECTION_PREFIX)) {
+                    val recId = (mutation.payload ?: currentTask)?.recurrenceId.orEmpty()
+                    unverifiedReminderTaskRefs += WearTaskRef(mutation.collectionId, mutation.taskUid, recId)
+                }
+                blockedTaskIds += mutation.taskId
+                blockedFailure = blockedFailure ?: SyncOutcome.Failure(reason = reason, retryable = ex.retryable)
             } catch (_: SecurityException) {
                 return SyncOutcome.Failure(
                     reason = "Permission denied writing to org.dmfs.tasks provider.",
@@ -2153,7 +2175,7 @@ class DefaultSyncCoordinator(
             )
         }
 
-        bestEffortRelaySnapshotAndConfig(config, fetched, requestId)
+        bestEffortRelaySnapshotAndConfig(config, fetched, requestId, unverifiedReminderTaskRefs)
 
         blockedFailure?.let { return it }
         if (conflictCount > 0) {
@@ -2774,6 +2796,7 @@ class DefaultSyncCoordinator(
         config: SyncConfig,
         fetched: DmfsFetchResult?,
         requestId: String? = null,
+        extraUnverifiedReminders: Set<WearTaskRef> = emptySet(),
     ) {
         // Publish provider evidence only. Cached recovery reminders travel as explicit unverified markers.
         val providerTasks = fetched?.providerTasks
@@ -2796,6 +2819,9 @@ class DefaultSyncCoordinator(
                 val unverified = mutableSetOf<WearTaskRef>()
                 if (fetched != null) {
                     val raw = tasks.associateBy(WearTaskRef::of)
+                    for (ref in extraUnverifiedReminders) {
+                        if (ref in raw) unverified += ref
+                    }
                     for (local in fetched.tasksByCollectionId.values.flatten()) {
                         val ref = WearTaskRef.of(local)
                         if (!ReminderTriggerCalculator.isTaskEligibleForReminders(local) ||

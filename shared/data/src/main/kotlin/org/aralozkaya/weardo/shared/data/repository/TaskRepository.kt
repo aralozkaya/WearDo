@@ -903,12 +903,16 @@ class RoomTaskRepository(
                     outboxDao.setLastErrorForTask(taskId, errorMessage)
                     return@withTransaction false
                 }
-                if (expectedMutation != null && currentMutations.none {
-                        it.seqId == expectedMutation.seqId &&
-                            it.operation == expectedMutation.operation &&
-                            it.collectionId == expectedMutation.collectionId
-                    }
-                ) {
+                fun PendingMutationEntity.matchesRejectedCreateAttempt(expected: PendingMutation): Boolean =
+                    operation == expected.operation &&
+                        collectionId == expected.collectionId && (
+                        seqId == expected.seqId || (
+                            expected.operation == MutationOperation.CREATE &&
+                                expected.attemptedCreateHref != null &&
+                                attemptedCreateHref == expected.attemptedCreateHref
+                            )
+                        )
+                if (expectedMutation != null && currentMutations.none { it.matchesRejectedCreateAttempt(expectedMutation) }) {
                     return@withTransaction false
                 }
                 taskDao.updateSyncMetadata(
@@ -921,10 +925,7 @@ class RoomTaskRepository(
                 if (!wasPreviouslyStaged) {
                     for (mut in currentMutations) {
                         val matches = mut.operation == MutationOperation.CREATE && (
-                            expectedMutation == null || (
-                                mut.seqId == expectedMutation.seqId &&
-                                    mut.collectionId == expectedMutation.collectionId
-                                )
+                            expectedMutation == null || mut.matchesRejectedCreateAttempt(expectedMutation)
                             )
                         if (matches) {
                             outboxDao.upsert(mut.copy(attemptedCreateHref = null, lastError = errorMessage))

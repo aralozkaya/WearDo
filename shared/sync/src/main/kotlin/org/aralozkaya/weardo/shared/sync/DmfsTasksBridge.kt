@@ -182,6 +182,12 @@ class DmfsBatchTooLargeException : IllegalArgumentException(
     "This task has too many categories or reminders for the task provider. Reduce them and sync again.",
 )
 
+class DmfsAlarmPreflightException(
+    message: String,
+    cause: Throwable? = null,
+    val retryable: Boolean = cause !is SecurityException,
+) : IllegalStateException(message, cause)
+
 class ContentResolverDmfsTasksBridge(
     context: Context,
     private val ioDispatcher: CoroutineDispatcher,
@@ -351,7 +357,19 @@ class ContentResolverDmfsTasksBridge(
         } else emptyList()
         if (absoluteTimes.isNotEmpty()) {
             // Do not commit an unreadable absolute reminder or replace existing provider rows.
-            queryAlarms().use { it.count }
+            try {
+                queryAlarms().use { it.count }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (ex: Exception) {
+                val reason = ex.message?.takeIf { it.isNotBlank() }
+                    ?: "Could not read DAVx5 alarms before writing task."
+                throw DmfsAlarmPreflightException(
+                    message = reason,
+                    cause = ex,
+                    retryable = ex !is SecurityException,
+                )
+            }
         }
         val targetListId = resolveTargetListId(task.collectionId) ?: return@withContext null
         val resolvedCollectionId = collectionIdForList(targetListId)

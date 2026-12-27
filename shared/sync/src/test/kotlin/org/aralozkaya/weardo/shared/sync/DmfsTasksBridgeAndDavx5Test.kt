@@ -29,6 +29,7 @@ import org.aralozkaya.weardo.shared.data.repository.RoomTaskRepository
 import org.aralozkaya.weardo.shared.data.db.MutationOperation
 import org.aralozkaya.weardo.shared.model.ReminderAction
 import org.aralozkaya.weardo.shared.model.ReminderRelation
+import org.aralozkaya.weardo.shared.model.SyncConfig
 import org.aralozkaya.weardo.shared.model.SyncMode
 import org.aralozkaya.weardo.shared.model.SyncState
 import org.aralozkaya.weardo.shared.model.TaskFilter
@@ -1654,7 +1655,9 @@ class DmfsTasksBridgeAndDavx5Test {
                 .create(DmfsTasksContract.AUTHORITY).get()
             val listId = provider.insertTaskList("Tasks")
             val collection = ContentResolverDmfsTasksBridge.collectionIdForList(listId)
-            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+            settingsRepository.updateSyncConfig {
+                it.copy(mode = SyncMode.DAVX5_PROVIDER, relayFallbackEnabled = true)
+            }
             val trigger = Instant.parse("2028-02-01T10:00:00Z")
 
             val task1 = taskRepository.upsertLocalTask(
@@ -1688,12 +1691,34 @@ class DmfsTasksBridgeAndDavx5Test {
             )
             assertThat(remoteId).isGreaterThan(0L)
 
+            val publishedSnapshots = mutableListOf<WearTasksSnapshotPayload>()
+            val recordingRelay = object : WearDataLayerClient {
+                override suspend fun isWatchAppInstalled(): Boolean = true
+                override suspend fun getConnectedNodes(): List<WearNodeInfo> = emptyList()
+                override suspend fun pushSyncConfig(config: SyncConfig): Boolean = true
+                override suspend fun readLatestSyncConfig(): SyncConfig? = null
+                override suspend fun publishTasksSnapshot(snapshot: WearTasksSnapshotPayload): Boolean {
+                    publishedSnapshots += snapshot
+                    return true
+                }
+                override suspend fun readLatestTasksSnapshot(nodeId: String): WearTasksSnapshotPayload? = null
+                override suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int = 0
+                override suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int = 0
+            }
+
             var failOnce = true
             val verifyingBridge = object : DmfsTasksBridge by bridge {
                 override suspend fun createTaskWithCollection(task: TodoTask): DmfsUpsertResult? {
                     val actual = bridge.createTaskWithCollection(task) ?: return null
                     if (task.uid == task1.uid && failOnce) {
                         failOnce = false
+                        // Remove the alarm row so the subsequent provider read genuinely sees empty alarms
+                        // while alarmsReadable remains true.
+                        provider.delete(
+                            DmfsTasksContract.ALARMS_URI,
+                            "${DmfsTasksContract.Alarms.TASK_ID} = ?",
+                            arrayOf(actual.rowId),
+                        )
                         return actual.copy(
                             remindersVerified = false,
                             reminderVerificationError = "DAVx5 did not store the absolute reminders.",
@@ -1707,6 +1732,7 @@ class DmfsTasksBridgeAndDavx5Test {
                 settingsRepository = settingsRepository,
                 calDavClient = CalDavClient(ioDispatcher = testDispatcher),
                 dmfsTasksBridge = verifyingBridge,
+                wearDataLayerClient = recordingRelay,
                 ioDispatcher = testDispatcher,
             )
 
@@ -1725,11 +1751,180 @@ class DmfsTasksBridgeAndDavx5Test {
             val allLocal = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
             assertThat(allLocal.any { it.uid == "u-remote-pull-1" }).isTrue()
 
+            // Published relay snapshot marks task1 as unverified while keeping raw provider reminders.
+            assertThat(publishedSnapshots).hasSize(1)
+            val snapshot = publishedSnapshots.single()
+            assertThat(snapshot.alarmsReadable).isTrue()
+            val publishedTask1 = snapshot.tasks.single { it.uid == task1.uid }
+            assertThat(publishedTask1.reminders).isEmpty()
+            assertThat(snapshot.absoluteRemindersUnverified).contains(WearTaskRef.of(task1))
+            assertThat(snapshot.absoluteRemindersUnverified).doesNotContain(WearTaskRef.of(task2))
+
             // Second sync retries task 1 cleanly and succeeds.
             val secondOutcome = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
             assertThat(secondOutcome).isInstanceOf(SyncOutcome.Success::class.java)
             assertThat(taskRepository.getTask(task1.id)?.syncState).isEqualTo(SyncState.SYNCED)
             assertThat(taskRepository.getPendingOperations()).isEmpty()
+        }
+
+    @Test
+    fun davx5_alarmPreflightFailure_isolatesAffectedTaskAndContinuesUnrelatedWorkAndRelay() =
+        runTest(testDispatcher) {
+            val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+                .create(DmfsTasksContract.AUTHORITY).get()
+            val listId = provider.insertTaskList("Tasks")
+            val collection = ContentResolverDmfsTasksBridge.collectionIdForList(listId)
+            settingsRepository.updateSyncConfig {
+                it.copy(mode = SyncMode.DAVX5_PROVIDER, relayFallbackEnabled = true)
+            }
+            provider.rejectAlarmsQuery = true
+
+            val trigger = Instant.parse("2028-04-01T12:00:00Z")
+            val taskWithAbs = taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "preflight-1",
+                    uid = "u-preflight-1",
+                    collectionId = collection,
+                    summary = "Needs alarm preflight",
+                    reminders = listOf(
+                        TaskReminder(
+                            id = "abs-pf-1",
+                            offsetMinutes = 0,
+                            relation = ReminderRelation.START,
+                            action = ReminderAction.DISPLAY,
+                            triggerAt = trigger,
+                        ),
+                    ),
+                ),
+            )
+            val plainTask = taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "preflight-2",
+                    uid = "u-preflight-2",
+                    collectionId = collection,
+                    summary = "Plain task",
+                ),
+            )
+            provider.insertRawTask(
+                ContentValues().apply {
+                    put(DmfsTasksContract.Tasks.LIST_ID, listId)
+                    put(DmfsTasksContract.Tasks.UID, "u-preflight-remote")
+                    put(DmfsTasksContract.Tasks.SYNC_ID, "u-preflight-remote")
+                    put(DmfsTasksContract.Tasks.TITLE, "Existing remote")
+                    put(DmfsTasksContract.Tasks.STATUS, DmfsTasksContract.STATUS_NEEDS_ACTION)
+                },
+            )
+
+            val publishedSnapshots = mutableListOf<WearTasksSnapshotPayload>()
+            val recordingRelay = object : WearDataLayerClient {
+                override suspend fun isWatchAppInstalled(): Boolean = true
+                override suspend fun getConnectedNodes(): List<WearNodeInfo> = emptyList()
+                override suspend fun pushSyncConfig(config: SyncConfig): Boolean = true
+                override suspend fun readLatestSyncConfig(): SyncConfig? = null
+                override suspend fun publishTasksSnapshot(snapshot: WearTasksSnapshotPayload): Boolean {
+                    publishedSnapshots += snapshot
+                    return true
+                }
+                override suspend fun readLatestTasksSnapshot(nodeId: String): WearTasksSnapshotPayload? = null
+                override suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int = 0
+                override suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int = 0
+            }
+            val isolatedCoordinator = DefaultSyncCoordinator(
+                taskRepository = taskRepository,
+                settingsRepository = settingsRepository,
+                calDavClient = CalDavClient(ioDispatcher = testDispatcher),
+                dmfsTasksBridge = bridge,
+                wearDataLayerClient = recordingRelay,
+                ioDispatcher = testDispatcher,
+            )
+
+            val outcome = isolatedCoordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+            assertThat(outcome).isInstanceOf(SyncOutcome.Failure::class.java)
+            assertThat((outcome as SyncOutcome.Failure).retryable).isTrue()
+
+            // Affected task was never written and remains pending with retryCount incremented.
+            assertThat(provider.allTaskRows().any { it[DmfsTasksContract.Tasks.UID] == taskWithAbs.uid }).isFalse()
+            val blockedMut = taskRepository.getPendingOperations().single { it.taskId == taskWithAbs.id }
+            assertThat(blockedMut.retryCount).isGreaterThan(0)
+            assertThat(blockedMut.lastError).isNotEmpty()
+
+            // Unrelated plain task was written and synced, remote task was pulled, and relay snapshot published.
+            assertThat(provider.allTaskRows().any { it[DmfsTasksContract.Tasks.UID] == plainTask.uid }).isTrue()
+            assertThat(taskRepository.getTask(plainTask.id)?.syncState).isEqualTo(SyncState.SYNCED)
+            val allLocal = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+            assertThat(allLocal.any { it.uid == "u-preflight-remote" }).isTrue()
+            assertThat(publishedSnapshots).hasSize(1)
+            assertThat(publishedSnapshots.single().alarmsReadable).isFalse()
+        }
+
+    @Test
+    fun davx5_keepLocalRejectedCreateReplacedByNewerEdit_recordsConflictAndLastError() =
+        runTest(testDispatcher) {
+            val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+                .create(DmfsTasksContract.AUTHORITY).get()
+            val listId = provider.insertTaskList("Tasks")
+            val collection = ContentResolverDmfsTasksBridge.collectionIdForList(listId)
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+
+            val uid = "u-replaced-create-1"
+            provider.insertRawTask(
+                ContentValues().apply {
+                    put(DmfsTasksContract.Tasks.LIST_ID, listId)
+                    put(DmfsTasksContract.Tasks.UID, uid)
+                    put(DmfsTasksContract.Tasks.SYNC_ID, uid)
+                    put(DmfsTasksContract.Tasks.TITLE, "Existing provider task")
+                    put(DmfsTasksContract.Tasks.STATUS, DmfsTasksContract.STATUS_NEEDS_ACTION)
+                },
+            )
+
+            val task = taskRepository.upsertLocalTask(
+                TodoTask(id = "rep-create-1", uid = uid, collectionId = collection, summary = "Local draft v1"),
+            )
+            assertThat(coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            assertThat(taskRepository.getTask(task.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+
+            val editingBridge = object : DmfsTasksBridge by bridge {
+                override suspend fun createTaskWithCollection(task: TodoTask): DmfsUpsertResult? {
+                    // User edits task while create is in flight, replacing the staged CREATE with a new seqId.
+                    taskRepository.upsertLocalTask(task.copy(summary = "Local draft v2"))
+                    return DmfsUpsertResult(
+                        rowId = "99",
+                        collectionId = collection,
+                        created = false,
+                    )
+                }
+            }
+            val editingCoordinator = DefaultSyncCoordinator(
+                taskRepository = taskRepository,
+                settingsRepository = settingsRepository,
+                calDavClient = CalDavClient(ioDispatcher = testDispatcher),
+                dmfsTasksBridge = editingBridge,
+                ioDispatcher = testDispatcher,
+            )
+
+            val outcome = editingCoordinator.resolveConflictKeepLocal(task.id)
+            assertThat(outcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            assertThat(taskRepository.getTask(task.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+            val replacedMut = taskRepository.getPendingOperations().single { it.taskId == task.id }
+            assertThat(replacedMut.operation).isEqualTo(MutationOperation.CREATE)
+            assertThat(replacedMut.lastError).isNotEmpty()
+            assertThat(replacedMut.attemptedCreateHref).isNull()
+
+            // Stale-mutation guard still ignores an unrelated replacement mutation in a different collection.
+            val otherTask = taskRepository.upsertLocalTask(
+                TodoTask(id = "rep-create-other", uid = "u-rep-other", collectionId = collection, summary = "Other"),
+            )
+            val otherMut = taskRepository.getPendingOperations().single { it.taskId == otherTask.id }
+            val unrelatedExpected = otherMut.copy(collectionId = "dmfs:99999", attemptedCreateHref = "")
+            val retired = taskRepository.recordRejectedCreateAttempt(
+                taskId = otherTask.id,
+                expectedMutation = unrelatedExpected,
+                errorMessage = "Should be ignored",
+                wasPreviouslyStaged = false,
+            )
+            assertThat(retired).isFalse()
+            assertThat(taskRepository.getTask(otherTask.id)?.syncState).isEqualTo(SyncState.PENDING_CREATE)
+            assertThat(taskRepository.getPendingOperations().single { it.taskId == otherTask.id }.lastError).isNull()
         }
 
     @Test
