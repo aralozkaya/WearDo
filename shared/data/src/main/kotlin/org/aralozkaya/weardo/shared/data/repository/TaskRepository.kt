@@ -56,6 +56,12 @@ data class DeferredCollectionMigration(
     val newCollectionId: String,
 )
 
+enum class StageRecreationResult {
+    STAGED,
+    NOT_STAGED,
+    DESTINATION_OCCUPIED,
+}
+
 interface TaskRepository {
     fun observeTasks(filter: TaskFilter = TaskFilter()): Flow<List<TodoTask>>
     fun observeTask(id: String): Flow<TodoTask?>
@@ -96,7 +102,7 @@ interface TaskRepository {
         taskId: String,
         seqId: Long,
         collectionId: String,
-    ): Boolean = false
+    ): StageRecreationResult = StageRecreationResult.NOT_STAGED
     suspend fun recordCommittedProviderWriteForRetry(
         taskId: String,
         collectionId: String,
@@ -833,12 +839,30 @@ class RoomTaskRepository(
         taskId: String,
         seqId: Long,
         collectionId: String,
-    ): Boolean = withContext(ioDispatcher) {
+    ): StageRecreationResult = withContext(ioDispatcher) {
         accountWrites.write {
             database.withTransaction {
+                val existing = taskDao.getTaskById(taskId)
+                    ?: return@withTransaction StageRecreationResult.NOT_STAGED
                 val update = outboxDao.getForTask(taskId).singleOrNull {
                     it.seqId == seqId && it.operation == MutationOperation.UPDATE
-                } ?: return@withTransaction false
+                } ?: return@withTransaction StageRecreationResult.NOT_STAGED
+                if (collectionId != existing.task.collectionId) {
+                    val colliding = taskDao.getTaskByCollectionUidAndRecurrenceId(
+                        collectionId,
+                        existing.task.uid,
+                        existing.task.recurrenceId,
+                    )?.takeIf { it.task.id != existing.task.id }
+                    if (colliding != null) {
+                        return@withTransaction StageRecreationResult.DESTINATION_OCCUPIED
+                    }
+                }
+                val updatedPayloadJson = json.encodeToString(
+                    existing.toDomain().copy(
+                        collectionId = collectionId,
+                        remoteHref = null,
+                    ),
+                )
                 taskDao.updateCollectionAndHref(taskId, collectionId, null)
                 outboxDao.upsert(
                     update.copy(
@@ -846,9 +870,10 @@ class RoomTaskRepository(
                         operation = MutationOperation.CREATE,
                         remoteHref = null,
                         attemptedCreateHref = "",
+                        payloadJson = updatedPayloadJson,
                     ),
                 )
-                true
+                StageRecreationResult.STAGED
             }
         }
     }

@@ -31,6 +31,7 @@ import org.aralozkaya.weardo.shared.data.repository.CollectionMigration
 import org.aralozkaya.weardo.shared.data.repository.PendingCollectionMove
 import org.aralozkaya.weardo.shared.data.repository.PendingMutation
 import org.aralozkaya.weardo.shared.data.repository.SettingsRepository
+import org.aralozkaya.weardo.shared.data.repository.StageRecreationResult
 import org.aralozkaya.weardo.shared.data.repository.TaskRepository
 import org.aralozkaya.weardo.shared.model.CalDavCredentials
 import org.aralozkaya.weardo.shared.model.ErrorMessageFormatter
@@ -631,8 +632,23 @@ class DefaultSyncCoordinator(
                                 if (pendingUpdate != null &&
                                     stagedCollectionId.startsWith(ContentResolverDmfsTasksBridge.COLLECTION_PREFIX)
                                 ) {
-                                    if (!taskRepository.stagePendingRecreation(task.id, pendingUpdate.seqId, stagedCollectionId)) {
-                                        return@withSyncAccount syncNowInternal(SyncTrigger.LOCAL_MUTATION)
+                                    when (taskRepository.stagePendingRecreation(task.id, pendingUpdate.seqId, stagedCollectionId)) {
+                                        StageRecreationResult.STAGED -> Unit
+                                        StageRecreationResult.NOT_STAGED -> {
+                                            return@withSyncAccount syncNowInternal(SyncTrigger.LOCAL_MUTATION)
+                                        }
+                                        StageRecreationResult.DESTINATION_OCCUPIED -> {
+                                            val reason = "Task conflicts with an existing local change in the destination collection."
+                                            taskRepository.markMutationConflict(
+                                                taskId = task.id,
+                                                errorMessage = reason,
+                                                expectedMutation = pendingUpdate,
+                                            )
+                                            return@withSyncAccount SyncOutcome.PartialConflict(
+                                                conflictCount = 1,
+                                                message = reason,
+                                            )
+                                        }
                                     }
                                     stagedMutation = pendingUpdate.copy(
                                         collectionId = stagedCollectionId,
