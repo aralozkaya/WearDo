@@ -342,7 +342,8 @@ class DefaultSyncCoordinator(
                             } else {
                                 task.remoteHref
                             }
-                            val taskForPush = task.copy(
+                            val pushedTask = pendingUpdate?.payload ?: task
+                            val taskForPush = pushedTask.copy(
                                 collectionId = effectiveCollectionUrl,
                                 etag = serverMatch?.etag,
                                 remoteHref = serverMatch?.remoteHref ?: rebasedTaskHref,
@@ -576,7 +577,13 @@ class DefaultSyncCoordinator(
                                 stagedMutation = pendingUpdate.copy(collectionId = stagedCollectionId, attemptedCreateHref = "")
                                 activeStagedMutation = stagedMutation
                             }
-                            val targetTask = task.copy(collectionId = stagedCollectionId)
+                            val pushedTask = pendingUpdate?.payload ?: task
+                            val targetTask = pushedTask.copy(
+                                collectionId = stagedCollectionId,
+                                remoteHref = pendingUpdate?.remoteHref?.takeIf { it.isNotBlank() }
+                                    ?: pushedTask.remoteHref
+                                    ?: task.remoteHref,
+                            )
                             var upsertResult = (if (isCreateConflict) {
                                 bridge.createTaskWithCollection(targetTask)
                             } else {

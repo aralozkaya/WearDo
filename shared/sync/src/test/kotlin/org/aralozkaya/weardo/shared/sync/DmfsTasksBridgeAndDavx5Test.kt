@@ -2718,12 +2718,15 @@ class DmfsTasksBridgeAndDavx5Test {
             )
             taskRepository.markMutationConflict(destTask.id, "Destination conflict")
 
+            val due = Instant.parse("2028-11-15T12:00:00Z")
             val localTask = taskRepository.upsertLocalTask(
                 TodoTask(
                     id = "rec-occ-local",
                     uid = sharedUid,
                     collectionId = "local",
                     summary = "Unassigned create",
+                    status = TaskStatus.IN_PROCESS,
+                    due = due,
                 ),
             )
 
@@ -2772,9 +2775,64 @@ class DmfsTasksBridgeAndDavx5Test {
             taskRepository.deleteLocalTask(destTask.id)
             val finalOutcome = coordinator.resolveConflictKeepLocal(localTask.id)
             assertThat(finalOutcome).isInstanceOf(SyncOutcome.Success::class.java)
-            assertThat(provider.allTaskRows()).hasSize(1)
+            val recreatedRow = provider.allTaskRows().single()
+            assertThat(recreatedRow[DmfsTasksContract.Tasks.TITLE]).isEqualTo(localTask.summary)
+            assertThat(recreatedRow[DmfsTasksContract.Tasks.STATUS]).isEqualTo(DmfsTasksContract.STATUS_IN_PROCESS)
+            assertThat(recreatedRow[DmfsTasksContract.Tasks.DUE]).isEqualTo(due.toEpochMilli())
             assertThat(taskRepository.getTask(localTask.id)?.collectionId).isEqualTo(collection)
             assertThat(taskRepository.getTask(localTask.id)?.syncState).isEqualTo(SyncState.SYNCED)
+            assertThat(taskRepository.getPendingOperations()).isEmpty()
+        }
+
+    @Test
+    fun davx5_keepLocalRecreationWithConcurrentEditBetweenReads_sendsNewerPayloadBoundToAcknowledgedSeqId() =
+        runTest(testDispatcher) {
+            val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+                .create(DmfsTasksContract.AUTHORITY).get()
+            val listId = provider.insertTaskList("Tasks")
+            val collection = ContentResolverDmfsTasksBridge.collectionIdForList(listId)
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+
+            val task = taskRepository.upsertLocalTask(
+                TodoTask(id = "kl-race-payload", uid = "u-kl-race-payload", collectionId = collection, summary = "Row A"),
+            )
+            assertThat(coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)).isInstanceOf(SyncOutcome.Success::class.java)
+            val rowAId = provider.allTaskRows().single()[DmfsTasksContract.Tasks.ID] as Long
+
+            // Delete provider row and edit locally so sync marks CONFLICT.
+            provider.delete(ContentUris.withAppendedId(DmfsTasksContract.TASKS_URI, rowAId), null, null)
+            taskRepository.upsertLocalTask(taskRepository.getTask(task.id)!!.copy(summary = "Before concurrent edit"))
+            assertThat(coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            assertThat(taskRepository.getTask(task.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+
+            var injectedEdit = false
+            val racingRepo = object : org.aralozkaya.weardo.shared.data.repository.TaskRepository by taskRepository {
+                override suspend fun getPendingOperations(): List<org.aralozkaya.weardo.shared.data.repository.PendingMutation> {
+                    if (!injectedEdit) {
+                        injectedEdit = true
+                        taskRepository.upsertLocalTask(
+                            taskRepository.getTask(task.id)!!.copy(summary = "Edited between reads"),
+                        )
+                    }
+                    return taskRepository.getPendingOperations()
+                }
+            }
+            val racingCoordinator = DefaultSyncCoordinator(
+                taskRepository = racingRepo,
+                settingsRepository = settingsRepository,
+                calDavClient = CalDavClient(ioDispatcher = testDispatcher),
+                dmfsTasksBridge = bridge,
+                ioDispatcher = testDispatcher,
+            )
+
+            val outcome = racingCoordinator.resolveConflictKeepLocal(task.id)
+            assertThat(outcome).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(injectedEdit).isTrue()
+            val row = provider.allTaskRows().single()
+            assertThat(row[DmfsTasksContract.Tasks.TITLE]).isEqualTo("Edited between reads")
+            val synced = taskRepository.getTask(task.id)!!
+            assertThat(synced.summary).isEqualTo("Edited between reads")
+            assertThat(synced.syncState).isEqualTo(SyncState.SYNCED)
             assertThat(taskRepository.getPendingOperations()).isEmpty()
         }
 
