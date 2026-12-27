@@ -2972,10 +2972,16 @@ class DefaultSyncCoordinator(
         if (!enableOutboundRelay || !config.relayFallbackEnabled) return
         val dataLayer = wearDataLayerClient ?: return
         settingsRepository.withRelayConsent(config) {
-            runCatching {
-                if (config.mode == SyncMode.DAVX5_PROVIDER || config.mode == SyncMode.DAVX5_RELAY) {
+            if (config.mode == SyncMode.DAVX5_PROVIDER || config.mode == SyncMode.DAVX5_RELAY) {
+                try {
                     dataLayer.pushSyncConfig(config.copy(password = ""))
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (ex: Exception) {
+                    Log.w("DefaultSyncCoordinator", "Failed pushing sync config to Wear Data Layer.", ex)
                 }
+            }
+            try {
                 // Publish coverage and content from one provider read. Room can contain pending edits and deletes.
                 val complete = providerTasks?.keys ?: setOf("local")
                 val tasks = providerTasks?.values?.flatten()
@@ -3012,6 +3018,10 @@ class DefaultSyncCoordinator(
                 if (!published) {
                     Log.w("DefaultSyncCoordinator", "Failed publishing tasks snapshot to Wear Data Layer.")
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (ex: Exception) {
+                Log.w("DefaultSyncCoordinator", "Failed publishing tasks snapshot to Wear Data Layer.", ex)
             }
         }
     }

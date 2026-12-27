@@ -643,10 +643,23 @@ class RoomTaskRepository(
                                     )
                                 }
                             } else {
-                                outboxDao.setLastErrorForTask(
-                                    taskId,
-                                    "Task conflicts with an existing local change in the destination collection.",
-                                )
+                                val errorMessage = "Task conflicts with an existing local change in the destination collection."
+                                if (existing.task.collectionId == "local" &&
+                                    resolvedHref != null &&
+                                    (expectedOperation == MutationOperation.CREATE ||
+                                        currentMutations.any { it.operation == MutationOperation.CREATE })
+                                ) {
+                                    preserveCommittedCreateOnDirtyCollision(
+                                        existing = existing,
+                                        currentMutations = currentMutations,
+                                        targetCollectionId = targetCollectionId,
+                                        normalizedEtag = normalizedEtag,
+                                        resolvedHref = resolvedHref,
+                                        errorMessage = errorMessage,
+                                    )
+                                } else {
+                                    outboxDao.setLastErrorForTask(taskId, errorMessage)
+                                }
                             }
                         }
                     }
@@ -675,13 +688,63 @@ class RoomTaskRepository(
                         collectionMoveDao.deleteDeferredMigration(taskId)
                         outboxDao.deleteForTask(taskId)
                     } else {
-                        outboxDao.setLastErrorForTask(
-                            taskId,
-                            "Task conflicts with an existing local change in the destination collection.",
-                        )
+                        val errorMessage = "Task conflicts with an existing local change in the destination collection."
+                        if (existing.task.collectionId == "local" &&
+                            resolvedHref != null &&
+                            (expectedOperation == MutationOperation.CREATE ||
+                                currentMutations.any { it.operation == MutationOperation.CREATE })
+                        ) {
+                            preserveCommittedCreateOnDirtyCollision(
+                                existing = existing,
+                                currentMutations = currentMutations,
+                                targetCollectionId = targetCollectionId,
+                                normalizedEtag = normalizedEtag,
+                                resolvedHref = resolvedHref,
+                                errorMessage = errorMessage,
+                            )
+                        } else {
+                            outboxDao.setLastErrorForTask(taskId, errorMessage)
+                        }
                     }
                 }
             }
+        }
+    }
+
+    private suspend fun preserveCommittedCreateOnDirtyCollision(
+        existing: org.aralozkaya.weardo.shared.data.db.TaskWithReminders,
+        currentMutations: List<PendingMutationEntity>,
+        targetCollectionId: String,
+        normalizedEtag: String?,
+        resolvedHref: String,
+        errorMessage: String,
+    ) {
+        taskDao.updateSyncMetadata(
+            id = existing.task.id,
+            syncState = SyncState.CONFLICT,
+            etag = normalizedEtag,
+            remoteHref = resolvedHref,
+            updatedAt = existing.task.updatedAt,
+        )
+        val updatedDomain = existing.toDomain().copy(
+            collectionId = targetCollectionId,
+            syncState = SyncState.CONFLICT,
+            etag = normalizedEtag,
+            remoteHref = resolvedHref,
+        )
+        val updatedPayloadJson = json.encodeToString(updatedDomain)
+        for (mutation in currentMutations) {
+            outboxDao.upsert(
+                mutation.copy(
+                    collectionId = targetCollectionId,
+                    operation = MutationOperation.UPDATE,
+                    expectedEtag = normalizedEtag,
+                    remoteHref = resolvedHref,
+                    attemptedCreateHref = null,
+                    lastError = errorMessage,
+                    payloadJson = updatedPayloadJson,
+                ),
+            )
         }
     }
 

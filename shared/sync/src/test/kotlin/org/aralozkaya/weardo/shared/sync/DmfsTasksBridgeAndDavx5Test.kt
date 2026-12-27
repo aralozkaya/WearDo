@@ -937,6 +937,8 @@ class DmfsTasksBridgeAndDavx5Test {
             assertThat(refusedKeepDelete).isInstanceOf(SyncOutcome.PartialConflict::class.java)
             assertThat(provider.allTaskRows()).hasSize(1)
             assertThat(taskRepository.getTask(matchTask.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+            assertThat(taskRepository.getPendingOperations().single { it.taskId == matchTask.id }.operation)
+                .isEqualTo(MutationOperation.DELETE)
 
             val adoptedMatch = coordinator.resolveConflictAcceptServer(matchTask.id)
             assertThat(adoptedMatch).isInstanceOf(SyncOutcome.Success::class.java)
@@ -1659,6 +1661,8 @@ class DmfsTasksBridgeAndDavx5Test {
             assertThat(provider.allTaskRows()).hasSize(1)
             assertThat(provider.allTaskRows().single()[DmfsTasksContract.Tasks.TITLE]).isEqualTo("Recreated Row B")
             assertThat(taskRepository.getTask(task.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+            assertThat(taskRepository.getPendingOperations().single { it.taskId == task.id }.operation)
+                .isEqualTo(MutationOperation.DELETE)
 
             // Accepting server adopts row B with its verified HREF; deleting it afterward removes row B cleanly.
             val accepted = coordinator.resolveConflictAcceptServer(task.id)
@@ -2568,6 +2572,130 @@ class DmfsTasksBridgeAndDavx5Test {
 
             // Unrelated task was still pushed and marked SYNCED.
             assertThat(taskRepository.getTask(otherTask.id)?.syncState).isEqualTo(SyncState.SYNCED)
+        }
+
+    @Test
+    fun davx5_verifiedUnassignedCreateCollidingWithDirtyDestTask_preservesCommittedHrefAndUpdatesInPlaceViaKeepLocal() =
+        runTest(testDispatcher) {
+            val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+                .create(DmfsTasksContract.AUTHORITY).get()
+            val listId = provider.insertTaskList("Tasks")
+            val collection = ContentResolverDmfsTasksBridge.collectionIdForList(listId)
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+            val sharedUid = "u-ver-collide"
+
+            val destTask = taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "ver-dest-dirty",
+                    uid = sharedUid,
+                    collectionId = collection,
+                    summary = "Dirty destination task",
+                ),
+            )
+            taskRepository.markMutationConflict(destTask.id, "Destination conflict")
+
+            val localTask = taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "ver-local-collide",
+                    uid = sharedUid,
+                    collectionId = "local",
+                    summary = "Verified unassigned create",
+                ),
+            )
+
+            val firstOutcome = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+            assertThat(firstOutcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            val committedRowId = provider.allTaskRows().single()[DmfsTasksContract.Tasks.ID] as Long
+            val committedHref = "${DmfsTasksContract.TASKS_URI}/$committedRowId"
+
+            val localAfter = taskRepository.getTask(localTask.id)!!
+            assertThat(localAfter.collectionId).isEqualTo("local")
+            assertThat(localAfter.syncState).isEqualTo(SyncState.CONFLICT)
+            assertThat(localAfter.remoteHref).isEqualTo(committedHref)
+            val pendingAfter = taskRepository.getPendingOperations().single { it.taskId == localTask.id }
+            assertThat(pendingAfter.operation).isEqualTo(MutationOperation.UPDATE)
+            assertThat(pendingAfter.collectionId).isEqualTo(collection)
+            assertThat(pendingAfter.remoteHref).isEqualTo(committedHref)
+            assertThat(pendingAfter.attemptedCreateHref).isNull()
+
+            // Keep Local while destTask is still dirty updates committedRowId in place (no duplicate CREATE conflict).
+            val midOutcome = coordinator.resolveConflictKeepLocal(localTask.id)
+            assertThat(midOutcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            assertThat(provider.allTaskRows()).hasSize(1)
+            assertThat(provider.allTaskRows().single()[DmfsTasksContract.Tasks.ID]).isEqualTo(committedRowId)
+
+            // Deleting the dirty destination task lets Keep Local finalize migration cleanly.
+            taskRepository.deleteLocalTask(destTask.id)
+            val finalOutcome = coordinator.resolveConflictKeepLocal(localTask.id)
+            assertThat(finalOutcome).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(provider.allTaskRows()).hasSize(1)
+            assertThat(provider.allTaskRows().single()[DmfsTasksContract.Tasks.ID]).isEqualTo(committedRowId)
+            assertThat(taskRepository.getTask(localTask.id)?.syncState).isEqualTo(SyncState.SYNCED)
+            assertThat(taskRepository.getTask(localTask.id)?.collectionId).isEqualTo(collection)
+            assertThat(taskRepository.getPendingOperations()).isEmpty()
+        }
+
+    @Test
+    fun davx5_relayPublication_propagatesCancellationAndContinuesSnapshotWhenPushConfigFails() =
+        runTest(testDispatcher) {
+            val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+                .create(DmfsTasksContract.AUTHORITY).get()
+            provider.insertTaskList("Tasks")
+            settingsRepository.updateSyncConfig {
+                it.copy(mode = SyncMode.DAVX5_PROVIDER, relayFallbackEnabled = true)
+            }
+
+            // 1. pushSyncConfig throwing a non-cancellation exception must still allow snapshot publication.
+            var snapshotPublished = false
+            val configFailingRelay = object : WearDataLayerClient {
+                override suspend fun isWatchAppInstalled(): Boolean = true
+                override suspend fun getConnectedNodes(): List<WearNodeInfo> = emptyList()
+                override suspend fun pushSyncConfig(config: SyncConfig): Boolean {
+                    throw RuntimeException("Config push failed")
+                }
+                override suspend fun readLatestSyncConfig(): SyncConfig? = null
+                override suspend fun publishTasksSnapshot(snapshot: WearTasksSnapshotPayload): Boolean {
+                    snapshotPublished = true
+                    return true
+                }
+                override suspend fun readLatestTasksSnapshot(nodeId: String): WearTasksSnapshotPayload? = null
+                override suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int = 0
+                override suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int = 0
+            }
+            val configFailCoordinator = DefaultSyncCoordinator(
+                taskRepository = taskRepository,
+                settingsRepository = settingsRepository,
+                calDavClient = CalDavClient(ioDispatcher = testDispatcher),
+                dmfsTasksBridge = bridge,
+                wearDataLayerClient = configFailingRelay,
+                ioDispatcher = testDispatcher,
+            )
+            assertThat(configFailCoordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(snapshotPublished).isTrue()
+
+            // 2. publishTasksSnapshot throwing CancellationException must propagate instead of returning Success.
+            val cancellingRelay = object : WearDataLayerClient {
+                override suspend fun isWatchAppInstalled(): Boolean = true
+                override suspend fun getConnectedNodes(): List<WearNodeInfo> = emptyList()
+                override suspend fun pushSyncConfig(config: SyncConfig): Boolean = true
+                override suspend fun readLatestSyncConfig(): SyncConfig? = null
+                override suspend fun publishTasksSnapshot(snapshot: WearTasksSnapshotPayload): Boolean {
+                    throw kotlinx.coroutines.CancellationException("Cancelled during snapshot publish")
+                }
+                override suspend fun readLatestTasksSnapshot(nodeId: String): WearTasksSnapshotPayload? = null
+                override suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int = 0
+                override suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int = 0
+            }
+            val cancellingCoordinator = DefaultSyncCoordinator(
+                taskRepository = taskRepository,
+                settingsRepository = settingsRepository,
+                calDavClient = CalDavClient(ioDispatcher = testDispatcher),
+                dmfsTasksBridge = bridge,
+                wearDataLayerClient = cancellingRelay,
+                ioDispatcher = testDispatcher,
+            )
+            val thrown = runCatching { cancellingCoordinator.syncNow(SyncTrigger.PERIODIC) }.exceptionOrNull()
+            assertThat(thrown).isInstanceOf(kotlinx.coroutines.CancellationException::class.java)
         }
 
     @Test
