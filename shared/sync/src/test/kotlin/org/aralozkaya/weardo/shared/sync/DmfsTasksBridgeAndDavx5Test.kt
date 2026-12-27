@@ -931,10 +931,23 @@ class DmfsTasksBridgeAndDavx5Test {
             assertThat(provider.allTaskRows()).hasSize(1)
             assertThat(taskRepository.getTask(matchTask.id)?.syncState).isEqualTo(SyncState.CONFLICT)
 
-            val keepDeleteOutcome = coordinator.resolveConflictKeepLocal(matchTask.id)
-            assertThat(keepDeleteOutcome).isInstanceOf(SyncOutcome.Success::class.java)
+            // Keep Local must refuse to blindly delete an unverified row; Accept Server adopts its verified href,
+            // after which an explicit local delete removes it safely.
+            val refusedKeepDelete = coordinator.resolveConflictKeepLocal(matchTask.id)
+            assertThat(refusedKeepDelete).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            assertThat(provider.allTaskRows()).hasSize(1)
+            assertThat(taskRepository.getTask(matchTask.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+
+            val adoptedMatch = coordinator.resolveConflictAcceptServer(matchTask.id)
+            assertThat(adoptedMatch).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(provider.allTaskRows()).hasSize(1)
+            val adoptedId = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+                .single { it.uid == "stage-match" }.id
+            taskRepository.deleteLocalTask(adoptedId)
+            val verifiedDeleteOutcome = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+            assertThat(verifiedDeleteOutcome).isInstanceOf(SyncOutcome.Success::class.java)
             assertThat(provider.allTaskRows()).isEmpty()
-            assertThat(taskRepository.getTask(matchTask.id)).isNull()
+            assertThat(taskRepository.getTask(adoptedId)).isNull()
             assertThat(taskRepository.getPendingOperations()).isEmpty()
 
             // 2. Modified row -> marks CONFLICT and keeps provider row untouched
@@ -1640,11 +1653,23 @@ class DmfsTasksBridgeAndDavx5Test {
             assertThat(provider.allTaskRows()).hasSize(1)
             assertThat(taskRepository.getTask(task.id)?.syncState).isEqualTo(SyncState.CONFLICT)
 
-            // Confirming Keep Local on the delete conflict deletes row B cleanly.
-            val confirmed = coordinator.resolveConflictKeepLocal(task.id)
-            assertThat(confirmed).isInstanceOf(SyncOutcome.Success::class.java)
+            // Keep Local must refuse to delete unverified row B without verified ownership identity.
+            val refusedDelete = coordinator.resolveConflictKeepLocal(task.id)
+            assertThat(refusedDelete).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            assertThat(provider.allTaskRows()).hasSize(1)
+            assertThat(provider.allTaskRows().single()[DmfsTasksContract.Tasks.TITLE]).isEqualTo("Recreated Row B")
+            assertThat(taskRepository.getTask(task.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+
+            // Accepting server adopts row B with its verified HREF; deleting it afterward removes row B cleanly.
+            val accepted = coordinator.resolveConflictAcceptServer(task.id)
+            assertThat(accepted).isInstanceOf(SyncOutcome.Success::class.java)
+            val adoptedId = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+                .single { it.uid == task.uid }.id
+            taskRepository.deleteLocalTask(adoptedId)
+            val deleted = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+            assertThat(deleted).isInstanceOf(SyncOutcome.Success::class.java)
             assertThat(provider.allTaskRows()).isEmpty()
-            assertThat(taskRepository.getTask(task.id)).isNull()
+            assertThat(taskRepository.getTask(adoptedId)).isNull()
             assertThat(taskRepository.getPendingOperations()).isEmpty()
         }
 
@@ -2442,6 +2467,107 @@ class DmfsTasksBridgeAndDavx5Test {
             assertThat(taskRepository.getTask(localTask.id)?.syncState).isEqualTo(SyncState.SYNCED)
             assertThat(taskRepository.getTask(localTask.id)?.collectionId).isEqualTo(collection)
             assertThat(taskRepository.getPendingOperations()).isEmpty()
+        }
+
+    @Test
+    fun davx5_ordinaryUpdateRetryOnRetainedLocalTaskCollidingWithDirtyDest_reportsPartialConflictAndContinuesUnrelatedSync() =
+        runTest(testDispatcher) {
+            val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+                .create(DmfsTasksContract.AUTHORITY).get()
+            val listId = provider.insertTaskList("Tasks")
+            val collection = ContentResolverDmfsTasksBridge.collectionIdForList(listId)
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+            val trigger = Instant.parse("2028-10-01T16:00:00Z")
+            val sharedUid = "u-ord-upd-col"
+
+            val destTask = taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "ord-dest-dirty",
+                    uid = sharedUid,
+                    collectionId = collection,
+                    summary = "Dirty destination",
+                ),
+            )
+            taskRepository.markMutationConflict(destTask.id, "Destination conflict")
+
+            val localTask = taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "ord-local-collide",
+                    uid = sharedUid,
+                    collectionId = "local",
+                    summary = "Initial local",
+                    reminders = listOf(
+                        TaskReminder(
+                            id = "abs-ord-1",
+                            offsetMinutes = 0,
+                            relation = ReminderRelation.START,
+                            action = ReminderAction.DISPLAY,
+                            triggerAt = trigger,
+                        ),
+                    ),
+                ),
+            )
+
+            var failOnce = true
+            var committedRowId = -1L
+            val collidingBridge = object : DmfsTasksBridge by bridge {
+                override suspend fun createTaskWithCollection(task: TodoTask): DmfsUpsertResult? {
+                    val actual = bridge.createTaskWithCollection(task) ?: return null
+                    if (task.uid == sharedUid && failOnce) {
+                        failOnce = false
+                        committedRowId = actual.rowId.toLong()
+                        provider.delete(
+                            DmfsTasksContract.ALARMS_URI,
+                            "${DmfsTasksContract.Alarms.TASK_ID} = ?",
+                            arrayOf(actual.rowId),
+                        )
+                        return actual.copy(
+                            remindersVerified = false,
+                            reminderVerificationError = "DAVx5 did not store the absolute reminders.",
+                        )
+                    }
+                    return actual
+                }
+            }
+            val collidingCoordinator = DefaultSyncCoordinator(
+                taskRepository = taskRepository,
+                settingsRepository = settingsRepository,
+                calDavClient = CalDavClient(ioDispatcher = testDispatcher),
+                dmfsTasksBridge = collidingBridge,
+                ioDispatcher = testDispatcher,
+            )
+
+            val firstOutcome = collidingCoordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+            assertThat(firstOutcome).isInstanceOf(SyncOutcome.Failure::class.java)
+            val committedHref = "${DmfsTasksContract.TASKS_URI}/$committedRowId"
+            assertThat(taskRepository.getTask(localTask.id)?.remoteHref).isEqualTo(committedHref)
+
+            // Edit retained local task (keeps destination-bound UPDATE and transitions to PENDING_UPDATE)
+            // and queue an unrelated task in the provider list.
+            taskRepository.upsertLocalTask(
+                taskRepository.getTask(localTask.id)!!.copy(summary = "Edited retained local"),
+            )
+            val otherTask = taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "ord-other-1",
+                    uid = "u-ord-other-1",
+                    collectionId = collection,
+                    summary = "Unrelated task",
+                ),
+            )
+
+            val retryOutcome = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+            assertThat(retryOutcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+
+            val localAfter = taskRepository.getTask(localTask.id)!!
+            assertThat(localAfter.collectionId).isEqualTo("local")
+            assertThat(localAfter.syncState).isEqualTo(SyncState.CONFLICT)
+            val providerRow = provider.allTaskRows().single { it[DmfsTasksContract.Tasks.ID] == committedRowId }
+            assertThat(providerRow[DmfsTasksContract.Tasks.TITLE]).isEqualTo("Edited retained local")
+            assertThat(provider.allAlarmRows()).hasSize(1)
+
+            // Unrelated task was still pushed and marked SYNCED.
+            assertThat(taskRepository.getTask(otherTask.id)?.syncState).isEqualTo(SyncState.SYNCED)
         }
 
     @Test

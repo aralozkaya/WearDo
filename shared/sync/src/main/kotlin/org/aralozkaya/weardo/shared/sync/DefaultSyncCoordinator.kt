@@ -509,22 +509,25 @@ class DefaultSyncCoordinator(
                             }
                             val rawExpectedHref = pendingDelete?.remoteHref?.takeIf { it.isNotBlank() }
                                 ?: task.remoteHref?.takeIf { it.isNotBlank() }
-                            val expectedHref = if (rawExpectedHref != null) {
-                                rawExpectedHref
-                            } else {
+                            if (rawExpectedHref == null) {
                                 val probe = bridge.fetchAllTasks()
                                 val collectionTasks = probe.tasksByCollectionId[resolvedCol]
                                     ?: return@withSyncAccount SyncOutcome.Failure(
                                         reason = "Target DAVx5 task list is unavailable or disabled.",
                                         retryable = false,
                                     )
-                                collectionTasks.firstOrNull {
+                                val matchingRow = collectionTasks.firstOrNull {
                                     it.uid == task.uid &&
                                         it.recurrenceId.orEmpty() == task.recurrenceId.orEmpty()
-                                }?.remoteHref
-                            }
-                            if (expectedHref != null) {
-                                when (bridge.deleteTaskResult(task.uid, resolvedCol, expectedHref)) {
+                                }
+                                if (matchingRow != null) {
+                                    return@withSyncAccount SyncOutcome.PartialConflict(
+                                        conflictCount = 1,
+                                        message = "Cannot safely delete DAVx5 task ${task.uid} without verifying create ownership. Accept the provider version or delete it directly in DAVx5.",
+                                    )
+                                }
+                            } else {
+                                when (bridge.deleteTaskResult(task.uid, resolvedCol, rawExpectedHref)) {
                                     DmfsDeleteResult.DELETED,
                                     DmfsDeleteResult.ALREADY_ABSENT,
                                     DmfsDeleteResult.REPLACED -> Unit
@@ -2105,6 +2108,11 @@ class DefaultSyncCoordinator(
                                     blockedFailure,
                                     SyncOutcome.Failure(reason = reason, retryable = true),
                                 )
+                                continue
+                            }
+                            if (!cancelledCreate && taskRepository.getTask(mutation.taskId)?.syncState == SyncState.CONFLICT) {
+                                conflictCount++
+                                lastConflictMessage = "Task conflicts with an existing local change in the destination collection."
                                 continue
                             }
                             pushedCount++
