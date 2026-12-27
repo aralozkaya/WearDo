@@ -755,6 +755,12 @@ class DefaultSyncCoordinator(
                                     ?: "DAVx5 did not store the absolute reminders."
                                 return@withSyncAccount SyncOutcome.Failure(reason = reason, retryable = true)
                             }
+                            if (!cancelledNewInsert && taskRepository.getTask(task.id)?.syncState == SyncState.CONFLICT) {
+                                return@withSyncAccount SyncOutcome.PartialConflict(
+                                    conflictCount = 1,
+                                    message = "Task conflicts with an existing local change in the destination collection.",
+                                )
+                            }
                             when (val nextOutcome = syncNowInternal(SyncTrigger.LOCAL_MUTATION)) {
                                 is SyncOutcome.Success -> nextOutcome.copy(pushedMutations = nextOutcome.pushedMutations + 1)
                                 else -> nextOutcome
@@ -788,6 +794,7 @@ class DefaultSyncCoordinator(
                                     errorMessage = reason,
                                     wasPreviouslyStaged = activeCreateWasPreviouslyStaged,
                                     incrementRetry = false,
+                                    retryable = ex.retryable,
                                 )
                             }
                             if (retiredCancelled) {
@@ -1888,7 +1895,7 @@ class DefaultSyncCoordinator(
                         val effectivePayload = if (
                             payload.collectionId == "local" &&
                             mutation.collectionId.startsWith(ContentResolverDmfsTasksBridge.COLLECTION_PREFIX) &&
-                            mutation.attemptedCreateHref != null
+                            (mutation.attemptedCreateHref != null || !mutation.remoteHref.isNullOrBlank())
                         ) {
                             payload.copy(collectionId = mutation.collectionId)
                         } else {
@@ -2231,6 +2238,7 @@ class DefaultSyncCoordinator(
                             errorMessage = reason,
                             wasPreviouslyStaged = activeCreateWasPreviouslyStaged,
                             incrementRetry = true,
+                            retryable = ex.retryable,
                         )
                     }
                     if (retiredCancelled) continue

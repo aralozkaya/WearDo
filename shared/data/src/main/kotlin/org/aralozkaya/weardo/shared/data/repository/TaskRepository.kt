@@ -115,6 +115,7 @@ interface TaskRepository {
         errorMessage: String,
         wasPreviouslyStaged: Boolean,
         incrementRetry: Boolean = true,
+        retryable: Boolean = false,
     ): Boolean = false
     suspend fun markMutationConflict(
         taskId: String,
@@ -255,21 +256,26 @@ class RoomTaskRepository(
 
                 val attempted = mutations.firstOrNull { it.operation == MutationOperation.CREATE && it.attemptedCreateHref != null }
                 val existingDelete = mutations.firstOrNull { it.operation == MutationOperation.DELETE }
+                val committedUpdate = mutations.firstOrNull {
+                    it.operation == MutationOperation.UPDATE && !it.remoteHref.isNullOrBlank()
+                }
                 if (isUnsyncedCreate && attempted == null && existingDelete == null) {
                     outboxDao.deleteForTask(id)
                     taskDao.deleteTaskById(id)
                 } else {
-                    val source = attempted ?: existingDelete
+                    val source = attempted ?: existingDelete ?: committedUpdate
                     outboxDao.deleteForTask(id)
                     val collection = source?.collectionId ?: existing.task.collectionId
                     val href = when {
                         attempted != null -> attempted.attemptedCreateHref?.takeIf { it.isNotBlank() } ?: existing.task.remoteHref
                         existingDelete != null -> existingDelete.remoteHref ?: existing.task.remoteHref
+                        committedUpdate != null -> committedUpdate.remoteHref ?: existing.task.remoteHref
                         else -> existing.task.remoteHref
                     }
                     val etag = when {
                         attempted != null -> null
                         existingDelete != null -> existingDelete.expectedEtag
+                        committedUpdate != null -> committedUpdate.expectedEtag ?: existing.task.etag
                         else -> existing.task.etag
                     }
                     val colliding = if (source != null && collection != existing.task.collectionId) {
@@ -425,11 +431,16 @@ class RoomTaskRepository(
         } else {
             MutationOperation.UPDATE
         }
+        val preservedCollectionId = existingCreate?.takeIf { it.attemptedCreateHref != null }?.collectionId
+            ?: existingUpdate?.takeIf {
+                normalized.collectionId == "local" && !it.remoteHref.isNullOrBlank() && it.collectionId != "local"
+            }?.collectionId
+            ?: normalized.collectionId
         outboxDao.upsert(
             PendingMutationEntity(
                 taskId = resolvedId,
                 taskUid = resolvedUid,
-                collectionId = existingCreate?.takeIf { it.attemptedCreateHref != null }?.collectionId ?: normalized.collectionId,
+                collectionId = preservedCollectionId,
                 attemptedCreateHref = existingCreate?.attemptedCreateHref,
                 operation = nextOperation,
                 expectedEtag = preservedEtag ?: existingUpdate?.expectedEtag,
@@ -861,10 +872,34 @@ class RoomTaskRepository(
                         )
                     }
                 } else {
-                    outboxDao.setLastErrorForTask(
-                        taskId,
-                        "Task conflicts with an existing local change in the destination collection. ($errorMessage)",
+                    taskDao.updateSyncMetadata(
+                        id = existing.task.id,
+                        syncState = SyncState.CONFLICT,
+                        etag = existing.task.etag,
+                        remoteHref = remoteHref,
+                        updatedAt = existing.task.updatedAt,
                     )
+                    val collisionError =
+                        "Task conflicts with an existing local change in the destination collection. ($errorMessage)"
+                    val updatedDomain = existing.toDomain().copy(
+                        collectionId = collectionId,
+                        syncState = SyncState.CONFLICT,
+                        remoteHref = remoteHref,
+                    )
+                    val updatedPayloadJson = json.encodeToString(updatedDomain)
+                    for (mutation in currentMutations) {
+                        outboxDao.upsert(
+                            mutation.copy(
+                                collectionId = collectionId,
+                                operation = MutationOperation.UPDATE,
+                                remoteHref = remoteHref,
+                                attemptedCreateHref = null,
+                                retryCount = mutation.retryCount + 1,
+                                lastError = collisionError,
+                                payloadJson = updatedPayloadJson,
+                            ),
+                        )
+                    }
                 }
             }
         }
@@ -955,6 +990,7 @@ class RoomTaskRepository(
         errorMessage: String,
         wasPreviouslyStaged: Boolean,
         incrementRetry: Boolean,
+        retryable: Boolean,
     ): Boolean = withContext(ioDispatcher) {
         accountWrites.write {
             database.withTransaction {
@@ -989,6 +1025,15 @@ class RoomTaskRepository(
                 if (expectedMutation != null && currentMutations.none { it.matchesExpectedMutation(expectedMutation) }) {
                     return@withTransaction false
                 }
+                if (retryable && !wasPreviouslyStaged && existing.task.syncState == SyncState.CONFLICT) {
+                    taskDao.updateSyncMetadata(
+                        id = taskId,
+                        syncState = SyncState.PENDING_CREATE,
+                        etag = existing.task.etag,
+                        remoteHref = existing.task.remoteHref,
+                        updatedAt = clockNow(),
+                    )
+                }
                 for (mut in currentMutations) {
                     val matches = mut.operation == MutationOperation.CREATE && (
                         expectedMutation == null || mut.matchesExpectedMutation(expectedMutation)
@@ -997,6 +1042,7 @@ class RoomTaskRepository(
                     if (matches && !wasPreviouslyStaged) {
                         outboxDao.upsert(
                             mut.copy(
+                                collectionId = existing.task.collectionId,
                                 attemptedCreateHref = null,
                                 retryCount = nextRetry,
                                 lastError = errorMessage,

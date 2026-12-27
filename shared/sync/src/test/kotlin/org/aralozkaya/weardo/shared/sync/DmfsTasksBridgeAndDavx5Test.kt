@@ -2207,6 +2207,244 @@ class DmfsTasksBridgeAndDavx5Test {
         }
 
     @Test
+    fun davx5_unassignedLocalCreateFailsAlarmPreflight_recoversAndSyncsWithoutLocalEdit() =
+        runTest(testDispatcher) {
+            val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+                .create(DmfsTasksContract.AUTHORITY).get()
+            val listId = provider.insertTaskList("DefaultTasks")
+            val collection = ContentResolverDmfsTasksBridge.collectionIdForList(listId)
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+            val trigger = Instant.parse("2028-07-01T08:00:00Z")
+
+            val localTask = taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "local-pf-recover",
+                    uid = "u-local-pf-recover",
+                    collectionId = "local",
+                    summary = "Unassigned with alarm",
+                    reminders = listOf(
+                        TaskReminder(
+                            id = "abs-lpr-1",
+                            offsetMinutes = 0,
+                            relation = ReminderRelation.START,
+                            action = ReminderAction.DISPLAY,
+                            triggerAt = trigger,
+                        ),
+                    ),
+                ),
+            )
+
+            provider.rejectAlarmsQuery = true
+            val failedOutcome = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+            assertThat(failedOutcome).isInstanceOf(SyncOutcome.Failure::class.java)
+            assertThat((failedOutcome as SyncOutcome.Failure).retryable).isTrue()
+
+            val pendingAfterFail = taskRepository.getPendingOperations().single { it.taskId == localTask.id }
+            assertThat(pendingAfterFail.collectionId).isEqualTo("local")
+            assertThat(pendingAfterFail.attemptedCreateHref).isNull()
+            assertThat(provider.allTaskRows()).isEmpty()
+
+            // Restore alarm access without editing the task; periodic sync retries cleanly.
+            provider.rejectAlarmsQuery = false
+            val recoveredOutcome = coordinator.syncNow(SyncTrigger.PERIODIC)
+            assertThat(recoveredOutcome).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(provider.allTaskRows()).hasSize(1)
+            assertThat(provider.allAlarmRows()).hasSize(1)
+            val synced = taskRepository.getTask(localTask.id)!!
+            assertThat(synced.syncState).isEqualTo(SyncState.SYNCED)
+            assertThat(synced.collectionId).isEqualTo(collection)
+            assertThat(taskRepository.getPendingOperations()).isEmpty()
+        }
+
+    @Test
+    fun davx5_keepLocalRetryableAlarmPreflightFailure_transitionsToPendingCreateForAutomaticSync() =
+        runTest(testDispatcher) {
+            val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+                .create(DmfsTasksContract.AUTHORITY).get()
+            val listId = provider.insertTaskList("Tasks")
+            val collection = ContentResolverDmfsTasksBridge.collectionIdForList(listId)
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+            val trigger = Instant.parse("2028-08-01T14:00:00Z")
+
+            // Unstaged CREATE in CONFLICT failing retryable preflight transitions back to PENDING_CREATE.
+            val task = taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "kl-pf-retry-1",
+                    uid = "u-kl-pf-retry-1",
+                    collectionId = "local",
+                    summary = "Retryable Keep Local",
+                    reminders = listOf(
+                        TaskReminder(
+                            id = "abs-kpr-1",
+                            offsetMinutes = 0,
+                            relation = ReminderRelation.START,
+                            action = ReminderAction.DISPLAY,
+                            triggerAt = trigger,
+                        ),
+                    ),
+                ),
+            )
+            taskRepository.markMutationConflict(task.id, "Prior conflict")
+            assertThat(taskRepository.getTask(task.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+
+            provider.rejectAlarmsQuery = true
+            val klOutcome = coordinator.resolveConflictKeepLocal(task.id)
+            assertThat(klOutcome).isInstanceOf(SyncOutcome.Failure::class.java)
+            assertThat((klOutcome as SyncOutcome.Failure).retryable).isTrue()
+
+            val afterFail = taskRepository.getTask(task.id)!!
+            assertThat(afterFail.syncState).isEqualTo(SyncState.PENDING_CREATE)
+            val mutAfterFail = taskRepository.getPendingOperations().single { it.taskId == task.id }
+            assertThat(mutAfterFail.attemptedCreateHref).isNull()
+            assertThat(mutAfterFail.collectionId).isEqualTo("local")
+
+            // Automatic periodic sync now pushes the task with its alarm cleanly.
+            provider.rejectAlarmsQuery = false
+            val periodicOutcome = coordinator.syncNow(SyncTrigger.PERIODIC)
+            assertThat(periodicOutcome).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(provider.allTaskRows()).hasSize(1)
+            assertThat(provider.allAlarmRows()).hasSize(1)
+            assertThat(taskRepository.getTask(task.id)?.syncState).isEqualTo(SyncState.SYNCED)
+            assertThat(taskRepository.getTask(task.id)?.collectionId).isEqualTo(collection)
+
+            // Previously staged CREATE in CONFLICT failing preflight stays CONFLICT (ambiguous outcome).
+            val stagedTask = taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "kl-pf-staged-2",
+                    uid = "u-kl-pf-staged-2",
+                    collectionId = collection,
+                    summary = "Previously staged conflict",
+                    reminders = listOf(
+                        TaskReminder(
+                            id = "abs-kpr-2",
+                            offsetMinutes = 0,
+                            relation = ReminderRelation.START,
+                            action = ReminderAction.DISPLAY,
+                            triggerAt = trigger,
+                        ),
+                    ),
+                ),
+            )
+            val stagedMut = taskRepository.getPendingOperations().single { it.taskId == stagedTask.id }
+            assertThat(taskRepository.stagePendingCreate(stagedTask.id, stagedMut.seqId, collection, attemptedHref = "")).isTrue()
+            taskRepository.markMutationConflict(stagedTask.id, "Ambiguous prior attempt")
+
+            provider.rejectAlarmsQuery = true
+            val stagedOutcome = coordinator.resolveConflictKeepLocal(stagedTask.id)
+            assertThat(stagedOutcome).isInstanceOf(SyncOutcome.Failure::class.java)
+            assertThat(taskRepository.getTask(stagedTask.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+            assertThat(taskRepository.getPendingOperations().single { it.taskId == stagedTask.id }.attemptedCreateHref)
+                .isEqualTo("")
+        }
+
+    @Test
+    fun davx5_unassignedCreateWithUnverifiedReminderCollidingWithDirtyDestTask_preservesCommittedHrefAndRepairsViaKeepLocal() =
+        runTest(testDispatcher) {
+            val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
+                .create(DmfsTasksContract.AUTHORITY).get()
+            val listId = provider.insertTaskList("Tasks")
+            val collection = ContentResolverDmfsTasksBridge.collectionIdForList(listId)
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.DAVX5_PROVIDER) }
+            val trigger = Instant.parse("2028-09-01T15:00:00Z")
+            val sharedUid = "u-collide-unver"
+
+            // Separate dirty CONFLICT task already occupying (collection, sharedUid, "") in Room.
+            val destTask = taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "dest-dirty-1",
+                    uid = sharedUid,
+                    collectionId = collection,
+                    summary = "Dirty destination task",
+                ),
+            )
+            taskRepository.markMutationConflict(destTask.id, "Destination conflict")
+
+            // Unassigned "local" task with the same UID and an eligible absolute reminder.
+            val localTask = taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "local-unver-collide",
+                    uid = sharedUid,
+                    collectionId = "local",
+                    summary = "Local unassigned task",
+                    reminders = listOf(
+                        TaskReminder(
+                            id = "abs-col-1",
+                            offsetMinutes = 0,
+                            relation = ReminderRelation.START,
+                            action = ReminderAction.DISPLAY,
+                            triggerAt = trigger,
+                        ),
+                    ),
+                ),
+            )
+
+            var failOnce = true
+            var committedRowId = -1L
+            val collidingBridge = object : DmfsTasksBridge by bridge {
+                override suspend fun createTaskWithCollection(task: TodoTask): DmfsUpsertResult? {
+                    val actual = bridge.createTaskWithCollection(task) ?: return null
+                    if (task.uid == sharedUid && failOnce) {
+                        failOnce = false
+                        committedRowId = actual.rowId.toLong()
+                        provider.delete(
+                            DmfsTasksContract.ALARMS_URI,
+                            "${DmfsTasksContract.Alarms.TASK_ID} = ?",
+                            arrayOf(actual.rowId),
+                        )
+                        return actual.copy(
+                            remindersVerified = false,
+                            reminderVerificationError = "DAVx5 did not store the absolute reminders.",
+                        )
+                    }
+                    return actual
+                }
+            }
+            val collidingCoordinator = DefaultSyncCoordinator(
+                taskRepository = taskRepository,
+                settingsRepository = settingsRepository,
+                calDavClient = CalDavClient(ioDispatcher = testDispatcher),
+                dmfsTasksBridge = collidingBridge,
+                ioDispatcher = testDispatcher,
+            )
+
+            val firstOutcome = collidingCoordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+            assertThat(firstOutcome).isInstanceOf(SyncOutcome.Failure::class.java)
+            assertThat((firstOutcome as SyncOutcome.Failure).retryable).isTrue()
+            val committedHref = "${DmfsTasksContract.TASKS_URI}/$committedRowId"
+
+            val localAfter = taskRepository.getTask(localTask.id)!!
+            assertThat(localAfter.collectionId).isEqualTo("local")
+            assertThat(localAfter.syncState).isEqualTo(SyncState.CONFLICT)
+            assertThat(localAfter.remoteHref).isEqualTo(committedHref)
+            val localMut = taskRepository.getPendingOperations().single { it.taskId == localTask.id }
+            assertThat(localMut.operation).isEqualTo(MutationOperation.UPDATE)
+            assertThat(localMut.collectionId).isEqualTo(collection)
+            assertThat(localMut.remoteHref).isEqualTo(committedHref)
+            assertThat(localMut.attemptedCreateHref).isNull()
+            assertThat(taskRepository.getTask(destTask.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+
+            // Keep Local while destTask is still dirty updates committedRowId in place (restoring alarm)
+            // and returns PartialConflict rather than claiming Success.
+            val midOutcome = coordinator.resolveConflictKeepLocal(localTask.id)
+            assertThat(midOutcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            assertThat(provider.allTaskRows()).hasSize(1)
+            assertThat(provider.allTaskRows().single()[DmfsTasksContract.Tasks.ID]).isEqualTo(committedRowId)
+            assertThat(provider.allAlarmRows()).hasSize(1)
+            assertThat(taskRepository.getTask(localTask.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+
+            // Removing the dirty destination task lets Keep Local finalize migration and sync cleanly.
+            taskRepository.deleteLocalTask(destTask.id)
+            val finalOutcome = coordinator.resolveConflictKeepLocal(localTask.id)
+            assertThat(finalOutcome).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(provider.allTaskRows()).hasSize(1)
+            assertThat(provider.allTaskRows().single()[DmfsTasksContract.Tasks.ID]).isEqualTo(committedRowId)
+            assertThat(provider.allAlarmRows()).hasSize(1)
+            assertThat(taskRepository.getTask(localTask.id)?.syncState).isEqualTo(SyncState.SYNCED)
+            assertThat(taskRepository.getTask(localTask.id)?.collectionId).isEqualTo(collection)
+            assertThat(taskRepository.getPendingOperations()).isEmpty()
+        }
+
+    @Test
     fun davx5_keepLocalUnverifiedReminder_transitionsConflictToPendingUpdateForPeriodicRetry() =
         runTest(testDispatcher) {
             val provider = Robolectric.buildContentProvider(TestDmfsProvider::class.java)
