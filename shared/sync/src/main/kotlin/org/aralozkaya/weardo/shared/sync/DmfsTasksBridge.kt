@@ -8,6 +8,7 @@ import android.content.OperationApplicationException
 import android.database.Cursor
 import android.net.Uri
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import org.aralozkaya.weardo.shared.model.ReminderAction
 import org.aralozkaya.weardo.shared.model.ReminderRelation
@@ -354,66 +355,68 @@ class ContentResolverDmfsTasksBridge(
         }
         val targetListId = resolveTargetListId(task.collectionId) ?: return@withContext null
         val resolvedCollectionId = collectionIdForList(targetListId)
-        // A concurrent provider client can invalidate retained rows. The batch asserts them; re-read and retry.
-        var attempt = 1
-        var rowId: Long
-        var inserted: Boolean
-        while (true) {
-            try {
-                val written = writeTaskRows(task, targetListId, createOnly, expectedRemoteHref)
-                if (written.replaced) {
-                    return@withContext DmfsUpsertResult(
-                        rowId = if (written.rowId > 0) written.rowId.toString() else "",
-                        collectionId = resolvedCollectionId,
-                        created = false,
-                        replaced = true,
-                    )
-                }
-                rowId = written.rowId
-                inserted = written.inserted
-                break
-            } catch (ex: OperationApplicationException) {
-                if (attempt++ >= MAX_BATCH_ATTEMPTS) throw ex
-            }
-        }
-        if (createOnly && !inserted) {
-            return@withContext DmfsUpsertResult(
-                rowId = rowId.toString(),
-                collectionId = resolvedCollectionId,
-                created = false,
-            )
-        }
-        if (absoluteTimes.isNotEmpty()) {
-            val verificationError = try {
-                val stored = mutableListOf<Long>()
-                queryAlarms().use { cursor ->
-                    while (cursor.moveToNext()) {
-                        if (cursor.getLongOrNull(DmfsTasksContract.Alarms.TASK_ID) == rowId) {
-                            cursor.getLongOrNull(DmfsTasksContract.Alarms.ALARM_TIME)?.let(stored::add)
-                        }
+        withContext(NonCancellable) {
+            // A concurrent provider client can invalidate retained rows. The batch asserts them; re-read and retry.
+            var attempt = 1
+            var rowId: Long
+            var inserted: Boolean
+            while (true) {
+                try {
+                    val written = writeTaskRows(task, targetListId, createOnly, expectedRemoteHref)
+                    if (written.replaced) {
+                        return@withContext DmfsUpsertResult(
+                            rowId = if (written.rowId > 0) written.rowId.toString() else "",
+                            collectionId = resolvedCollectionId,
+                            created = false,
+                            replaced = true,
+                        )
                     }
+                    rowId = written.rowId
+                    inserted = written.inserted
+                    break
+                } catch (ex: OperationApplicationException) {
+                    if (attempt++ >= MAX_BATCH_ATTEMPTS) throw ex
                 }
-                if (absoluteTimes.all { stored.remove(it) }) {
-                    null
-                } else {
-                    "DAVx5 did not store the absolute reminders."
-                }
-            } catch (ce: kotlinx.coroutines.CancellationException) {
-                throw ce
-            } catch (ex: Exception) {
-                ex.message?.takeIf { it.isNotBlank() } ?: "Could not verify DAVx5 absolute reminders."
             }
-            if (verificationError != null) {
+            if (createOnly && !inserted) {
                 return@withContext DmfsUpsertResult(
                     rowId = rowId.toString(),
                     collectionId = resolvedCollectionId,
-                    created = inserted,
-                    remindersVerified = false,
-                    reminderVerificationError = verificationError,
+                    created = false,
                 )
             }
+            if (absoluteTimes.isNotEmpty()) {
+                val verificationError = try {
+                    val stored = mutableListOf<Long>()
+                    queryAlarms().use { cursor ->
+                        while (cursor.moveToNext()) {
+                            if (cursor.getLongOrNull(DmfsTasksContract.Alarms.TASK_ID) == rowId) {
+                                cursor.getLongOrNull(DmfsTasksContract.Alarms.ALARM_TIME)?.let(stored::add)
+                            }
+                        }
+                    }
+                    if (absoluteTimes.all { stored.remove(it) }) {
+                        null
+                    } else {
+                        "DAVx5 did not store the absolute reminders."
+                    }
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (ex: Exception) {
+                    ex.message?.takeIf { it.isNotBlank() } ?: "Could not verify DAVx5 absolute reminders."
+                }
+                if (verificationError != null) {
+                    return@withContext DmfsUpsertResult(
+                        rowId = rowId.toString(),
+                        collectionId = resolvedCollectionId,
+                        created = inserted,
+                        remindersVerified = false,
+                        reminderVerificationError = verificationError,
+                    )
+                }
+            }
+            DmfsUpsertResult(rowId = rowId.toString(), collectionId = resolvedCollectionId, created = inserted)
         }
-        DmfsUpsertResult(rowId = rowId.toString(), collectionId = resolvedCollectionId, created = inserted)
     }
 
     private fun writeTaskRows(

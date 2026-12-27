@@ -576,12 +576,17 @@ class DefaultSyncCoordinator(
                             )
                             if (isCreateConflict && !upsertResult.created) {
                                 val reason = "A task with UID ${task.uid} already exists in DAVx5. Remove the duplicate or accept the provider version."
-                                taskRepository.markMutationConflict(
-                                    taskId = task.id,
-                                    errorMessage = reason,
-                                    expectedMutation = stagedMutation,
-                                    clearStagedCreate = !wasPreviouslyStaged,
-                                )
+                                val retiredCancelled = withContext(NonCancellable) {
+                                    taskRepository.recordRejectedCreateAttempt(
+                                        taskId = task.id,
+                                        expectedMutation = stagedMutation,
+                                        errorMessage = reason,
+                                        wasPreviouslyStaged = wasPreviouslyStaged,
+                                    )
+                                }
+                                if (retiredCancelled) {
+                                    return@withSyncAccount syncNowInternal(SyncTrigger.LOCAL_MUTATION)
+                                }
                                 return@withSyncAccount SyncOutcome.PartialConflict(
                                     conflictCount = 1,
                                     message = reason,
@@ -613,12 +618,17 @@ class DefaultSyncCoordinator(
                                     )
                                 if (!recreated.created) {
                                     val reason = "Original DAVx5 task row for ${task.uid} was replaced or removed."
-                                    taskRepository.markMutationConflict(
-                                        taskId = task.id,
-                                        errorMessage = reason,
-                                        expectedMutation = stagedMutation,
-                                        clearStagedCreate = true,
-                                    )
+                                    val retiredCancelled = withContext(NonCancellable) {
+                                        taskRepository.recordRejectedCreateAttempt(
+                                            taskId = task.id,
+                                            expectedMutation = stagedMutation,
+                                            errorMessage = reason,
+                                            wasPreviouslyStaged = false,
+                                        )
+                                    }
+                                    if (retiredCancelled) {
+                                        return@withSyncAccount syncNowInternal(SyncTrigger.LOCAL_MUTATION)
+                                    }
                                     return@withSyncAccount SyncOutcome.PartialConflict(
                                         conflictCount = 1,
                                         message = reason,
@@ -1985,7 +1995,9 @@ class DefaultSyncCoordinator(
                             if (!upsertResult.remindersVerified && !cancelledCreate) {
                                 val reason = upsertResult.reminderVerificationError
                                     ?: "DAVx5 did not store the absolute reminders."
-                                return SyncOutcome.Failure(reason = reason, retryable = true)
+                                blockedTaskIds += mutation.taskId
+                                blockedFailure = blockedFailure ?: SyncOutcome.Failure(reason = reason, retryable = true)
+                                continue
                             }
                             pushedCount++
                         } else {
