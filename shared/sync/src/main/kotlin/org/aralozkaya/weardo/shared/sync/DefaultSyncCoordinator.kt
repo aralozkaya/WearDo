@@ -353,7 +353,7 @@ class DefaultSyncCoordinator(
                                 if (!taskRepository.stageCalDavCreate(task.id, pendingUpdate.seqId, effectiveCollectionUrl, resolvedHref)) {
                                     return@withSyncAccount syncNowInternal(SyncTrigger.LOCAL_MUTATION)
                                 }
-                                stagedMutation = pendingUpdate.copy(collectionId = effectiveCollectionUrl)
+                                stagedMutation = pendingUpdate.copy(collectionId = effectiveCollectionUrl, attemptedCreateHref = resolvedHref)
                             }
                             val (normalizedNewEtag, effectiveHref, cancelledNewCreate) = settingsRepository.withRemoteWrite {
                                 val upsertResult = calDavClient.upsertTaskWithUrl(
@@ -491,6 +491,9 @@ class DefaultSyncCoordinator(
                             retryable = false,
                         )
                     }
+                    var activeStagedMutation: PendingMutation? = null
+                    var activeCreateWasPreviouslyStaged = false
+                    var isActiveCreateAttempt = false
                     try {
                         if (isDeleteConflict) {
                             val resolvedCol = if (targetCollectionId == "local") {
@@ -554,6 +557,11 @@ class DefaultSyncCoordinator(
                             } else {
                                 targetCollectionId
                             }
+                            if (isCreateConflict) {
+                                isActiveCreateAttempt = true
+                                activeCreateWasPreviouslyStaged = wasPreviouslyStaged
+                                activeStagedMutation = pendingUpdate
+                            }
                             if (isCreateConflict &&
                                 pendingUpdate != null &&
                                 stagedCollectionId.startsWith(ContentResolverDmfsTasksBridge.COLLECTION_PREFIX)
@@ -562,6 +570,7 @@ class DefaultSyncCoordinator(
                                     return@withSyncAccount syncNowInternal(SyncTrigger.LOCAL_MUTATION)
                                 }
                                 stagedMutation = pendingUpdate.copy(collectionId = stagedCollectionId, attemptedCreateHref = "")
+                                activeStagedMutation = stagedMutation
                             }
                             val targetTask = task.copy(collectionId = stagedCollectionId)
                             var upsertResult = (if (isCreateConflict) {
@@ -570,10 +579,27 @@ class DefaultSyncCoordinator(
                                 val expectedRemoteHref = pendingUpdate?.remoteHref?.takeIf { it.isNotBlank() }
                                     ?: task.remoteHref?.takeIf { it.isNotBlank() }
                                 bridge.updateTaskWithCollection(targetTask, expectedRemoteHref)
-                            }) ?: return@withSyncAccount SyncOutcome.Failure(
-                                reason = "Target DAVx5 task list is unavailable or disabled.",
-                                retryable = false,
-                            )
+                            }) ?: run {
+                                val reason = "Target DAVx5 task list is unavailable or disabled."
+                                if (isActiveCreateAttempt) {
+                                    val retiredCancelled = withContext(NonCancellable) {
+                                        taskRepository.recordNoWriteCreateFailure(
+                                            taskId = task.id,
+                                            expectedMutation = activeStagedMutation,
+                                            errorMessage = reason,
+                                            wasPreviouslyStaged = activeCreateWasPreviouslyStaged,
+                                            incrementRetry = false,
+                                        )
+                                    }
+                                    if (retiredCancelled) {
+                                        return@withSyncAccount syncNowInternal(SyncTrigger.LOCAL_MUTATION)
+                                    }
+                                }
+                                return@withSyncAccount SyncOutcome.Failure(
+                                    reason = reason,
+                                    retryable = false,
+                                )
+                            }
                             if (isCreateConflict && !upsertResult.created) {
                                 val reason = "A task with UID ${task.uid} already exists in DAVx5. Remove the duplicate or accept the provider version."
                                 val retiredCancelled = withContext(NonCancellable) {
@@ -612,12 +638,32 @@ class DefaultSyncCoordinator(
                                         attemptedCreateHref = "",
                                     )
                                     effectiveOperation = MutationOperation.CREATE
+                                    isActiveCreateAttempt = true
+                                    activeCreateWasPreviouslyStaged = false
+                                    activeStagedMutation = stagedMutation
                                 }
                                 val recreated = bridge.createTaskWithCollection(targetTask.copy(remoteHref = null))
-                                    ?: return@withSyncAccount SyncOutcome.Failure(
-                                        reason = "Target DAVx5 task list is unavailable or disabled.",
-                                        retryable = false,
-                                    )
+                                    ?: run {
+                                        val reason = "Target DAVx5 task list is unavailable or disabled."
+                                        if (isActiveCreateAttempt) {
+                                            val retiredCancelled = withContext(NonCancellable) {
+                                                taskRepository.recordNoWriteCreateFailure(
+                                                    taskId = task.id,
+                                                    expectedMutation = activeStagedMutation,
+                                                    errorMessage = reason,
+                                                    wasPreviouslyStaged = activeCreateWasPreviouslyStaged,
+                                                    incrementRetry = false,
+                                                )
+                                            }
+                                            if (retiredCancelled) {
+                                                return@withSyncAccount syncNowInternal(SyncTrigger.LOCAL_MUTATION)
+                                            }
+                                        }
+                                        return@withSyncAccount SyncOutcome.Failure(
+                                            reason = reason,
+                                            retryable = false,
+                                        )
+                                    }
                                 if (!recreated.created) {
                                     val reason = "Original DAVx5 task row for ${task.uid} was replaced or removed."
                                     val retiredCancelled = withContext(NonCancellable) {
@@ -715,11 +761,41 @@ class DefaultSyncCoordinator(
                             }
                         }
                     } catch (ex: DmfsBatchTooLargeException) {
-                        SyncOutcome.Failure(checkNotNull(ex.message), retryable = false)
+                        val reason = checkNotNull(ex.message)
+                        if (isActiveCreateAttempt) {
+                            val retiredCancelled = withContext(NonCancellable) {
+                                taskRepository.recordNoWriteCreateFailure(
+                                    taskId = task.id,
+                                    expectedMutation = activeStagedMutation,
+                                    errorMessage = reason,
+                                    wasPreviouslyStaged = activeCreateWasPreviouslyStaged,
+                                    incrementRetry = false,
+                                )
+                            }
+                            if (retiredCancelled) {
+                                return@withSyncAccount syncNowInternal(SyncTrigger.LOCAL_MUTATION)
+                            }
+                        }
+                        SyncOutcome.Failure(reason, retryable = false)
                     } catch (ex: DmfsAlarmPreflightException) {
+                        val reason = ex.message?.takeIf { it.isNotBlank() }
+                            ?: "Could not read DAVx5 alarms before writing task."
+                        if (isActiveCreateAttempt) {
+                            val retiredCancelled = withContext(NonCancellable) {
+                                taskRepository.recordNoWriteCreateFailure(
+                                    taskId = task.id,
+                                    expectedMutation = activeStagedMutation,
+                                    errorMessage = reason,
+                                    wasPreviouslyStaged = activeCreateWasPreviouslyStaged,
+                                    incrementRetry = false,
+                                )
+                            }
+                            if (retiredCancelled) {
+                                return@withSyncAccount syncNowInternal(SyncTrigger.LOCAL_MUTATION)
+                            }
+                        }
                         SyncOutcome.Failure(
-                            reason = ex.message?.takeIf { it.isNotBlank() }
-                                ?: "Could not read DAVx5 alarms before writing task.",
+                            reason = reason,
                             retryable = ex.retryable,
                         )
                     } catch (_: SecurityException) {
@@ -1322,7 +1398,7 @@ class DefaultSyncCoordinator(
                                 if (!taskRepository.stageCalDavCreate(mutation.taskId, mutation.seqId, collectionUrl, resolvedHref)) {
                                     continue
                                 }
-                                stagedMutation = mutation.copy(collectionId = collectionUrl)
+                                stagedMutation = mutation.copy(collectionId = collectionUrl, attemptedCreateHref = resolvedHref)
                             }
                             val (normalizedNewEtag, effectiveHref, cancelledCreate) = settingsRepository.withRemoteWrite {
                                 val upsertResult = calDavClient.upsertTaskWithUrl(
@@ -1792,6 +1868,9 @@ class DefaultSyncCoordinator(
             if (currentTask?.syncState == SyncState.CONFLICT) {
                 continue
             }
+            var activeStagedMutation: PendingMutation? = null
+            var activeCreateWasPreviouslyStaged = false
+            var isActiveCreateAttempt = false
             try {
                 when (mutation.operation) {
                     MutationOperation.CREATE,
@@ -1822,6 +1901,9 @@ class DefaultSyncCoordinator(
                         var stagedMutation = mutation
                         val wasPreviouslyStaged = mutation.attemptedCreateHref != null
                         val upsertResult = if (mutation.operation == MutationOperation.CREATE) {
+                            isActiveCreateAttempt = true
+                            activeCreateWasPreviouslyStaged = wasPreviouslyStaged
+                            activeStagedMutation = mutation
                             val stagedCollectionId = if (effectivePayload.collectionId == "local") {
                                 bridge.resolveTargetCollectionId("local") ?: "local"
                             } else {
@@ -1831,7 +1913,8 @@ class DefaultSyncCoordinator(
                                 if (!taskRepository.stagePendingCreate(mutation.taskId, mutation.seqId, stagedCollectionId, attemptedHref = "")) {
                                     continue
                                 }
-                                stagedMutation = mutation.copy(collectionId = stagedCollectionId)
+                                stagedMutation = mutation.copy(collectionId = stagedCollectionId, attemptedCreateHref = "")
+                                activeStagedMutation = stagedMutation
                             }
                             val payloadForBridge = if (stagedCollectionId != effectivePayload.collectionId) {
                                 effectivePayload.copy(collectionId = stagedCollectionId)
@@ -1982,7 +2065,10 @@ class DefaultSyncCoordinator(
                                                 taskRepository.markMutationRetry(pendingDeleteSeqId, reason)
                                             }
                                             blockedTaskIds += mutation.taskId
-                                            blockedFailure = blockedFailure ?: SyncOutcome.Failure(reason = reason, retryable = true)
+                                            blockedFailure = mergeBlockedFailure(
+                                                blockedFailure,
+                                                SyncOutcome.Failure(reason = reason, retryable = true),
+                                            )
                                             continue
                                         }
                                     }
@@ -2008,15 +2094,34 @@ class DefaultSyncCoordinator(
                                     effectivePayload.copy(collectionId = resolvedCollectionId),
                                 )
                                 blockedTaskIds += mutation.taskId
-                                blockedFailure = blockedFailure ?: SyncOutcome.Failure(reason = reason, retryable = true)
+                                blockedFailure = mergeBlockedFailure(
+                                    blockedFailure,
+                                    SyncOutcome.Failure(reason = reason, retryable = true),
+                                )
                                 continue
                             }
                             pushedCount++
                         } else {
                             val reason = "Target DAVx5 task list is unavailable or disabled."
-                            taskRepository.markMutationRetry(mutation.seqId, reason)
+                            if (isActiveCreateAttempt) {
+                                val retiredCancelled = withContext(NonCancellable) {
+                                    taskRepository.recordNoWriteCreateFailure(
+                                        taskId = mutation.taskId,
+                                        expectedMutation = activeStagedMutation ?: mutation,
+                                        errorMessage = reason,
+                                        wasPreviouslyStaged = activeCreateWasPreviouslyStaged,
+                                        incrementRetry = true,
+                                    )
+                                }
+                                if (retiredCancelled) continue
+                            } else {
+                                taskRepository.markMutationRetry(mutation.seqId, reason)
+                            }
                             blockedTaskIds += mutation.taskId
-                            blockedFailure = blockedFailure ?: SyncOutcome.Failure(reason = reason, retryable = false)
+                            blockedFailure = mergeBlockedFailure(
+                                blockedFailure,
+                                SyncOutcome.Failure(reason = reason, retryable = false),
+                            )
                         }
                     }
                     MutationOperation.DELETE -> {
@@ -2038,7 +2143,10 @@ class DefaultSyncCoordinator(
                                 val reason = "Target DAVx5 task list is unavailable or disabled."
                                 taskRepository.markMutationRetry(mutation.seqId, reason)
                                 blockedTaskIds += mutation.taskId
-                                blockedFailure = blockedFailure ?: SyncOutcome.Failure(reason = reason, retryable = false)
+                                blockedFailure = mergeBlockedFailure(
+                                    blockedFailure,
+                                    SyncOutcome.Failure(reason = reason, retryable = false),
+                                )
                                 continue
                             }
                             val matches = collectionTasks.filter {
@@ -2083,26 +2191,61 @@ class DefaultSyncCoordinator(
                                 val reason = "DAVx5 provider failed to delete task ${mutation.taskUid}."
                                 taskRepository.markMutationRetry(mutation.seqId, reason)
                                 blockedTaskIds += mutation.taskId
-                                blockedFailure = blockedFailure ?: SyncOutcome.Failure(reason = reason, retryable = true)
+                                blockedFailure = mergeBlockedFailure(
+                                    blockedFailure,
+                                    SyncOutcome.Failure(reason = reason, retryable = true),
+                                )
                             }
                         }
                     }
                 }
             } catch (ex: DmfsBatchTooLargeException) {
                 val reason = checkNotNull(ex.message)
-                taskRepository.markMutationRetry(mutation.seqId, reason)
+                if (isActiveCreateAttempt) {
+                    val retiredCancelled = withContext(NonCancellable) {
+                        taskRepository.recordNoWriteCreateFailure(
+                            taskId = mutation.taskId,
+                            expectedMutation = activeStagedMutation ?: mutation,
+                            errorMessage = reason,
+                            wasPreviouslyStaged = activeCreateWasPreviouslyStaged,
+                            incrementRetry = true,
+                        )
+                    }
+                    if (retiredCancelled) continue
+                } else {
+                    taskRepository.markMutationRetry(mutation.seqId, reason)
+                }
                 blockedTaskIds += mutation.taskId
-                blockedFailure = blockedFailure ?: SyncOutcome.Failure(reason, retryable = false)
+                blockedFailure = mergeBlockedFailure(
+                    blockedFailure,
+                    SyncOutcome.Failure(reason, retryable = false),
+                )
             } catch (ex: DmfsAlarmPreflightException) {
                 val reason = ex.message?.takeIf { it.isNotBlank() }
                     ?: "Could not read DAVx5 alarms before writing task."
-                taskRepository.markMutationRetry(mutation.seqId, reason)
+                if (isActiveCreateAttempt) {
+                    val retiredCancelled = withContext(NonCancellable) {
+                        taskRepository.recordNoWriteCreateFailure(
+                            taskId = mutation.taskId,
+                            expectedMutation = activeStagedMutation ?: mutation,
+                            errorMessage = reason,
+                            wasPreviouslyStaged = activeCreateWasPreviouslyStaged,
+                            incrementRetry = true,
+                        )
+                    }
+                    if (retiredCancelled) continue
+                } else {
+                    taskRepository.markMutationRetry(mutation.seqId, reason)
+                }
                 if (mutation.collectionId.startsWith(ContentResolverDmfsTasksBridge.COLLECTION_PREFIX)) {
                     val recId = (mutation.payload ?: currentTask)?.recurrenceId.orEmpty()
                     unverifiedReminderTaskRefs += WearTaskRef(mutation.collectionId, mutation.taskUid, recId)
                 }
                 blockedTaskIds += mutation.taskId
-                blockedFailure = blockedFailure ?: SyncOutcome.Failure(reason = reason, retryable = ex.retryable)
+                blockedFailure = mergeBlockedFailure(
+                    blockedFailure,
+                    SyncOutcome.Failure(reason = reason, retryable = ex.retryable),
+                )
             } catch (_: SecurityException) {
                 return SyncOutcome.Failure(
                     reason = "Permission denied writing to org.dmfs.tasks provider.",
@@ -2767,6 +2910,15 @@ class DefaultSyncCoordinator(
             val remoteHref = task.remoteHref?.trim()?.takeIf { it.isNotEmpty() }
             remoteHref ?: "${collectionUrl.trimEnd('/')}/${URLEncoder.encode(task.uid, StandardCharsets.UTF_8.name())}.ics"
         }
+
+    private fun mergeBlockedFailure(
+        current: SyncOutcome.Failure?,
+        next: SyncOutcome.Failure,
+    ): SyncOutcome.Failure = when {
+        current == null -> next
+        !current.retryable && next.retryable -> next
+        else -> current
+    }
 
     private fun failureFromException(
         ex: Throwable,

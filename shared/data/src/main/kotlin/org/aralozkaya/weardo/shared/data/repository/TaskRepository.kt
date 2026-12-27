@@ -109,6 +109,13 @@ interface TaskRepository {
         errorMessage: String,
         wasPreviouslyStaged: Boolean,
     ): Boolean = false
+    suspend fun recordNoWriteCreateFailure(
+        taskId: String,
+        expectedMutation: PendingMutation?,
+        errorMessage: String,
+        wasPreviouslyStaged: Boolean,
+        incrementRetry: Boolean = true,
+    ): Boolean = false
     suspend fun markMutationConflict(
         taskId: String,
         errorMessage: String? = null,
@@ -863,6 +870,16 @@ class RoomTaskRepository(
         }
     }
 
+    private fun PendingMutationEntity.matchesExpectedMutation(expected: PendingMutation): Boolean =
+        operation == expected.operation &&
+            collectionId == expected.collectionId && (
+            seqId == expected.seqId || (
+                expected.operation == MutationOperation.CREATE &&
+                    expected.attemptedCreateHref != null &&
+                    attemptedCreateHref == expected.attemptedCreateHref
+                )
+            )
+
     override suspend fun recordRejectedCreateAttempt(
         taskId: String,
         expectedMutation: PendingMutation?,
@@ -903,16 +920,7 @@ class RoomTaskRepository(
                     outboxDao.setLastErrorForTask(taskId, errorMessage)
                     return@withTransaction false
                 }
-                fun PendingMutationEntity.matchesRejectedCreateAttempt(expected: PendingMutation): Boolean =
-                    operation == expected.operation &&
-                        collectionId == expected.collectionId && (
-                        seqId == expected.seqId || (
-                            expected.operation == MutationOperation.CREATE &&
-                                expected.attemptedCreateHref != null &&
-                                attemptedCreateHref == expected.attemptedCreateHref
-                            )
-                        )
-                if (expectedMutation != null && currentMutations.none { it.matchesRejectedCreateAttempt(expectedMutation) }) {
+                if (expectedMutation != null && currentMutations.none { it.matchesExpectedMutation(expectedMutation) }) {
                     return@withTransaction false
                 }
                 taskDao.updateSyncMetadata(
@@ -925,7 +933,7 @@ class RoomTaskRepository(
                 if (!wasPreviouslyStaged) {
                     for (mut in currentMutations) {
                         val matches = mut.operation == MutationOperation.CREATE && (
-                            expectedMutation == null || mut.matchesRejectedCreateAttempt(expectedMutation)
+                            expectedMutation == null || mut.matchesExpectedMutation(expectedMutation)
                             )
                         if (matches) {
                             outboxDao.upsert(mut.copy(attemptedCreateHref = null, lastError = errorMessage))
@@ -935,6 +943,73 @@ class RoomTaskRepository(
                     }
                 } else {
                     outboxDao.setLastErrorForTask(taskId, errorMessage)
+                }
+                false
+            }
+        }
+    }
+
+    override suspend fun recordNoWriteCreateFailure(
+        taskId: String,
+        expectedMutation: PendingMutation?,
+        errorMessage: String,
+        wasPreviouslyStaged: Boolean,
+        incrementRetry: Boolean,
+    ): Boolean = withContext(ioDispatcher) {
+        accountWrites.write {
+            database.withTransaction {
+                val existing = taskDao.getTaskById(taskId)
+                val currentMutations = outboxDao.getForTask(taskId)
+                if (existing == null) {
+                    return@withTransaction if (!wasPreviouslyStaged) {
+                        outboxDao.deleteForTask(taskId)
+                        true
+                    } else {
+                        false
+                    }
+                }
+                val pendingDelete = currentMutations.lastOrNull { it.operation == MutationOperation.DELETE }
+                if (existing.task.syncState == SyncState.PENDING_DELETE || pendingDelete != null) {
+                    if (!wasPreviouslyStaged &&
+                        pendingDelete != null &&
+                        pendingDelete.remoteHref == null &&
+                        pendingDelete.attemptedCreateHref != null
+                    ) {
+                        outboxDao.deleteForTask(taskId)
+                        taskDao.deleteTaskById(taskId)
+                        return@withTransaction true
+                    }
+                    if (incrementRetry && pendingDelete != null) {
+                        outboxDao.incrementRetry(pendingDelete.seqId, errorMessage)
+                    } else {
+                        outboxDao.setLastErrorForTask(taskId, errorMessage)
+                    }
+                    return@withTransaction false
+                }
+                if (expectedMutation != null && currentMutations.none { it.matchesExpectedMutation(expectedMutation) }) {
+                    return@withTransaction false
+                }
+                for (mut in currentMutations) {
+                    val matches = mut.operation == MutationOperation.CREATE && (
+                        expectedMutation == null || mut.matchesExpectedMutation(expectedMutation)
+                        )
+                    val nextRetry = if (incrementRetry) mut.retryCount + 1 else mut.retryCount
+                    if (matches && !wasPreviouslyStaged) {
+                        outboxDao.upsert(
+                            mut.copy(
+                                attemptedCreateHref = null,
+                                retryCount = nextRetry,
+                                lastError = errorMessage,
+                            ),
+                        )
+                    } else {
+                        outboxDao.upsert(
+                            mut.copy(
+                                retryCount = nextRetry,
+                                lastError = errorMessage,
+                            ),
+                        )
+                    }
                 }
                 false
             }
@@ -952,11 +1027,9 @@ class RoomTaskRepository(
             database.withTransaction {
                 val existing = taskDao.getTaskById(taskId) ?: return@withTransaction false
                 val currentMutations = outboxDao.getForTask(taskId)
-                if (expectedMutation != null && currentMutations.none {
-                        it.seqId == expectedMutation.seqId && it.operation == expectedMutation.operation &&
-                            it.collectionId == expectedMutation.collectionId
-                    }
-                ) return@withTransaction false
+                if (expectedMutation != null && currentMutations.none { it.matchesExpectedMutation(expectedMutation) }) {
+                    return@withTransaction false
+                }
                 taskDao.updateSyncMetadata(
                     id = taskId,
                     syncState = SyncState.CONFLICT,
@@ -967,10 +1040,7 @@ class RoomTaskRepository(
                 if (clearStagedCreate) {
                     for (mut in currentMutations) {
                         val matches = mut.operation == MutationOperation.CREATE && (
-                            expectedMutation == null || (
-                                mut.seqId == expectedMutation.seqId &&
-                                    mut.collectionId == expectedMutation.collectionId
-                                )
+                            expectedMutation == null || mut.matchesExpectedMutation(expectedMutation)
                             )
                         if (matches) {
                             outboxDao.upsert(mut.copy(attemptedCreateHref = null, lastError = errorMessage))
