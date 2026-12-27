@@ -205,11 +205,14 @@ class DefaultSyncCoordinator(
 
                     var pendingUpdate = pendingForTask.lastOrNull { it.operation != MutationOperation.DELETE }
                     val deferredMigration = taskRepository.getDeferredCollectionMigration(task.id)
+                    val redirectedCollections = settingsRepository.getRedirectedCollectionUrls()
+                    val fallbackCollection = targetCollections.firstOrNull { it !in redirectedCollections }
+                        ?: targetCollections.firstOrNull()
                     val collectionUrl = deferredMigration?.newCollectionId
                         ?: (if (isDeleteConflict) pendingDelete?.collectionId else pendingUpdate?.collectionId)
                             ?.takeUnless { it == "local" }
                         ?: task.collectionId.takeUnless { it == "local" }
-                        ?: targetCollections.firstOrNull()
+                        ?: fallbackCollection
                         ?: return@withSyncAccount syncNowInternal(SyncTrigger.LOCAL_MUTATION)
 
                     if (collectionUrl !in targetCollections) {
@@ -1377,7 +1380,8 @@ class DefaultSyncCoordinator(
                     }
                 }
             }
-            val defaultCollectionUrl = targetCollections.first()
+            val redirectedCollections = settingsRepository.getRedirectedCollectionUrls()
+            val defaultCollectionUrl = targetCollections.firstOrNull { it !in redirectedCollections }
 
             val pendingMutations = taskRepository.getPendingOperations()
             for (mutation in pendingMutations) {
@@ -1399,7 +1403,14 @@ class DefaultSyncCoordinator(
                     }
                     mutation.collectionId
                 } else if (mutation.collectionId == "local") {
-                    defaultCollectionUrl
+                    defaultCollectionUrl ?: run {
+                        val reason = "Default calendar moved via redirect. Confirm the destination calendar before syncing unassigned tasks."
+                        if (taskRepository.markMutationConflict(mutation.taskId, reason, mutation)) {
+                            conflictCount++
+                            lastConflictMessage = reason
+                        }
+                        continue
+                    }
                 } else {
                     taskRepository.markMutationRetry(mutation.seqId, "Queued mutation belongs to a different provider.")
                     continue
