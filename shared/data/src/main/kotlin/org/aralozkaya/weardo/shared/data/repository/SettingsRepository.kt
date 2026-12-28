@@ -131,6 +131,7 @@ interface SettingsRepository {
         canApply: (SyncConfig) -> Boolean,
         transform: (SyncConfig) -> SyncConfig,
         moveId: String = java.util.UUID.randomUUID().toString(),
+        wasDefaultCollection: Boolean = false,
     ): SyncConfig? {
         var committed: SyncConfig? = null
         updateSyncConfig { current ->
@@ -151,6 +152,7 @@ interface SettingsRepository {
     }
     suspend fun getRedirectedCollectionUrls(): Set<String> = emptySet()
     suspend fun confirmRedirectedCollections(urls: Collection<String>) {}
+    suspend fun getDefaultCollectionUrl(): String? = null
     fun observeAppSettings(): Flow<AppSettings>
     suspend fun getAppSettings(): AppSettings
     suspend fun updateAppSettings(transform: (AppSettings) -> AppSettings)
@@ -185,6 +187,7 @@ class DataStoreSettingsRepository(
         val selectedCollections = stringSetPreferencesKey("sync_selected_collections")
         val pendingCollectionMoves = stringPreferencesKey("sync_pending_collection_moves")
         val redirectedCollections = stringSetPreferencesKey("sync_redirected_collections")
+        val defaultCollection = stringPreferencesKey("sync_default_collection")
         val periodicIntervalMinutes = intPreferencesKey("sync_periodic_interval_minutes")
         val periodicSyncEnabled = booleanPreferencesKey("sync_periodic_enabled")
         val relayWithdrawal = stringPreferencesKey("sync_relay_withdrawal")
@@ -293,6 +296,7 @@ class DataStoreSettingsRepository(
         canApply: (SyncConfig) -> Boolean,
         transform: (SyncConfig) -> SyncConfig,
         moveId: String,
+        wasDefaultCollection: Boolean,
     ): SyncConfig? = accountWrites.relayMutex.withLock {
         withContext(ioDispatcher) {
             accountWrites.write {
@@ -329,6 +333,13 @@ class DataStoreSettingsRepository(
                 } else {
                     previousPrefs[Keys.redirectedCollections] ?: emptySet()
                 }
+                val previousDefault = previousPrefs[Keys.defaultCollection]
+                    ?: current.selectedCollectionUrls.firstOrNull()
+                val updatedDefault = if (oldUrl != newUrl && (wasDefaultCollection || previousDefault == oldUrl)) {
+                    newUrl
+                } else {
+                    previousPrefs[Keys.defaultCollection]
+                }
                 commitSyncConfigLocked(
                     previousPrefs = previousPrefs,
                     previousCredentials = previousCredentials,
@@ -340,6 +351,9 @@ class DataStoreSettingsRepository(
                             prefs.remove(Keys.redirectedCollections)
                         } else {
                             prefs[Keys.redirectedCollections] = updatedRedirected
+                        }
+                        if (updatedDefault != null) {
+                            prefs[Keys.defaultCollection] = updatedDefault
                         }
                     },
                 )
@@ -389,6 +403,13 @@ class DataStoreSettingsRepository(
         withContext(ioDispatcher) {
             accountWrites.read {
                 preferencesDataStore.data.first()[Keys.redirectedCollections] ?: emptySet()
+            }
+        }
+
+    override suspend fun getDefaultCollectionUrl(): String? =
+        withContext(ioDispatcher) {
+            accountWrites.read {
+                preferencesDataStore.data.first()[Keys.defaultCollection]
             }
         }
 
@@ -492,15 +513,11 @@ class DataStoreSettingsRepository(
                                 this[Keys.directoriesInvalidationPending] = true
                                 remove(Keys.pendingCollectionMoves)
                                 remove(Keys.redirectedCollections)
+                                remove(Keys.defaultCollection)
                             } else if (extraPrefs == null && normalized.selectedCollectionUrls.isNotEmpty()) {
-                                val existingRedirected = this[Keys.redirectedCollections]
-                                if (!existingRedirected.isNullOrEmpty()) {
-                                    val remaining = existingRedirected.intersect(normalized.selectedCollectionUrls.toSet())
-                                    if (remaining.isEmpty()) {
-                                        remove(Keys.redirectedCollections)
-                                    } else {
-                                        this[Keys.redirectedCollections] = remaining
-                                    }
+                                val currentDefault = this[Keys.defaultCollection]
+                                if (currentDefault != null && currentDefault !in normalized.selectedCollectionUrls) {
+                                    remove(Keys.defaultCollection)
                                 }
                             }
                             extraPrefs?.invoke(this)
