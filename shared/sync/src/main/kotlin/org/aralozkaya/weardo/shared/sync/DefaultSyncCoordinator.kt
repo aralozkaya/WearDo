@@ -205,14 +205,11 @@ class DefaultSyncCoordinator(
 
                     var pendingUpdate = pendingForTask.lastOrNull { it.operation != MutationOperation.DELETE }
                     val deferredMigration = taskRepository.getDeferredCollectionMigration(task.id)
-                    val redirectedCollections = settingsRepository.getRedirectedCollectionUrls()
-                    val fallbackCollection = targetCollections.firstOrNull { it !in redirectedCollections }
-                        ?: targetCollections.firstOrNull()
                     val collectionUrl = deferredMigration?.newCollectionId
                         ?: (if (isDeleteConflict) pendingDelete?.collectionId else pendingUpdate?.collectionId)
                             ?.takeUnless { it == "local" }
                         ?: task.collectionId.takeUnless { it == "local" }
-                        ?: fallbackCollection
+                        ?: targetCollections.firstOrNull()
                         ?: return@withSyncAccount syncNowInternal(SyncTrigger.LOCAL_MUTATION)
 
                     if (collectionUrl !in targetCollections) {
@@ -1381,7 +1378,9 @@ class DefaultSyncCoordinator(
                 }
             }
             val redirectedCollections = settingsRepository.getRedirectedCollectionUrls()
-            val defaultCollectionUrl = targetCollections.firstOrNull { it !in redirectedCollections }
+            val defaultCollectionUrl = targetCollections.firstOrNull()
+                ?.takeUnless { it in redirectedCollections }
+            var blockedRedirectReason: String? = null
 
             val pendingMutations = taskRepository.getPendingOperations()
             for (mutation in pendingMutations) {
@@ -1405,10 +1404,8 @@ class DefaultSyncCoordinator(
                 } else if (mutation.collectionId == "local") {
                     defaultCollectionUrl ?: run {
                         val reason = "Default calendar moved via redirect. Confirm the destination calendar before syncing unassigned tasks."
-                        if (taskRepository.markMutationConflict(mutation.taskId, reason, mutation)) {
-                            conflictCount++
-                            lastConflictMessage = reason
-                        }
+                        taskRepository.markMutationRetry(mutation.seqId, reason)
+                        blockedRedirectReason = blockedRedirectReason ?: reason
                         continue
                     }
                 } else {
@@ -1798,6 +1795,11 @@ class DefaultSyncCoordinator(
                 SyncOutcome.PartialConflict(
                     conflictCount = conflictCount,
                     message = lastConflictMessage ?: "$conflictCount task(s) had server ETag conflicts (HTTP 412).",
+                )
+            } else if (blockedRedirectReason != null) {
+                SyncOutcome.Failure(
+                    reason = blockedRedirectReason,
+                    retryable = false,
                 )
             } else {
                 SyncOutcome.Success(

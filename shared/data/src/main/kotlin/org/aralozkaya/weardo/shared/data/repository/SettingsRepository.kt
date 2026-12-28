@@ -492,7 +492,7 @@ class DataStoreSettingsRepository(
                                 this[Keys.directoriesInvalidationPending] = true
                                 remove(Keys.pendingCollectionMoves)
                                 remove(Keys.redirectedCollections)
-                            } else if (extraPrefs == null) {
+                            } else if (extraPrefs == null && normalized.selectedCollectionUrls.isNotEmpty()) {
                                 val existingRedirected = this[Keys.redirectedCollections]
                                 if (!existingRedirected.isNullOrEmpty()) {
                                     val remaining = existingRedirected.intersect(normalized.selectedCollectionUrls.toSet())
