@@ -196,7 +196,13 @@ class DefaultSyncCoordinatorDirectCalDavTest {
             )
             // 3. PUT for localTask
             server.enqueue(MockResponse.Builder().code(201).addHeader("ETag", "\"etag-created-1\"").build())
-            // 4. REPORT on mixedColUrl -> returns localTask + remoteTask
+            // 4. REPORT on emptyTodoColUrl (sorted before "Mixed" by displayName) -> empty multistatus
+            server.enqueue(
+                MockResponse.Builder().code(207).body(
+                    """<D:multistatus xmlns:D="DAV:"/>""",
+                ).build(),
+            )
+            // 5. REPORT on mixedColUrl -> returns localTask + remoteTask
             val remoteTaskIcs = IcsCodec.exportTasks(
                 listOf(
                     TodoTask(
@@ -231,12 +237,6 @@ class DefaultSyncCoordinatorDirectCalDavTest {
                       </D:response>
                     </D:multistatus>
                     """.trimIndent(),
-                ).build(),
-            )
-            // 5. REPORT on emptyTodoColUrl -> empty multistatus (only VEVENTs on server, 0 VTODOs)
-            server.enqueue(
-                MockResponse.Builder().code(207).body(
-                    """<D:multistatus xmlns:D="DAV:"/>""",
                 ).build(),
             )
 
@@ -4729,5 +4729,264 @@ class DefaultSyncCoordinatorDirectCalDavTest {
             assertThat(taskRepository.getTask(local.id)?.syncState).isEqualTo(SyncState.CONFLICT)
             assertThat(taskRepository.getPendingOperations().single { it.taskId == local.id }.attemptedCreateHref)
                 .isEqualTo(stagedHref)
+        }
+
+    @Test
+    fun directCalDav_selectionChangeExcludingUnconfirmedRedirectedDefault_keepsUnassignedCreatesBlockedUntilConfirmed() =
+        runTest(testDispatcher) {
+            val server = serverRule.server
+            val colA = server.url("/a/tasks/").toString()
+            val colB = server.url("/b/tasks/").toString()
+            val colZ = server.url("/z/tasks/").toString()
+            settingsRepository.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = server.url("/").toString(),
+                    username = "alice",
+                    password = "secret",
+                    selectedCollectionUrls = listOf(colA, colB),
+                )
+            }
+
+            val putTargets = CopyOnWriteArrayList<String>()
+            val storedByPath = java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.method) {
+                    "REPORT" -> {
+                        if (request.target == "/a/tasks/") {
+                            MockResponse.Builder().code(301).addHeader("Location", "/z/tasks/").build()
+                        } else {
+                            val responses = storedByPath.entries
+                                .filter { it.key.startsWith(request.target) }
+                                .joinToString("\n") { (path, etagAndIcs) ->
+                                    """
+                                    <D:response>
+                                      <D:href>$path</D:href>
+                                      <D:propstat>
+                                        <D:prop><D:getetag>${etagAndIcs.first}</D:getetag><C:calendar-data><![CDATA[${etagAndIcs.second}]]></C:calendar-data></D:prop>
+                                        <D:status>HTTP/1.1 200 OK</D:status>
+                                      </D:propstat>
+                                    </D:response>
+                                    """.trimIndent()
+                                }
+                            MockResponse.Builder()
+                                .code(207)
+                                .body("""<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">$responses</D:multistatus>""")
+                                .build()
+                        }
+                    }
+                    "PUT" -> {
+                        putTargets += request.target
+                        val etag = "\"e-excl-${putTargets.size}\""
+                        storedByPath[request.target] = etag to (request.body?.utf8().orEmpty())
+                        MockResponse.Builder().code(201).addHeader("ETag", etag).build()
+                    }
+                    else -> MockResponse.Builder().code(404).build()
+                }
+            }
+
+            // /a/tasks/ redirects to /z/tasks/, recording /z/tasks/ as the unconfirmed default.
+            assertThat(coordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(settingsRepository.getDefaultCollectionUrl()).isEqualTo(colZ)
+            assertThat(settingsRepository.getRedirectedCollectionUrls()).containsExactly(colZ)
+
+            // User changes selected collections to omit /z/tasks/ without confirming the redirect.
+            settingsRepository.updateSyncConfig { it.copy(selectedCollectionUrls = listOf(colB)) }
+            assertThat(settingsRepository.getDefaultCollectionUrl()).isEqualTo(colZ)
+            assertThat(settingsRepository.getRedirectedCollectionUrls()).containsExactly(colZ)
+
+            // Unassigned "local" create must remain blocked instead of uploading to /b/tasks/.
+            val local = taskRepository.upsertLocalTask(
+                TodoTask(id = "local-excl-301", uid = "u-local-excl-301", collectionId = "local", summary = "Hold me"),
+            )
+            val gatedOutcome = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+            assertThat(gatedOutcome).isInstanceOf(SyncOutcome.Failure::class.java)
+            assertThat((gatedOutcome as SyncOutcome.Failure).retryable).isFalse()
+            assertThat(putTargets).isEmpty()
+            assertThat(taskRepository.getTask(local.id)?.syncState).isEqualTo(SyncState.PENDING_CREATE)
+
+            // Confirming /z/tasks/ clears the omitted default and unblocks syncing to /b/tasks/.
+            settingsRepository.confirmRedirectedCollections(listOf(colZ))
+            assertThat(settingsRepository.getDefaultCollectionUrl()).isNull()
+            assertThat(coordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(putTargets).containsExactly("/b/tasks/u-local-excl-301.ics")
+            assertThat(taskRepository.getTask(local.id)?.syncState).isEqualTo(SyncState.SYNCED)
+            assertThat(taskRepository.getTask(local.id)?.collectionId).isEqualTo(colB)
+        }
+
+    @Test
+    fun directCalDav_concurrentSelectionChangeAddingEarlierCalendarDuringReportRedirect_retainsNewLogicalDefault() =
+        runBlocking {
+            val server = serverRule.server
+            val col0 = server.url("/0/tasks/").toString()
+            val colA = server.url("/a/tasks/").toString()
+            val colB = server.url("/b/tasks/").toString()
+            val colC = server.url("/c/tasks/").toString()
+            settingsRepository.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = server.url("/").toString(),
+                    username = "alice",
+                    password = "secret",
+                    selectedCollectionUrls = listOf(colA, colB),
+                )
+            }
+
+            val reportArrived = CountDownLatch(1)
+            val allowReportResponse = CountDownLatch(1)
+            val putTargets = CopyOnWriteArrayList<String>()
+            val storedByPath = java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.method) {
+                    "REPORT" -> {
+                        if (request.target == "/a/tasks/") {
+                            reportArrived.countDown()
+                            check(allowReportResponse.await(5, TimeUnit.SECONDS))
+                            MockResponse.Builder().code(301).addHeader("Location", "/c/tasks/").build()
+                        } else {
+                            val responses = storedByPath.entries
+                                .filter { it.key.startsWith(request.target) }
+                                .joinToString("\n") { (path, etagAndIcs) ->
+                                    """
+                                    <D:response>
+                                      <D:href>$path</D:href>
+                                      <D:propstat>
+                                        <D:prop><D:getetag>${etagAndIcs.first}</D:getetag><C:calendar-data><![CDATA[${etagAndIcs.second}]]></C:calendar-data></D:prop>
+                                        <D:status>HTTP/1.1 200 OK</D:status>
+                                      </D:propstat>
+                                    </D:response>
+                                    """.trimIndent()
+                                }
+                            MockResponse.Builder()
+                                .code(207)
+                                .body("""<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">$responses</D:multistatus>""")
+                                .build()
+                        }
+                    }
+                    "PUT" -> {
+                        putTargets += request.target
+                        val etag = "\"e-race-${putTargets.size}\""
+                        storedByPath[request.target] = etag to (request.body?.utf8().orEmpty())
+                        MockResponse.Builder().code(201).addHeader("ETag", etag).build()
+                    }
+                    else -> MockResponse.Builder().code(404).build()
+                }
+            }
+
+            val syncDeferred = async(Dispatchers.Default) {
+                coordinator.syncNow(SyncTrigger.PERIODIC)
+            }
+            assertThat(reportArrived.await(5, TimeUnit.SECONDS)).isTrue()
+
+            // While REPORT for /a/tasks/ is suspended, add /0/tasks/ so it becomes the new logical default.
+            settingsRepository.updateSyncConfig {
+                it.copy(selectedCollectionUrls = listOf(col0, colA, colB))
+            }
+            allowReportResponse.countDown()
+
+            val outcome = withTimeout(5_000) { syncDeferred.await() }
+            assertThat(outcome).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(settingsRepository.getSyncConfig().selectedCollectionUrls)
+                .containsExactly(col0, colB, colC)
+                .inOrder()
+            assertThat(settingsRepository.getRedirectedCollectionUrls()).containsExactly(colC)
+            assertThat(settingsRepository.getDefaultCollectionUrl()).isEqualTo(col0)
+
+            // Unassigned create must publish to /0/tasks/ immediately without waiting for /c/tasks/ confirmation.
+            val local1 = taskRepository.upsertLocalTask(
+                TodoTask(id = "local-race-1", uid = "u-local-race-1", collectionId = "local", summary = "Before confirm"),
+            )
+            assertThat(coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(putTargets).containsExactly("/0/tasks/u-local-race-1.ics")
+            assertThat(taskRepository.getTask(local1.id)?.collectionId).isEqualTo(col0)
+
+            // After confirming /c/tasks/, unassigned creates must still publish to /0/tasks/.
+            settingsRepository.confirmRedirectedCollections(listOf(colC))
+            val local2 = taskRepository.upsertLocalTask(
+                TodoTask(id = "local-race-2", uid = "u-local-race-2", collectionId = "local", summary = "After confirm"),
+            )
+            assertThat(coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(putTargets).containsExactly("/0/tasks/u-local-race-1.ics", "/0/tasks/u-local-race-2.ics").inOrder()
+            assertThat(taskRepository.getTask(local2.id)?.collectionId).isEqualTo(col0)
+        }
+
+    @Test
+    fun directCalDav_nonDefaultCalendarRedirectsBeforeImplicitDefault_preservesImplicitDefault() =
+        runTest(testDispatcher) {
+            val server = serverRule.server
+            val colA = server.url("/a/tasks/").toString()
+            val colB = server.url("/b/tasks/").toString()
+            val colC = server.url("/c/tasks/").toString()
+            settingsRepository.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = server.url("/").toString(),
+                    username = "alice",
+                    password = "secret",
+                    selectedCollectionUrls = listOf(colB, colC),
+                )
+            }
+
+            val putTargets = CopyOnWriteArrayList<String>()
+            val storedByPath = java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.method) {
+                    "REPORT" -> {
+                        if (request.target == "/c/tasks/") {
+                            MockResponse.Builder().code(301).addHeader("Location", "/a/tasks/").build()
+                        } else {
+                            val responses = storedByPath.entries
+                                .filter { it.key.startsWith(request.target) }
+                                .joinToString("\n") { (path, etagAndIcs) ->
+                                    """
+                                    <D:response>
+                                      <D:href>$path</D:href>
+                                      <D:propstat>
+                                        <D:prop><D:getetag>${etagAndIcs.first}</D:getetag><C:calendar-data><![CDATA[${etagAndIcs.second}]]></C:calendar-data></D:prop>
+                                        <D:status>HTTP/1.1 200 OK</D:status>
+                                      </D:propstat>
+                                    </D:response>
+                                    """.trimIndent()
+                                }
+                            MockResponse.Builder()
+                                .code(207)
+                                .body("""<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">$responses</D:multistatus>""")
+                                .build()
+                        }
+                    }
+                    "PUT" -> {
+                        putTargets += request.target
+                        val etag = "\"e-imp-${putTargets.size}\""
+                        storedByPath[request.target] = etag to (request.body?.utf8().orEmpty())
+                        MockResponse.Builder().code(201).addHeader("ETag", etag).build()
+                    }
+                    else -> MockResponse.Builder().code(404).build()
+                }
+            }
+
+            // /c/tasks/ (non-default) redirects to /a/tasks/, which sorts before /b/tasks/.
+            assertThat(coordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(settingsRepository.getSyncConfig().selectedCollectionUrls)
+                .containsExactly(colA, colB)
+                .inOrder()
+            assertThat(settingsRepository.getRedirectedCollectionUrls()).containsExactly(colA)
+            assertThat(settingsRepository.getDefaultCollectionUrl()).isEqualTo(colB)
+
+            // Unassigned create must publish to /b/tasks/ immediately without waiting for /a/tasks/ confirmation.
+            val local1 = taskRepository.upsertLocalTask(
+                TodoTask(id = "local-imp-1", uid = "u-local-imp-1", collectionId = "local", summary = "Before confirm"),
+            )
+            assertThat(coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(putTargets).containsExactly("/b/tasks/u-local-imp-1.ics")
+            assertThat(taskRepository.getTask(local1.id)?.collectionId).isEqualTo(colB)
+
+            // After confirming /a/tasks/, unassigned creates must still publish to /b/tasks/.
+            settingsRepository.confirmRedirectedCollections(listOf(colA))
+            val local2 = taskRepository.upsertLocalTask(
+                TodoTask(id = "local-imp-2", uid = "u-local-imp-2", collectionId = "local", summary = "After confirm"),
+            )
+            assertThat(coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(putTargets).containsExactly("/b/tasks/u-local-imp-1.ics", "/b/tasks/u-local-imp-2.ics").inOrder()
+            assertThat(taskRepository.getTask(local2.id)?.collectionId).isEqualTo(colB)
         }
 }

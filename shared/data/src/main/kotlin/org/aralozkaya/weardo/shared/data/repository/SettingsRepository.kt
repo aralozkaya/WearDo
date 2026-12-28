@@ -131,7 +131,6 @@ interface SettingsRepository {
         canApply: (SyncConfig) -> Boolean,
         transform: (SyncConfig) -> SyncConfig,
         moveId: String = java.util.UUID.randomUUID().toString(),
-        wasDefaultCollection: Boolean = false,
     ): SyncConfig? {
         var committed: SyncConfig? = null
         updateSyncConfig { current ->
@@ -296,7 +295,6 @@ class DataStoreSettingsRepository(
         canApply: (SyncConfig) -> Boolean,
         transform: (SyncConfig) -> SyncConfig,
         moveId: String,
-        wasDefaultCollection: Boolean,
     ): SyncConfig? = accountWrites.relayMutex.withLock {
         withContext(ioDispatcher) {
             accountWrites.write {
@@ -328,17 +326,31 @@ class DataStoreSettingsRepository(
                     composedExisting.distinctBy { it.oldUrl to it.newUrl }
                 }
                 val encodedMoves = json.encodeToString(updatedMoves)
+                val unconfirmedRedirected = previousPrefs[Keys.redirectedCollections] ?: emptySet()
                 val updatedRedirected = if (oldUrl != newUrl) {
-                    (previousPrefs[Keys.redirectedCollections] ?: emptySet()) - oldUrl + newUrl
+                    unconfirmedRedirected - oldUrl + newUrl
                 } else {
-                    previousPrefs[Keys.redirectedCollections] ?: emptySet()
+                    unconfirmedRedirected
                 }
-                val previousDefault = previousPrefs[Keys.defaultCollection]
-                    ?: current.selectedCollectionUrls.firstOrNull()
-                val updatedDefault = if (oldUrl != newUrl && (wasDefaultCollection || previousDefault == oldUrl)) {
+                val currentTargets = if (current.selectedCollectionUrls.isNotEmpty()) {
+                    current.selectedCollectionUrls
+                } else if (previousPrefs[Keys.directoriesInvalidationPending] == true) {
+                    emptyList()
+                } else {
+                    val pendingByOld = existingMoves.associate { it.oldUrl to it.newUrl }
+                    directoryDao.getDirectories()
+                        .filter { it.supportsVTodo }
+                        .map { pendingByOld[it.url] ?: it.url }
+                        .distinct()
+                }
+                val storedDefault = previousPrefs[Keys.defaultCollection]
+                val previousDefault = storedDefault
+                    ?.takeIf { it in currentTargets || it in unconfirmedRedirected }
+                    ?: currentTargets.firstOrNull()
+                val updatedDefault = if (oldUrl != newUrl && previousDefault == oldUrl) {
                     newUrl
                 } else {
-                    previousPrefs[Keys.defaultCollection]
+                    previousDefault
                 }
                 commitSyncConfigLocked(
                     previousPrefs = previousPrefs,
@@ -354,6 +366,8 @@ class DataStoreSettingsRepository(
                         }
                         if (updatedDefault != null) {
                             prefs[Keys.defaultCollection] = updatedDefault
+                        } else {
+                            prefs.remove(Keys.defaultCollection)
                         }
                     },
                 )
@@ -421,11 +435,20 @@ class DataStoreSettingsRepository(
                 accountWrites.write {
                     preferencesDataStore.updateDataWithMoveRetry { prefs ->
                         val remaining = (prefs[Keys.redirectedCollections] ?: emptySet()) - toConfirm
+                        val currentDefault = prefs[Keys.defaultCollection]
+                        val selected = prefs[Keys.selectedCollections] ?: emptySet()
                         prefs.toMutablePreferences().apply {
                             if (remaining.isEmpty()) {
                                 remove(Keys.redirectedCollections)
                             } else {
                                 this[Keys.redirectedCollections] = remaining
+                            }
+                            if (currentDefault != null &&
+                                currentDefault !in remaining &&
+                                selected.isNotEmpty() &&
+                                currentDefault !in selected
+                            ) {
+                                remove(Keys.defaultCollection)
                             }
                         }
                     }
@@ -516,7 +539,11 @@ class DataStoreSettingsRepository(
                                 remove(Keys.defaultCollection)
                             } else if (extraPrefs == null && normalized.selectedCollectionUrls.isNotEmpty()) {
                                 val currentDefault = this[Keys.defaultCollection]
-                                if (currentDefault != null && currentDefault !in normalized.selectedCollectionUrls) {
+                                val unconfirmedRedirected = this[Keys.redirectedCollections] ?: emptySet()
+                                if (currentDefault != null &&
+                                    currentDefault !in normalized.selectedCollectionUrls &&
+                                    currentDefault !in unconfirmedRedirected
+                                ) {
                                     remove(Keys.defaultCollection)
                                 }
                             }

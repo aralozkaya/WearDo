@@ -209,8 +209,15 @@ class DefaultSyncCoordinator(
                         ?: (if (isDeleteConflict) pendingDelete?.collectionId else pendingUpdate?.collectionId)
                             ?.takeUnless { it == "local" }
                         ?: task.collectionId.takeUnless { it == "local" }
-                        ?: resolveLogicalDefaultCollection(targetCollections)
-                        ?: return@withSyncAccount syncNowInternal(SyncTrigger.LOCAL_MUTATION)
+                        ?: resolveExplicitDefaultCollection(targetCollections)
+                        ?: return@withSyncAccount if (targetCollections.isEmpty()) {
+                            syncNowInternal(SyncTrigger.LOCAL_MUTATION)
+                        } else {
+                            SyncOutcome.Failure(
+                                reason = "Default calendar moved via redirect. Confirm the destination calendar before syncing unassigned tasks.",
+                                retryable = false,
+                            )
+                        }
 
                     if (collectionUrl !in targetCollections) {
                         return@withSyncAccount SyncOutcome.Failure("The task collection is no longer selected.", retryable = false)
@@ -239,7 +246,6 @@ class DefaultSyncCoordinator(
                                 oldUrl = collectionUrl,
                                 newUrl = effectiveCollectionUrl,
                                 verifiedMembers = fetchResult.tasks,
-                                wasDefaultCollection = collectionUrl == resolveLogicalDefaultCollection(targetCollections),
                             ) ?: return@withSyncAccount SyncOutcome.Failure(
                                 reason = "CalDAV selection changed while resolving redirect.",
                                 retryable = true,
@@ -991,8 +997,15 @@ class DefaultSyncCoordinator(
             ?: (pendingDelete?.collectionId ?: pendingForTask.lastOrNull()?.collectionId)
                 ?.takeUnless { it == "local" }
             ?: activeTask.collectionId.takeUnless { it == "local" }
-            ?: targetCollections.firstOrNull()
-            ?: return SyncOutcome.Success(syncedCollections = 0, pulledTasks = 0, pushedMutations = 0)
+            ?: resolveExplicitDefaultCollection(targetCollections)
+            ?: return if (targetCollections.isEmpty()) {
+                SyncOutcome.Success(syncedCollections = 0, pulledTasks = 0, pushedMutations = 0)
+            } else {
+                SyncOutcome.Failure(
+                    reason = "Default calendar moved via redirect. Confirm the destination calendar before syncing unassigned tasks.",
+                    retryable = false,
+                )
+            }
 
         if (collectionUrl !in targetCollections) {
             return SyncOutcome.Failure("The task collection is no longer selected.", retryable = false)
@@ -1035,7 +1048,6 @@ class DefaultSyncCoordinator(
                 oldUrl = collectionUrl,
                 newUrl = effectiveCollectionUrl,
                 verifiedMembers = fetchResult.tasks,
-                wasDefaultCollection = collectionUrl == resolveLogicalDefaultCollection(targetCollections),
             ) ?: return SyncOutcome.Failure(
                 reason = "CalDAV selection changed while resolving redirect.",
                 retryable = true,
@@ -1394,9 +1406,7 @@ class DefaultSyncCoordinator(
                     }
                 }
             }
-            val redirectedCollections = settingsRepository.getRedirectedCollectionUrls()
-            val defaultCollectionUrl = resolveLogicalDefaultCollection(targetCollections)
-                ?.takeUnless { it in redirectedCollections }
+            val defaultCollectionUrl = resolveAssignableDefaultCollection(targetCollections)
             var blockedRedirectReason: String? = null
 
             val pendingMutations = taskRepository.getPendingOperations()
@@ -1706,7 +1716,6 @@ class DefaultSyncCoordinator(
                         oldUrl = collectionUrl,
                         newUrl = effectiveCollectionUrl,
                         verifiedMembers = probeResult.tasks,
-                        wasDefaultCollection = collectionUrl == resolveLogicalDefaultCollection(targetCollections),
                     ) ?: return failureFromException(
                         redirectEx,
                         "CalDAV selection changed while resolving redirect.",
@@ -1771,7 +1780,6 @@ class DefaultSyncCoordinator(
                             oldUrl = collectionUrl,
                             newUrl = effectiveCollectionUrl,
                             verifiedMembers = fetchResult.tasks,
-                            wasDefaultCollection = collectionUrl == resolveLogicalDefaultCollection(targetCollections),
                         ) ?: return SyncOutcome.Failure(
                             reason = "CalDAV selection changed while resolving redirect.",
                             retryable = true,
@@ -1881,7 +1889,7 @@ class DefaultSyncCoordinator(
                 authorizedOrigin = serverHttpUrl,
             )
             settingsRepository.saveDirectoriesFor(config, discovered)
-            discovered.filter { it.supportsVTodo }.map { it.url }.distinct()
+            discovered.filter { it.supportsVTodo }.sortedWith(compareBy({ it.displayName }, { it.url })).map { it.url }.distinct()
         } catch (ce: CancellationException) {
             throw ce
         } catch (ex: CalDavException) {
@@ -2835,7 +2843,6 @@ class DefaultSyncCoordinator(
                     config = activeConfig,
                     oldUrl = nextTarget,
                     newUrl = effectiveUrl,
-                    wasDefaultCollection = nextTarget == resolveLogicalDefaultCollection(activeTargets),
                 ) ?: return PendingMoveReplayResult.Failed(
                     SyncOutcome.Failure("CalDAV selection changed while resolving redirect.", retryable = true),
                 )
@@ -2893,17 +2900,31 @@ class DefaultSyncCoordinator(
         return PendingMoveReplayResult.Completed(activeConfig, replayedAny = true, conflictedCount = replayConflicted)
     }
 
-    private suspend fun resolveLogicalDefaultCollection(targetCollections: List<String>): String? =
-        settingsRepository.getDefaultCollectionUrl()
-            ?.takeIf { it in targetCollections }
-            ?: targetCollections.firstOrNull()
+    private suspend fun resolveAssignableDefaultCollection(targetCollections: List<String>): String? {
+        val redirectedCollections = settingsRepository.getRedirectedCollectionUrls()
+        val storedDefault = settingsRepository.getDefaultCollectionUrl()
+        return when {
+            storedDefault != null && storedDefault in redirectedCollections -> null
+            storedDefault != null && storedDefault in targetCollections -> storedDefault
+            else -> targetCollections.firstOrNull()?.takeUnless { it in redirectedCollections }
+        }
+    }
+
+    private suspend fun resolveExplicitDefaultCollection(targetCollections: List<String>): String? {
+        val redirectedCollections = settingsRepository.getRedirectedCollectionUrls()
+        val storedDefault = settingsRepository.getDefaultCollectionUrl()
+        return when {
+            storedDefault != null && storedDefault in targetCollections -> storedDefault
+            storedDefault != null && storedDefault in redirectedCollections -> null
+            else -> targetCollections.firstOrNull()
+        }
+    }
 
     private suspend fun commitCanonicalCollectionRedirectConfig(
         config: SyncConfig,
         oldUrl: String,
         newUrl: String,
         moveId: String = java.util.UUID.randomUUID().toString(),
-        wasDefaultCollection: Boolean = false,
     ): SyncConfig? {
         val expectsSelected = oldUrl in config.selectedCollectionUrls
         fun isAuthorized(current: SyncConfig): Boolean {
@@ -2937,7 +2958,6 @@ class DefaultSyncCoordinator(
                 }
             },
             moveId = moveId,
-            wasDefaultCollection = wasDefaultCollection,
         )
     }
 
@@ -2946,7 +2966,6 @@ class DefaultSyncCoordinator(
         oldUrl: String,
         newUrl: String,
         verifiedMembers: List<TodoTask>,
-        wasDefaultCollection: Boolean = false,
     ): SyncConfig? {
         val moveId = java.util.UUID.randomUUID().toString()
         val updatedConfig = commitCanonicalCollectionRedirectConfig(
@@ -2954,7 +2973,6 @@ class DefaultSyncCoordinator(
             oldUrl = oldUrl,
             newUrl = newUrl,
             moveId = moveId,
-            wasDefaultCollection = wasDefaultCollection,
         ) ?: return null
         taskRepository.migrateCollectionUrls(
             listOf(

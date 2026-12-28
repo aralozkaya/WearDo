@@ -99,10 +99,10 @@ interface DirectoryDao {
     @Query("DELETE FROM tasks WHERE syncState = 'SYNCED' AND (collectionId LIKE 'https://%' OR collectionId LIKE 'http://%')")
     suspend fun clearSyncedCalDavCache()
 
-    @Query("SELECT * FROM caldav_directories ORDER BY displayName ASC")
+    @Query("SELECT * FROM caldav_directories ORDER BY displayName ASC, url ASC")
     fun observeDirectories(): Flow<List<CalDavDirectoryEntity>>
 
-    @Query("SELECT * FROM caldav_directories ORDER BY displayName ASC")
+    @Query("SELECT * FROM caldav_directories ORDER BY displayName ASC, url ASC")
     suspend fun getDirectories(): List<CalDavDirectoryEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
