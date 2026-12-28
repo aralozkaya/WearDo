@@ -20,6 +20,7 @@ import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
 import mockwebserver3.RecordedRequest
 import mockwebserver3.junit4.MockWebServerRule
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -5183,4 +5184,32 @@ class DefaultSyncCoordinatorDirectCalDavTest {
                 .inOrder()
             assertThat(taskRepository.getTask(local2.id)?.collectionId).isEqualTo(fullwidthCol)
         }
+
+    @Test
+    fun calDavUrlUtils_matchesOkHttpHttpUrlOriginCanonicalization() {
+        val pairs = listOf(
+            "https://bücher.example/dav/" to "https://xn--bcher-kva.example/tasks/",
+            "https://BÜCHER.EXAMPLE/dav/" to "https://xn--bcher-kva.example/tasks/",
+            "https://b%C3%BCcher.example/dav/" to "https://xn--bcher-kva.example/tasks/",
+            "https://bücher.example:443/dav/" to "https://xn--bcher-kva.example/tasks/",
+            "https://bücher.example/" to "https://bücher.example:8443/",
+            "https://[2001:db8:0::1]/dav/" to "https://[2001:db8::1]/tasks/",
+            "https://[2001:0DB8:0000:0000:0000:0000:0000:0001]:443/a/" to "https://[2001:db8::1]/b/",
+            "https://[2001:db8::1]/" to "https://[2001:db8::1]:8443/",
+            "http://[::1]/" to "http://[0:0:0:0:0:0:0:1]:80/",
+            "http://[::ffff:127.0.0.1]/" to "http://127.0.0.1/",
+            "http://[::ffff:c000:0280]/" to "http://192.0.2.128/",
+            "http://bücher.example/" to "https://bücher.example/",
+        )
+        for ((left, right) in pairs) {
+            val leftUrl = left.toHttpUrlOrNull()
+            val rightUrl = right.toHttpUrlOrNull()
+            val okHttpSameOrigin = leftUrl != null && rightUrl != null &&
+                leftUrl.scheme.equals(rightUrl.scheme, ignoreCase = true) &&
+                leftUrl.host.equals(rightUrl.host, ignoreCase = true) &&
+                leftUrl.port == rightUrl.port
+            assertThat(org.aralozkaya.weardo.shared.model.CalDavUrlUtils.isSameOrigin(left, right))
+                .isEqualTo(okHttpSameOrigin)
+        }
+    }
 }

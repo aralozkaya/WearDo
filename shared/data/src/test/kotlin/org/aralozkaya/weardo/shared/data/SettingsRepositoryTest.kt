@@ -821,4 +821,75 @@ class SettingsRepositoryTest {
             s to t,
         )
     }
+
+    @Test
+    fun commitCollectionMove_canonicalizesUnicodeAndIpv6OriginsAndExcludesDifferingPorts() = runTest(testDispatcher) {
+        val unicodePrefs = PreferenceDataStoreFactory.create(scope = backgroundScope) {
+            File(tempFolder.newFolder(), "unicode_origin.preferences_pb")
+        }
+        val unicodeRepo = DataStoreSettingsRepository(
+            unicodePrefs, InMemoryCredentialStore(), database.directoryDao(), testDispatcher,
+        )
+        val foreignPort = "https://bücher.example:8443/foreign/"
+        val punycodeB = "https://xn--bcher-kva.example/b/"
+        val punycodeC = "https://xn--bcher-kva.example/c/"
+        val punycodeZ = "https://xn--bcher-kva.example/z/"
+        unicodeRepo.updateSyncConfig {
+            it.copy(
+                mode = SyncMode.DIRECT_CALDAV,
+                serverUrl = "https://bücher.example/",
+                username = "alice",
+                password = "secret",
+                selectedCollectionUrls = listOf(foreignPort, punycodeB, punycodeC),
+            )
+        }
+        unicodeRepo.commitCollectionMove(
+            oldUrl = punycodeB,
+            newUrl = punycodeZ,
+            canApply = { true },
+            transform = { current ->
+                current.copy(
+                    selectedCollectionUrls = current.selectedCollectionUrls
+                        .map { if (it == punycodeB) punycodeZ else it }
+                        .sorted(),
+                )
+            },
+        )
+        assertThat(unicodeRepo.getDefaultCollectionUrl()).isEqualTo(punycodeZ)
+        assertThat(unicodeRepo.getRedirectedCollectionUrls()).containsExactly(punycodeZ)
+
+        val ipv6Prefs = PreferenceDataStoreFactory.create(scope = backgroundScope) {
+            File(tempFolder.newFolder(), "ipv6_origin.preferences_pb")
+        }
+        val ipv6Repo = DataStoreSettingsRepository(
+            ipv6Prefs, InMemoryCredentialStore(), database.directoryDao(), testDispatcher,
+        )
+        val ipv6ForeignPort = "https://[2001:db8::1]:8443/foreign/"
+        val ipv6B = "https://[2001:db8::1]/b/"
+        val ipv6C = "https://[2001:db8::1]/c/"
+        val ipv6Z = "https://[2001:db8::1]/z/"
+        ipv6Repo.updateSyncConfig {
+            it.copy(
+                mode = SyncMode.DIRECT_CALDAV,
+                serverUrl = "https://[2001:db8:0::1]/",
+                username = "alice",
+                password = "secret",
+                selectedCollectionUrls = listOf(ipv6ForeignPort, ipv6B, ipv6C),
+            )
+        }
+        ipv6Repo.commitCollectionMove(
+            oldUrl = ipv6B,
+            newUrl = ipv6Z,
+            canApply = { true },
+            transform = { current ->
+                current.copy(
+                    selectedCollectionUrls = current.selectedCollectionUrls
+                        .map { if (it == ipv6B) ipv6Z else it }
+                        .sorted(),
+                )
+            },
+        )
+        assertThat(ipv6Repo.getDefaultCollectionUrl()).isEqualTo(ipv6Z)
+        assertThat(ipv6Repo.getRedirectedCollectionUrls()).containsExactly(ipv6Z)
+    }
 }
