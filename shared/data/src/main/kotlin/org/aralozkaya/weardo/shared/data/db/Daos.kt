@@ -122,6 +122,9 @@ interface DirectoryDao {
     @Query("UPDATE applied_collection_moves SET directoriesApplied = 1 WHERE moveId IN (:moveIds)")
     suspend fun markDirectoriesApplied(moveIds: List<String>)
 
+    @Query("SELECT moveId FROM applied_collection_moves WHERE directoriesApplied = 1 AND moveId IN (:moveIds)")
+    suspend fun getDirectoryAppliedMoveIds(moveIds: List<String>): List<String>
+
     @Transaction
     suspend fun replaceAllAndMarkMoves(
         directories: List<CalDavDirectoryEntity>,

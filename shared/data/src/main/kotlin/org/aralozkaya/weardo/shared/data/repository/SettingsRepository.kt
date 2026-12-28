@@ -35,6 +35,7 @@ import org.aralozkaya.weardo.shared.data.repository.DataStoreRetryUtils.updateDa
 import org.aralozkaya.weardo.shared.model.AppSettings
 import org.aralozkaya.weardo.shared.model.CalDavCredentials
 import org.aralozkaya.weardo.shared.model.CalDavDirectory
+import org.aralozkaya.weardo.shared.model.CalDavUrlUtils
 import org.aralozkaya.weardo.shared.model.ComplicationOption
 import org.aralozkaya.weardo.shared.model.SyncConfig
 import org.aralozkaya.weardo.shared.model.SyncMode
@@ -332,16 +333,36 @@ class DataStoreSettingsRepository(
                 } else {
                     unconfirmedRedirected
                 }
+                val serverUrl = current.serverUrl.trim()
+                fun belongsToConfiguredOrigin(url: String): Boolean =
+                    if (serverUrl.isEmpty()) true else CalDavUrlUtils.isSameOrigin(serverUrl, url)
+
                 val currentTargets = if (current.selectedCollectionUrls.isNotEmpty()) {
-                    current.selectedCollectionUrls
+                    current.selectedCollectionUrls.filter(::belongsToConfiguredOrigin).distinct()
                 } else if (previousPrefs[Keys.directoriesInvalidationPending] == true) {
                     emptyList()
                 } else {
-                    val pendingByOld = existingMoves.associate { it.oldUrl to it.newUrl }
-                    directoryDao.getDirectories()
-                        .filter { it.supportsVTodo }
-                        .map { pendingByOld[it.url] ?: it.url }
-                        .distinct()
+                    val cachedVTodo = directoryDao.getDirectories()
+                        .filter { it.supportsVTodo && belongsToConfiguredOrigin(it.url) }
+                        .sortedWith(CalDavUrlUtils.compareDirectories({ it.displayName }, { it.url }))
+                        .map { it.url }
+                    if (existingMoves.isEmpty()) {
+                        cachedVTodo.distinct()
+                    } else {
+                        val moveIds = existingMoves.mapNotNull { it.moveId.takeIf { id -> id.isNotBlank() } }.distinct()
+                        val directoryAppliedIds = if (moveIds.isEmpty()) {
+                            emptySet()
+                        } else {
+                            directoryDao.getDirectoryAppliedMoveIds(moveIds).toSet()
+                        }
+                        val pendingByOld = existingMoves
+                            .filter {
+                                belongsToConfiguredOrigin(it.newUrl) &&
+                                    (it.moveId.isBlank() || it.moveId !in directoryAppliedIds)
+                            }
+                            .associate { it.oldUrl to it.newUrl }
+                        cachedVTodo.map { pendingByOld[it] ?: it }.distinct()
+                    }
                 }
                 val storedDefault = previousPrefs[Keys.defaultCollection]
                 val previousDefault = storedDefault

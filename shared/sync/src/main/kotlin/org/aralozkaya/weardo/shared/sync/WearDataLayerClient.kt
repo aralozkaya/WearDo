@@ -2,6 +2,7 @@ package org.aralozkaya.weardo.shared.sync
 
 import android.content.Context
 import kotlinx.coroutines.flow.first
+import org.aralozkaya.weardo.shared.data.db.MutationOperation
 import org.aralozkaya.weardo.shared.data.repository.TaskRepository
 import org.aralozkaya.weardo.shared.model.TaskFilter
 import android.net.Uri
@@ -138,6 +139,25 @@ data class WearTaskMutationPayload(
     val mutationSeqId: Long? = null,
 )
 
+@Serializable
+data class WearTaskMutationReceipt(
+    val operation: String,
+    val taskId: String,
+    val taskUid: String,
+    val collectionId: String,
+    val mutationSeqId: Long? = null,
+    val committedCollectionId: String? = null,
+    val committedRemoteHref: String? = null,
+    val committedEtag: String? = null,
+) {
+    fun matchesRequest(request: WearTaskMutationPayload): Boolean =
+        operation == request.operation &&
+            taskId == request.taskId &&
+            taskUid == request.taskUid &&
+            collectionId == request.collectionId &&
+            mutationSeqId == request.mutationSeqId
+}
+
 data class WearNodeInfo(
     val id: String,
     val displayName: String,
@@ -163,6 +183,22 @@ interface WearDataLayerClient {
     suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int
     /** A mutation succeeds only after the selected peer confirms processing this exact mutation. */
     suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int
+    suspend fun sendTaskMutationWithReceipt(
+        nodeId: String,
+        mutation: WearTaskMutationPayload,
+    ): WearTaskMutationReceipt? {
+        if (sendTaskMutation(nodeId, mutation) != 1) return null
+        return WearTaskMutationReceipt(
+            operation = mutation.operation,
+            taskId = mutation.taskId,
+            taskUid = mutation.taskUid,
+            collectionId = mutation.collectionId,
+            mutationSeqId = mutation.mutationSeqId,
+            committedCollectionId = mutation.collectionId.takeIf { it.isNotBlank() && it != "local" },
+            committedRemoteHref = mutation.task?.remoteHref?.takeIf { it.isNotBlank() },
+            committedEtag = mutation.expectedEtag?.takeIf { it.isNotBlank() },
+        )
+    }
 }
 
 object WearDataLayerCodec {
@@ -182,6 +218,9 @@ object WearDataLayerCodec {
 
     fun encodeTaskMutation(payload: WearTaskMutationPayload): String = json.encodeToString(payload)
     fun decodeTaskMutation(raw: String): WearTaskMutationPayload = json.decodeFromString(raw)
+
+    fun encodeTaskMutationReceipt(receipt: WearTaskMutationReceipt): String = json.encodeToString(receipt)
+    fun decodeTaskMutationReceipt(raw: String): WearTaskMutationReceipt = json.decodeFromString(raw)
 }
 
 class PlayServicesWearDataLayerClient(
@@ -265,13 +304,19 @@ class PlayServicesWearDataLayerClient(
         }
     }
 
-    override suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int = withContext(ioDispatcher) {
-        runSafeDataLayer(defaultValue = 0) {
+    override suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int =
+        if (sendTaskMutationWithReceipt(nodeId, mutation) != null) 1 else 0
+
+    override suspend fun sendTaskMutationWithReceipt(
+        nodeId: String,
+        mutation: WearTaskMutationPayload,
+    ): WearTaskMutationReceipt? = withContext(ioDispatcher) {
+        runSafeDataLayer(defaultValue = null) {
             val bytes = WearDataLayerCodec.encodeTaskMutation(mutation).toByteArray(StandardCharsets.UTF_8)
             // A delivered message is not a commit receipt. Older peers fail closed.
-            val receipt = Wearable.getMessageClient(appContext)
+            val rawReceipt = Wearable.getMessageClient(appContext)
                 .sendRequest(nodeId, WearDataLayerContract.PATH_TASK_MUTATION, bytes).await()
-            if (bytes.contentEquals(receipt)) 1 else 0
+            parseVerifiedMutationReceipt(mutation, bytes, rawReceipt)
         }
     }
 
@@ -346,5 +391,41 @@ class PlayServicesWearDataLayerClient(
         internal const val ASSET_THRESHOLD_BYTES = 48 * 1024
 
         internal fun shouldUseAsset(byteSize: Int): Boolean = byteSize > ASSET_THRESHOLD_BYTES
+
+        internal fun parseVerifiedMutationReceipt(
+            mutation: WearTaskMutationPayload,
+            requestBytes: ByteArray,
+            rawReceipt: ByteArray,
+        ): WearTaskMutationReceipt? {
+            if (rawReceipt.isEmpty()) return null
+            if (requestBytes.contentEquals(rawReceipt)) {
+                if (mutation.operation == MutationOperation.CREATE.name && mutation.collectionId == "local") {
+                    return null
+                }
+                return WearTaskMutationReceipt(
+                    operation = mutation.operation,
+                    taskId = mutation.taskId,
+                    taskUid = mutation.taskUid,
+                    collectionId = mutation.collectionId,
+                    mutationSeqId = mutation.mutationSeqId,
+                    committedCollectionId = mutation.collectionId.takeIf { it.isNotBlank() && it != "local" },
+                    committedRemoteHref = mutation.task?.remoteHref?.takeIf { it.isNotBlank() },
+                    committedEtag = mutation.expectedEtag?.takeIf { it.isNotBlank() },
+                )
+            }
+            val receipt = try {
+                WearDataLayerCodec.decodeTaskMutationReceipt(rawReceipt.toString(StandardCharsets.UTF_8))
+            } catch (_: Exception) {
+                return null
+            }
+            if (!receipt.matchesRequest(mutation)) return null
+            if (mutation.operation != MutationOperation.DELETE.name) {
+                if (receipt.committedCollectionId.isNullOrBlank()) return null
+                if (mutation.collectionId != "local" && receipt.committedCollectionId != mutation.collectionId) {
+                    return null
+                }
+            }
+            return receipt
+        }
     }
 }

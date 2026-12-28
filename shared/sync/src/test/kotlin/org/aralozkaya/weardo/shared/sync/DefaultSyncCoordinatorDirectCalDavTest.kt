@@ -4989,4 +4989,198 @@ class DefaultSyncCoordinatorDirectCalDavTest {
             assertThat(putTargets).containsExactly("/b/tasks/u-local-imp-1.ics", "/b/tasks/u-local-imp-2.ics").inOrder()
             assertThat(taskRepository.getTask(local2.id)?.collectionId).isEqualTo(colB)
         }
+
+    @Test
+    fun directCalDav_mixedOriginSelectionRedirect_ignoresForeignOriginWhenResolvingDefault() =
+        runTest(testDispatcher) {
+            val server = serverRule.server
+            val foreignCol = "http://a.example/foreign/"
+            val colB = server.url("/b/tasks/").toString()
+            val colC = server.url("/c/tasks/").toString()
+            val colZ = server.url("/z/tasks/").toString()
+            settingsRepository.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = server.url("/").toString(),
+                    username = "alice",
+                    password = "secret",
+                    selectedCollectionUrls = listOf(foreignCol, colB, colC),
+                )
+            }
+
+            val putTargets = CopyOnWriteArrayList<String>()
+            val storedByPath = java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.method) {
+                    "REPORT" -> {
+                        if (request.target == "/b/tasks/") {
+                            MockResponse.Builder().code(301).addHeader("Location", "/z/tasks/").build()
+                        } else {
+                            val responses = storedByPath.entries
+                                .filter { it.key.startsWith(request.target) }
+                                .joinToString("\n") { (path, etagAndIcs) ->
+                                    """
+                                    <D:response>
+                                      <D:href>$path</D:href>
+                                      <D:propstat>
+                                        <D:prop><D:getetag>${etagAndIcs.first}</D:getetag><C:calendar-data><![CDATA[${etagAndIcs.second}]]></C:calendar-data></D:prop>
+                                        <D:status>HTTP/1.1 200 OK</D:status>
+                                      </D:propstat>
+                                    </D:response>
+                                    """.trimIndent()
+                                }
+                            MockResponse.Builder()
+                                .code(207)
+                                .body("""<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">$responses</D:multistatus>""")
+                                .build()
+                        }
+                    }
+                    "PUT" -> {
+                        putTargets += request.target
+                        val etag = "\"e-mix-${putTargets.size}\""
+                        storedByPath[request.target] = etag to (request.body?.utf8().orEmpty())
+                        MockResponse.Builder().code(201).addHeader("ETag", etag).build()
+                    }
+                    else -> MockResponse.Builder().code(404).build()
+                }
+            }
+
+            // /b/tasks/ (the first same-origin calendar) redirects to /z/tasks/, ignoring http://a.example/foreign/.
+            assertThat(coordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(settingsRepository.getRedirectedCollectionUrls()).containsExactly(colZ)
+            assertThat(settingsRepository.getDefaultCollectionUrl()).isEqualTo(colZ)
+
+            // Unassigned create must remain blocked rather than publishing to /c/tasks/ or /z/tasks/.
+            val local = taskRepository.upsertLocalTask(
+                TodoTask(id = "local-mix-1", uid = "u-local-mix-1", collectionId = "local", summary = "Hold mix"),
+            )
+            val gatedOutcome = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+            assertThat(gatedOutcome).isInstanceOf(SyncOutcome.Failure::class.java)
+            assertThat((gatedOutcome as SyncOutcome.Failure).retryable).isFalse()
+            assertThat(putTargets).isEmpty()
+
+            // Confirming /z/tasks/ publishes to /z/tasks/, NOT /c/tasks/.
+            settingsRepository.confirmRedirectedCollections(listOf(colZ))
+            assertThat(coordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(putTargets).containsExactly("/z/tasks/u-local-mix-1.ics")
+            assertThat(taskRepository.getTask(local.id)?.collectionId).isEqualTo(colZ)
+        }
+
+    @Test
+    fun directCalDav_autoDiscoveryFreshAndCachedOrder_matchesForEmojiAndFullwidthDisplayNames() =
+        runTest(testDispatcher) {
+            val server = serverRule.server
+            val fullwidthCol = server.url("/fullwidth/tasks/").toString()
+            settingsRepository.updateSyncConfig {
+                it.copy(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = server.url("/dav/").toString(),
+                    username = "alice",
+                    password = "secret",
+                    selectedCollectionUrls = emptyList(),
+                )
+            }
+
+            val propfindCount = AtomicInteger(0)
+            val putTargets = CopyOnWriteArrayList<String>()
+            val storedByPath = java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.method) {
+                    "PROPFIND" -> {
+                        propfindCount.incrementAndGet()
+                        if (request.target == "/dav/") {
+                            MockResponse.Builder().code(207).body(
+                                """
+                                <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+                                  <D:response>
+                                    <D:href>/dav/</D:href>
+                                    <D:propstat>
+                                      <D:prop><C:calendar-home-set><D:href>/dav/home/</D:href></C:calendar-home-set></D:prop>
+                                      <D:status>HTTP/1.1 200 OK</D:status>
+                                    </D:propstat>
+                                  </D:response>
+                                </D:multistatus>
+                                """.trimIndent(),
+                            ).build()
+                        } else {
+                            // U+1F600 emoji precedes U+FF21 fullwidth A in UTF-16, but follows it in UTF-8/code point order.
+                            MockResponse.Builder().code(207).body(
+                                """
+                                <D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+                                  <D:response>
+                                    <D:href>/emoji/tasks/</D:href>
+                                    <D:propstat>
+                                      <D:prop>
+                                        <D:resourcetype><D:collection/><C:calendar/></D:resourcetype>
+                                        <D:displayname>😀 Tasks</D:displayname>
+                                        <C:supported-calendar-component-set><C:comp name="VTODO"/></C:supported-calendar-component-set>
+                                      </D:prop>
+                                      <D:status>HTTP/1.1 200 OK</D:status>
+                                    </D:propstat>
+                                  </D:response>
+                                  <D:response>
+                                    <D:href>/fullwidth/tasks/</D:href>
+                                    <D:propstat>
+                                      <D:prop>
+                                        <D:resourcetype><D:collection/><C:calendar/></D:resourcetype>
+                                        <D:displayname>Ａ Tasks</D:displayname>
+                                        <C:supported-calendar-component-set><C:comp name="VTODO"/></C:supported-calendar-component-set>
+                                      </D:prop>
+                                      <D:status>HTTP/1.1 200 OK</D:status>
+                                    </D:propstat>
+                                  </D:response>
+                                </D:multistatus>
+                                """.trimIndent(),
+                            ).build()
+                        }
+                    }
+                    "REPORT" -> {
+                        val responses = storedByPath.entries
+                            .filter { it.key.startsWith(request.target) }
+                            .joinToString("\n") { (path, etagAndIcs) ->
+                                """
+                                <D:response>
+                                  <D:href>$path</D:href>
+                                  <D:propstat>
+                                    <D:prop><D:getetag>${etagAndIcs.first}</D:getetag><C:calendar-data><![CDATA[${etagAndIcs.second}]]></C:calendar-data></D:prop>
+                                    <D:status>HTTP/1.1 200 OK</D:status>
+                                  </D:propstat>
+                                </D:response>
+                                """.trimIndent()
+                            }
+                        MockResponse.Builder()
+                            .code(207)
+                            .body("""<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">$responses</D:multistatus>""")
+                            .build()
+                    }
+                    "PUT" -> {
+                        putTargets += request.target
+                        val etag = "\"e-uni-${putTargets.size}\""
+                        storedByPath[request.target] = etag to (request.body?.utf8().orEmpty())
+                        MockResponse.Builder().code(201).addHeader("ETag", etag).build()
+                    }
+                    else -> MockResponse.Builder().code(404).build()
+                }
+            }
+
+            // Sync #1 uses freshly discovered directories.
+            val local1 = taskRepository.upsertLocalTask(
+                TodoTask(id = "local-uni-1", uid = "u-local-uni-1", collectionId = "local", summary = "Fresh"),
+            )
+            assertThat(coordinator.syncNow(SyncTrigger.PERIODIC)).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(propfindCount.get()).isEqualTo(2)
+            assertThat(putTargets).containsExactly("/fullwidth/tasks/u-local-uni-1.ics")
+            assertThat(taskRepository.getTask(local1.id)?.collectionId).isEqualTo(fullwidthCol)
+
+            // Sync #2 uses cached Room directories and must select the exact same calendar.
+            val local2 = taskRepository.upsertLocalTask(
+                TodoTask(id = "local-uni-2", uid = "u-local-uni-2", collectionId = "local", summary = "Cached"),
+            )
+            assertThat(coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(propfindCount.get()).isEqualTo(2)
+            assertThat(putTargets)
+                .containsExactly("/fullwidth/tasks/u-local-uni-1.ics", "/fullwidth/tasks/u-local-uni-2.ics")
+                .inOrder()
+            assertThat(taskRepository.getTask(local2.id)?.collectionId).isEqualTo(fullwidthCol)
+        }
 }

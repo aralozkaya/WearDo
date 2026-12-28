@@ -34,6 +34,7 @@ import org.aralozkaya.weardo.shared.data.repository.SettingsRepository
 import org.aralozkaya.weardo.shared.data.repository.StageRecreationResult
 import org.aralozkaya.weardo.shared.data.repository.TaskRepository
 import org.aralozkaya.weardo.shared.model.CalDavCredentials
+import org.aralozkaya.weardo.shared.model.CalDavUrlUtils
 import org.aralozkaya.weardo.shared.model.ErrorMessageFormatter
 import org.aralozkaya.weardo.shared.model.EtagUtils
 import org.aralozkaya.weardo.shared.model.SyncConfig
@@ -1865,6 +1866,7 @@ class DefaultSyncCoordinator(
             }
             val cachedVTodo = settingsRepository.observeDirectories().first()
                 .filter { it.supportsVTodo && belongsToConfiguredOrigin(it.url) }
+                .sortedWith(CalDavUrlUtils.DIRECTORY_COMPARATOR)
                 .map { it.url }
             if (cachedVTodo.isNotEmpty()) {
                 val pendingMoves = settingsRepository.getPendingCollectionMoves()
@@ -1889,7 +1891,7 @@ class DefaultSyncCoordinator(
                 authorizedOrigin = serverHttpUrl,
             )
             settingsRepository.saveDirectoriesFor(config, discovered)
-            discovered.filter { it.supportsVTodo }.sortedWith(compareBy({ it.displayName }, { it.url })).map { it.url }.distinct()
+            discovered.filter { it.supportsVTodo }.sortedWith(CalDavUrlUtils.DIRECTORY_COMPARATOR).map { it.url }.distinct()
         } catch (ce: CancellationException) {
             throw ce
         } catch (ex: CalDavException) {
@@ -2460,7 +2462,7 @@ class DefaultSyncCoordinator(
             ?: return SyncOutcome.Failure("Relay sync requires exactly one connected companion.", retryable = true)
 
         var pushedMutations = 0
-        val deliveredMutations = mutableListOf<Pair<PendingMutation, TodoTask?>>()
+        val deliveredMutations = mutableListOf<Triple<PendingMutation, TodoTask?, WearTaskMutationReceipt>>()
         val pending = taskRepository.getPendingOperations()
         for (mutation in pending) {
             val currentTask = taskRepository.getTask(mutation.taskId)
@@ -2486,7 +2488,7 @@ class DefaultSyncCoordinator(
             ) {
                 continue
             }
-            val delivered = dataLayer.sendTaskMutation(
+            val receipt = dataLayer.sendTaskMutationWithReceipt(
                 peer.id,
                 WearTaskMutationPayload(
                     operation = mutation.operation.name,
@@ -2499,8 +2501,8 @@ class DefaultSyncCoordinator(
                     mutationSeqId = mutation.seqId,
                 ),
             )
-            if (delivered == 1) {
-                deliveredMutations += mutation to effectivePayload
+            if (receipt != null) {
+                deliveredMutations += Triple(mutation, effectivePayload, receipt)
                 pushedMutations++
             } else {
                 taskRepository.markMutationRetry(mutation.seqId, "Relay node did not acknowledge mutation.")
@@ -2519,7 +2521,7 @@ class DefaultSyncCoordinator(
 
         var withdrawnDeletes = 0
         val withdrawnMessage = "The companion no longer lists the task collection. Deletion could not be verified."
-        for ((mutation, effectivePayload) in deliveredMutations) {
+        for ((mutation, effectivePayload, receipt) in deliveredMutations) {
             when (mutation.operation) {
                 MutationOperation.DELETE -> {
                     val stillInSnapshot = snapshot.tasks.any { remote ->
@@ -2548,21 +2550,30 @@ class DefaultSyncCoordinator(
                 MutationOperation.CREATE,
                 MutationOperation.UPDATE -> {
                     val currentLocalTask = taskRepository.getTask(mutation.taskId)
-                    val candidates = if (mutation.collectionId == "local") {
-                        val nonLocal = snapshot.tasks.filter { remote ->
+                    val committedCollectionId = receipt.committedCollectionId?.takeIf { it.isNotBlank() }
+                    val committedRemoteHref = receipt.committedRemoteHref?.takeIf { it.isNotBlank() }
+                    val candidates = when {
+                        committedCollectionId != null -> snapshot.tasks.filter { remote ->
                             remote.uid == mutation.taskUid &&
-                                remote.collectionId.isNotBlank() &&
-                                remote.collectionId != "local"
+                                remote.collectionId == committedCollectionId &&
+                                (committedRemoteHref == null || remote.remoteHref == committedRemoteHref)
                         }
-                        val localOnly = snapshot.tasks.filter { remote ->
-                            remote.uid == mutation.taskUid &&
-                                remote.collectionId == "local"
+                        mutation.collectionId == "local" -> {
+                            val nonLocal = snapshot.tasks.filter { remote ->
+                                remote.uid == mutation.taskUid &&
+                                    remote.collectionId.isNotBlank() &&
+                                    remote.collectionId != "local"
+                            }
+                            val localOnly = snapshot.tasks.filter { remote ->
+                                remote.uid == mutation.taskUid &&
+                                    remote.collectionId == "local"
+                            }
+                            nonLocal + localOnly
                         }
-                        nonLocal + localOnly
-                    } else {
-                        snapshot.tasks.filter { remote ->
+                        else -> snapshot.tasks.filter { remote ->
                             remote.uid == mutation.taskUid &&
-                                remote.collectionId == mutation.collectionId
+                                remote.collectionId == mutation.collectionId &&
+                                (committedRemoteHref == null || remote.remoteHref == committedRemoteHref)
                         }
                     }
                     val pendingDelete = taskRepository.getPendingOperations()
@@ -2572,9 +2583,12 @@ class DefaultSyncCoordinator(
                             (currentLocalTask.syncState == SyncState.PENDING_DELETE || pendingDelete != null))
                     if (isCancelledCreate) {
                         // A UID match in another list cannot establish ownership of this create.
-                        val tombstoneCollectionId = pendingDelete?.collectionId ?: mutation.collectionId
-                        val tombstoneEtag = pendingDelete?.expectedEtag ?: mutation.expectedEtag
-                        val tombstoneHref = pendingDelete?.remoteHref ?: mutation.remoteHref
+                        val tombstoneCollectionId = pendingDelete?.collectionId?.takeUnless { it == "local" }
+                            ?: committedCollectionId
+                            ?: pendingDelete?.collectionId
+                            ?: mutation.collectionId
+                        val tombstoneEtag = pendingDelete?.expectedEtag ?: receipt.committedEtag ?: mutation.expectedEtag
+                        val tombstoneHref = pendingDelete?.remoteHref ?: committedRemoteHref ?: mutation.remoteHref
                         if (currentLocalTask == null) {
                             val tombstoneTask = (effectivePayload ?: TodoTask(
                                 id = mutation.taskId,
@@ -2592,7 +2606,7 @@ class DefaultSyncCoordinator(
                         }
                         if (taskRepository.getTask(mutation.taskId)?.syncState == SyncState.PENDING_DELETE || pendingDelete != null) {
                             try {
-                                dataLayer.sendTaskMutation(
+                                dataLayer.sendTaskMutationWithReceipt(
                                     peer.id,
                                     WearTaskMutationPayload(
                                         operation = MutationOperation.DELETE.name,
@@ -2613,14 +2627,15 @@ class DefaultSyncCoordinator(
                         }
                     } else {
                         val payloadForCheck = effectivePayload ?: currentLocalTask
-                        val remoteMatch = candidates.firstOrNull { candidate ->
+                        val matchingCandidates = candidates.filter { candidate ->
                             snapshot.reflects(payloadForCheck, candidate, mutationCommitted = true)
                         }
+                        val remoteMatch = matchingCandidates.singleOrNull()
                         if (remoteMatch != null && remoteMatch.collectionId.isNotBlank()) {
                             taskRepository.markMutationSynced(
                                 taskId = mutation.taskId,
-                                newEtag = remoteMatch.etag ?: mutation.expectedEtag,
-                                newRemoteHref = remoteMatch.remoteHref ?: mutation.remoteHref,
+                                newEtag = remoteMatch.etag ?: receipt.committedEtag ?: mutation.expectedEtag,
+                                newRemoteHref = remoteMatch.remoteHref ?: committedRemoteHref ?: mutation.remoteHref,
                                 newCollectionId = remoteMatch.collectionId,
                                 expectedMutationSeqId = mutation.seqId,
                                 expectedOperation = mutation.operation,

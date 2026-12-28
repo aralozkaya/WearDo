@@ -1571,6 +1571,223 @@ class CompanionRelayAndDataLayerTest {
             assertThat(taskRepository.getPendingOperations()).isEmpty()
         }
 
+    @Test
+    fun wearDataLayerCodec_roundTripsMutationReceipt_andParseVerifiedMutationReceiptEnforcesCommittedTarget() {
+        val createRequest = WearTaskMutationPayload(
+            operation = MutationOperation.CREATE.name,
+            taskId = "t-local",
+            taskUid = "u-local",
+            collectionId = "local",
+            task = TodoTask(id = "t-local", uid = "u-local", collectionId = "local", summary = "New"),
+            createdAtEpochMs = 100L,
+            mutationSeqId = 7L,
+        )
+        val createBytes = WearDataLayerCodec.encodeTaskMutation(createRequest).toByteArray(Charsets.UTF_8)
+        val receipt = WearTaskMutationReceipt(
+            operation = createRequest.operation,
+            taskId = createRequest.taskId,
+            taskUid = createRequest.taskUid,
+            collectionId = createRequest.collectionId,
+            mutationSeqId = createRequest.mutationSeqId,
+            committedCollectionId = "dmfs:2",
+            committedRemoteHref = "content://org.dmfs.tasks/tasks/99",
+            committedEtag = "\"e-99\"",
+        )
+        val decoded = WearDataLayerCodec.decodeTaskMutationReceipt(WearDataLayerCodec.encodeTaskMutationReceipt(receipt))
+        assertThat(decoded).isEqualTo(receipt)
+
+        // Structured receipt with committed target is accepted.
+        val receiptBytes = WearDataLayerCodec.encodeTaskMutationReceipt(receipt).toByteArray(Charsets.UTF_8)
+        assertThat(PlayServicesWearDataLayerClient.parseVerifiedMutationReceipt(createRequest, createBytes, receiptBytes))
+            .isEqualTo(receipt)
+
+        // Legacy raw echo for an unassigned CREATE fails closed because it cannot identify the committed list/row.
+        assertThat(PlayServicesWearDataLayerClient.parseVerifiedMutationReceipt(createRequest, createBytes, createBytes))
+            .isNull()
+
+        // Mismatched taskUid, mutationSeqId, or missing committedCollectionId fails closed.
+        assertThat(
+            PlayServicesWearDataLayerClient.parseVerifiedMutationReceipt(
+                createRequest,
+                createBytes,
+                WearDataLayerCodec.encodeTaskMutationReceipt(receipt.copy(taskUid = "other")).toByteArray(Charsets.UTF_8),
+            ),
+        ).isNull()
+        assertThat(
+            PlayServicesWearDataLayerClient.parseVerifiedMutationReceipt(
+                createRequest,
+                createBytes,
+                WearDataLayerCodec.encodeTaskMutationReceipt(receipt.copy(mutationSeqId = 8L)).toByteArray(Charsets.UTF_8),
+            ),
+        ).isNull()
+        assertThat(
+            PlayServicesWearDataLayerClient.parseVerifiedMutationReceipt(
+                createRequest,
+                createBytes,
+                WearDataLayerCodec.encodeTaskMutationReceipt(receipt.copy(committedCollectionId = null)).toByteArray(Charsets.UTF_8),
+            ),
+        ).isNull()
+
+        // Pre-assigned UPDATE and DELETE reject mismatched committedCollectionId and accept legacy echo.
+        val assignedUpdate = createRequest.copy(
+            operation = MutationOperation.UPDATE.name,
+            collectionId = "dmfs:1",
+            task = createRequest.task?.copy(collectionId = "dmfs:1", remoteHref = "content://org.dmfs.tasks/tasks/10"),
+        )
+        val updateBytes = WearDataLayerCodec.encodeTaskMutation(assignedUpdate).toByteArray(Charsets.UTF_8)
+        assertThat(PlayServicesWearDataLayerClient.parseVerifiedMutationReceipt(assignedUpdate, updateBytes, updateBytes))
+            .isNotNull()
+        assertThat(
+            PlayServicesWearDataLayerClient.parseVerifiedMutationReceipt(
+                assignedUpdate,
+                updateBytes,
+                WearDataLayerCodec.encodeTaskMutationReceipt(
+                    WearTaskMutationReceipt(
+                        operation = assignedUpdate.operation,
+                        taskId = assignedUpdate.taskId,
+                        taskUid = assignedUpdate.taskUid,
+                        collectionId = assignedUpdate.collectionId,
+                        mutationSeqId = assignedUpdate.mutationSeqId,
+                        committedCollectionId = "dmfs:2",
+                    ),
+                ).toByteArray(Charsets.UTF_8),
+            ),
+        ).isNull()
+
+        val assignedDelete = assignedUpdate.copy(operation = MutationOperation.DELETE.name, task = null)
+        val deleteBytes = WearDataLayerCodec.encodeTaskMutation(assignedDelete).toByteArray(Charsets.UTF_8)
+        assertThat(PlayServicesWearDataLayerClient.parseVerifiedMutationReceipt(assignedDelete, deleteBytes, deleteBytes))
+            .isNotNull()
+    }
+
+    @Test
+    fun companionRelaySync_unassignedCreateWithDuplicateUidInMultipleLists_usesCommittedReceiptTarget() =
+        runTest(testDispatcher) {
+            val local = taskRepository.upsertLocalTask(
+                TodoTask(id = "w-dup-receipt", uid = "u-dup-receipt", collectionId = "local", summary = "Shared task"),
+            )
+            val list1Task = TodoTask(
+                id = "u-dup-receipt",
+                uid = "u-dup-receipt",
+                collectionId = "dmfs:1",
+                summary = "Shared task",
+                remoteHref = "content://org.dmfs.tasks/tasks/10",
+                etag = "\"e-10\"",
+                syncState = SyncState.SYNCED,
+            )
+            val list2Task = TodoTask(
+                id = "u-dup-receipt",
+                uid = "u-dup-receipt",
+                collectionId = "dmfs:2",
+                summary = "Shared task",
+                remoteHref = "content://org.dmfs.tasks/tasks/99",
+                etag = "\"e-99\"",
+                syncState = SyncState.SYNCED,
+            )
+            val layer = object : WearDataLayerClient {
+                private var echoedId: String? = null
+                override suspend fun isWatchAppInstalled(): Boolean = true
+                override suspend fun getConnectedNodes(): List<WearNodeInfo> =
+                    listOf(WearNodeInfo("phone", "Phone", true))
+                override suspend fun pushSyncConfig(config: SyncConfig): Boolean = true
+                override suspend fun readLatestSyncConfig(): SyncConfig? = null
+                override suspend fun publishTasksSnapshot(snapshot: WearTasksSnapshotPayload): Boolean = true
+                override suspend fun readLatestTasksSnapshot(nodeId: String) = WearTasksSnapshotPayload(
+                    tasks = listOf(list1Task, list2Task),
+                    directories = listOf(
+                        CalDavDirectory("dmfs:1", "First", setOf("VTODO"), supportsVTodo = true),
+                        CalDavDirectory("dmfs:2", "Second", setOf("VTODO"), supportsVTodo = true),
+                    ),
+                    generatedAtEpochMs = 1L,
+                    completeCollectionIds = setOf("dmfs:1", "dmfs:2"),
+                    requestId = echoedId,
+                    fullDavx5Inventory = true,
+                )
+                override suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int {
+                    echoedId = request.requestId
+                    return 1
+                }
+                override suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int = 1
+                override suspend fun sendTaskMutationWithReceipt(
+                    nodeId: String,
+                    mutation: WearTaskMutationPayload,
+                ): WearTaskMutationReceipt = WearTaskMutationReceipt(
+                    operation = mutation.operation,
+                    taskId = mutation.taskId,
+                    taskUid = mutation.taskUid,
+                    collectionId = mutation.collectionId,
+                    mutationSeqId = mutation.mutationSeqId,
+                    committedCollectionId = "dmfs:2",
+                    committedRemoteHref = "content://org.dmfs.tasks/tasks/99",
+                    committedEtag = "\"e-99\"",
+                )
+            }
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.COMPANION_RELAY) }
+            val coordinator = DefaultSyncCoordinator(
+                taskRepository, settingsRepository, CalDavClient(ioDispatcher = testDispatcher),
+                wearDataLayerClient = layer, ioDispatcher = testDispatcher,
+            )
+
+            assertThat(coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(taskRepository.getPendingOperations()).isEmpty()
+            val synced = taskRepository.getTask(local.id)!!
+            assertThat(synced.syncState).isEqualTo(SyncState.SYNCED)
+            assertThat(synced.collectionId).isEqualTo("dmfs:2")
+            assertThat(synced.remoteHref).isEqualTo("content://org.dmfs.tasks/tasks/99")
+            assertThat(synced.etag).isEqualTo("\"e-99\"")
+        }
+
+    @Test
+    fun companionRelaySync_unassignedCreateWithoutCommittedReceiptTarget_refusesAmbiguousMultiListMatch() =
+        runTest(testDispatcher) {
+            val local = taskRepository.upsertLocalTask(
+                TodoTask(id = "w-dup-ambig", uid = "u-dup-ambig", collectionId = "local", summary = "Shared task"),
+            )
+            val list1Task = TodoTask(
+                id = "u-dup-ambig",
+                uid = "u-dup-ambig",
+                collectionId = "dmfs:1",
+                summary = "Shared task",
+                remoteHref = "content://org.dmfs.tasks/tasks/10",
+                etag = "\"e-10\"",
+                syncState = SyncState.SYNCED,
+            )
+            val list2Task = TodoTask(
+                id = "u-dup-ambig",
+                uid = "u-dup-ambig",
+                collectionId = "dmfs:2",
+                summary = "Shared task",
+                remoteHref = "content://org.dmfs.tasks/tasks/99",
+                etag = "\"e-99\"",
+                syncState = SyncState.SYNCED,
+            )
+            val layer = FakeWearDataLayerClient(
+                nodes = listOf(WearNodeInfo("phone", "Phone", true)),
+                snapshot = WearTasksSnapshotPayload(
+                    tasks = listOf(list1Task, list2Task),
+                    directories = listOf(
+                        CalDavDirectory("dmfs:1", "First", setOf("VTODO"), supportsVTodo = true),
+                        CalDavDirectory("dmfs:2", "Second", setOf("VTODO"), supportsVTodo = true),
+                    ),
+                    generatedAtEpochMs = 1L,
+                    completeCollectionIds = setOf("dmfs:1", "dmfs:2"),
+                    fullDavx5Inventory = true,
+                ),
+            )
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.COMPANION_RELAY) }
+            val coordinator = DefaultSyncCoordinator(
+                taskRepository, settingsRepository, CalDavClient(ioDispatcher = testDispatcher),
+                wearDataLayerClient = layer, ioDispatcher = testDispatcher,
+            )
+
+            assertThat(coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)).isInstanceOf(SyncOutcome.Success::class.java)
+            val remaining = taskRepository.getTask(local.id)!!
+            assertThat(remaining.syncState).isEqualTo(SyncState.PENDING_CREATE)
+            assertThat(remaining.collectionId).isEqualTo("local")
+            assertThat(remaining.remoteHref).isNull()
+            assertThat(taskRepository.getPendingOperations().single().operation).isEqualTo(MutationOperation.CREATE)
+        }
+
     private class FakeWearDataLayerClient(
         var nodes: List<WearNodeInfo>,
         var snapshot: WearTasksSnapshotPayload?,
