@@ -158,6 +158,7 @@ class CompanionDataLayerSyncTest {
                 settingsRepository = customContainer.settingsRepository,
                 syncCoordinator = dmfsCoordinator,
                 reminderScheduler = customContainer.reminderScheduler,
+                dmfsTasksBridge = inMemoryDmfs,
             )
         }
 
@@ -203,7 +204,15 @@ class CompanionDataLayerSyncTest {
             )
             customContainer.awaitIdleReceivers()
 
-            assertThat(createReceipt.result).isEqualTo(createBytes)
+            val decodedCreateReceipt = WearDataLayerCodec.decodeTaskMutationReceipt(
+                createReceipt.result.toString(StandardCharsets.UTF_8),
+            )
+            assertThat(decodedCreateReceipt.operation).isEqualTo(MutationOperation.CREATE.name)
+            assertThat(decodedCreateReceipt.taskId).isEqualTo(watchTask.id)
+            assertThat(decodedCreateReceipt.taskUid).isEqualTo(watchTask.uid)
+            assertThat(decodedCreateReceipt.collectionId).isEqualTo("local")
+            assertThat(decodedCreateReceipt.mutationSeqId).isEqualTo(1L)
+            assertThat(decodedCreateReceipt.committedCollectionId).isEqualTo(dmfsCollection)
             assertThat(dmfsTasks.keys).containsExactly("uid-watch-1")
             assertThat(dmfsTasks["uid-watch-1"]?.summary).isEqualTo("Buy Bread")
             val snapAfterCreate = customContainer.fakeWearDataLayerClient.publishedSnapshots.lastOrNull()
@@ -258,7 +267,14 @@ class CompanionDataLayerSyncTest {
             ).toByteArray(StandardCharsets.UTF_8)
             val receipt = service.onRequest("watch-1", WearDataLayerContract.PATH_TASK_MUTATION, deleteBytes)
             customContainer.awaitIdleReceivers()
-            assertThat(receipt.result).isEqualTo(deleteBytes)
+            val decodedDeleteReceipt = WearDataLayerCodec.decodeTaskMutationReceipt(
+                receipt.result.toString(StandardCharsets.UTF_8),
+            )
+            assertThat(decodedDeleteReceipt.operation).isEqualTo(MutationOperation.DELETE.name)
+            assertThat(decodedDeleteReceipt.taskId).isEqualTo("different-watch-row-id")
+            assertThat(decodedDeleteReceipt.taskUid).isEqualTo("uid-watch-1")
+            assertThat(decodedDeleteReceipt.collectionId).isEqualTo(dmfsCollection)
+            assertThat(decodedDeleteReceipt.committedCollectionId).isEqualTo(dmfsCollection)
             assertThat(customContainer.taskRepository.getPendingOperations().single().operation)
                 .isEqualTo(MutationOperation.DELETE)
             service.onMessageReceived(
@@ -548,6 +564,80 @@ class CompanionDataLayerSyncTest {
             assertThat(outbox.single().collectionId).isEqualTo(colB)
             assertThat(outbox.single().expectedEtag).isEqualTo("\"eb\"")
         }
+
+    @Test
+    fun onRequest_unassignedCreateInDavx5Mode_failsClosedWhenNoTargetListAvailable(): Unit = runBlocking {
+        container.settingsRepository.updateSyncConfig {
+            SyncConfig(mode = SyncMode.DAVX5_PROVIDER, relayFallbackEnabled = true)
+        }
+        WearDoReminderRuntime.containerProvider = { container }
+        val service = Robolectric.buildService(CompanionWearableListenerService::class.java).create().get()
+        val task = TodoTask(
+            id = "watch-no-list",
+            uid = "uid-no-list",
+            collectionId = "local",
+            summary = "Should fail closed",
+            syncState = SyncState.PENDING_CREATE,
+            updatedAt = fixedNow,
+        )
+        val createBytes = WearDataLayerCodec.encodeTaskMutation(
+            WearTaskMutationPayload(
+                operation = MutationOperation.CREATE.name,
+                taskId = task.id,
+                taskUid = task.uid,
+                collectionId = "local",
+                task = task,
+                createdAtEpochMs = fixedNow.toEpochMilli(),
+                mutationSeqId = 9L,
+            ),
+        ).toByteArray(StandardCharsets.UTF_8)
+
+        val receipt = service.onRequest("watch-1", WearDataLayerContract.PATH_TASK_MUTATION, createBytes)
+        container.awaitIdleReceivers()
+
+        assertThat(receipt.result).isEmpty()
+        assertThat(container.taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()).isEmpty()
+    }
+
+    @Test
+    fun onRequest_unassignedCreateInLocalOnlyMode_returnsLocalCommittedCollectionReceipt(): Unit = runBlocking {
+        container.settingsRepository.updateSyncConfig {
+            SyncConfig(mode = SyncMode.LOCAL_ONLY, relayFallbackEnabled = true)
+        }
+        WearDoReminderRuntime.containerProvider = { container }
+        val service = Robolectric.buildService(CompanionWearableListenerService::class.java).create().get()
+        val task = TodoTask(
+            id = "watch-local-only",
+            uid = "uid-local-only",
+            collectionId = "local",
+            summary = "Offline watch task",
+            syncState = SyncState.PENDING_CREATE,
+            updatedAt = fixedNow,
+        )
+        val createBytes = WearDataLayerCodec.encodeTaskMutation(
+            WearTaskMutationPayload(
+                operation = MutationOperation.CREATE.name,
+                taskId = task.id,
+                taskUid = task.uid,
+                collectionId = "local",
+                task = task,
+                createdAtEpochMs = fixedNow.toEpochMilli(),
+                mutationSeqId = 10L,
+            ),
+        ).toByteArray(StandardCharsets.UTF_8)
+
+        val receipt = service.onRequest("watch-1", WearDataLayerContract.PATH_TASK_MUTATION, createBytes)
+        container.awaitIdleReceivers()
+
+        val decoded = WearDataLayerCodec.decodeTaskMutationReceipt(receipt.result.toString(StandardCharsets.UTF_8))
+        assertThat(decoded.operation).isEqualTo(MutationOperation.CREATE.name)
+        assertThat(decoded.taskId).isEqualTo(task.id)
+        assertThat(decoded.taskUid).isEqualTo(task.uid)
+        assertThat(decoded.collectionId).isEqualTo("local")
+        assertThat(decoded.mutationSeqId).isEqualTo(10L)
+        assertThat(decoded.committedCollectionId).isEqualTo("local")
+        assertThat(container.taskRepository.getTask(task.id)?.collectionId).isEqualTo("local")
+    }
 
     private fun fakeMessageEvent(path: String, data: ByteArray): MessageEvent = object : MessageEvent {
         override fun getRequestId(): Int = 1

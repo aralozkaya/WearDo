@@ -12,6 +12,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import org.aralozkaya.weardo.shared.sync.WearDataLayerCodec
 import org.aralozkaya.weardo.shared.sync.WearDataLayerContract
 import org.aralozkaya.weardocompanion.feature.di.WearDoAppContainer
 import org.aralozkaya.weardocompanion.feature.di.WearDoReminderRuntime
@@ -50,10 +51,15 @@ class CompanionWearableListenerService : WearableListenerService() {
         if (path != WearDataLayerContract.PATH_TASK_MUTATION) return Tasks.forResult(byteArrayOf())
         val container = WearDoReminderRuntime.resolve(applicationContext) ?: return Tasks.forResult(byteArrayOf())
         val result = TaskCompletionSource<ByteArray>()
-        // Keep RPCs in the same FIFO as creates and sync requests. Echo only after Room commits.
+        // Keep RPCs in the same FIFO as creates and sync requests. Return a structured receipt only after Room commits.
         enqueueWork(container) {
-            val committed = container.dataLayerSyncHandler.onTaskMutationReceived(request.toString(StandardCharsets.UTF_8))
-            result.trySetResult(if (committed) request else byteArrayOf())
+            val receipt = container.dataLayerSyncHandler.onTaskMutationReceivedWithReceipt(
+                request.toString(StandardCharsets.UTF_8),
+            )
+            val responseBytes = receipt?.let {
+                WearDataLayerCodec.encodeTaskMutationReceipt(it).toByteArray(StandardCharsets.UTF_8)
+            } ?: byteArrayOf()
+            result.trySetResult(responseBytes)
         }.invokeOnCompletion { failure ->
             if (failure != null) result.trySetException(IllegalStateException("Relay mutation failed", failure))
         }

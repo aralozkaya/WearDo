@@ -185,6 +185,7 @@ class TestWearDoAppContainer(
         settingsRepository = settingsRepository,
         syncCoordinator = syncCoordinator,
         reminderScheduler = reminderScheduler,
+        dmfsTasksBridge = dmfsTasksBridge,
     )
 
     fun awaitIdleReceivers() {

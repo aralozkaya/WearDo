@@ -208,6 +208,7 @@ class DefaultWearDoAppContainer(
             settingsRepository = settingsRepository,
             syncCoordinator = syncCoordinator,
             reminderScheduler = reminderScheduler,
+            dmfsTasksBridge = dmfsTasksBridge,
         )
     }
 
