@@ -19,6 +19,7 @@ import org.aralozkaya.weardo.shared.sync.DmfsAvailability
 import org.aralozkaya.weardo.shared.sync.DmfsFetchResult
 import org.aralozkaya.weardo.shared.sync.DmfsTaskList
 import org.aralozkaya.weardo.shared.sync.DmfsTasksBridge
+import org.aralozkaya.weardo.shared.sync.DmfsUpsertResult
 import org.aralozkaya.weardo.shared.sync.DmfsDeleteResult
 import org.aralozkaya.weardo.shared.sync.SyncOutcome
 import org.aralozkaya.weardo.shared.sync.SyncTrigger
@@ -97,6 +98,28 @@ class CompanionDataLayerSyncTest {
                 )
                 dmfsTasks[task.uid] = stored
                 return task.uid
+            }
+
+            override suspend fun createTaskWithCollection(task: TodoTask): DmfsUpsertResult {
+                val existing = dmfsTasks[task.uid]
+                if (existing != null) {
+                    return DmfsUpsertResult(rowId = task.uid, collectionId = dmfsCollection, created = false)
+                }
+                val rowId = upsertTask(task)
+                return DmfsUpsertResult(rowId = rowId, collectionId = dmfsCollection, created = true)
+            }
+
+            override suspend fun updateTaskWithCollection(
+                task: TodoTask,
+                expectedRemoteHref: String?,
+            ): DmfsUpsertResult {
+                val current = dmfsTasks[task.uid]
+                    ?: return DmfsUpsertResult(rowId = "", collectionId = dmfsCollection, replaced = true)
+                if (expectedRemoteHref != null && current.remoteHref != expectedRemoteHref) {
+                    return DmfsUpsertResult(rowId = task.uid, collectionId = dmfsCollection, replaced = true)
+                }
+                val rowId = upsertTask(task)
+                return DmfsUpsertResult(rowId = rowId, collectionId = dmfsCollection)
             }
 
             override suspend fun deleteTaskResult(
