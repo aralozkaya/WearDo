@@ -5200,10 +5200,23 @@ class DefaultSyncCoordinatorDirectCalDavTest {
             "http://[::ffff:127.0.0.1]/" to "http://127.0.0.1/",
             "http://[::ffff:c000:0280]/" to "http://192.0.2.128/",
             "http://bücher.example/" to "https://bücher.example/",
+            "https://[1:2:3:4:5:6:7::8]/" to "https://[1:2:3:4:5:6:7::8]/",
+            "https://[1:2:3:4:5:6:7:8::]/" to "https://[1:2:3:4:5:6:7:8::]/",
+            "https://[1:2:3:4:5:6:7::]/" to "https://[1:2:3:4:5:6:7:0]/",
+            "https://[1:2:3:4:5:6:192.0.2.1]/" to "https://[1:2:3:4:5:6:c000:0201]/",
+            "https://[1:2:3:4:5:6::192.0.2.1]/" to "https://[1:2:3:4:5:6::192.0.2.1]/",
         )
         for ((left, right) in pairs) {
-            val leftUrl = left.toHttpUrlOrNull()
-            val rightUrl = right.toHttpUrlOrNull()
+            val leftUrl = try {
+                left.toHttpUrlOrNull()
+            } catch (_: ArrayIndexOutOfBoundsException) {
+                null
+            }
+            val rightUrl = try {
+                right.toHttpUrlOrNull()
+            } catch (_: ArrayIndexOutOfBoundsException) {
+                null
+            }
             val okHttpSameOrigin = leftUrl != null && rightUrl != null &&
                 leftUrl.scheme.equals(rightUrl.scheme, ignoreCase = true) &&
                 leftUrl.host.equals(rightUrl.host, ignoreCase = true) &&

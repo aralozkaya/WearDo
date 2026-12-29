@@ -44,6 +44,12 @@ class CalDavUrlUtilsTest {
         assertThat(
             CalDavUrlUtils.isSameOrigin("http://[::ffff:c000:0280]/", "http://192.0.2.128/"),
         ).isTrue()
+        assertThat(
+            CalDavUrlUtils.isSameOrigin("https://[1:2:3:4:5:6:7::]/", "https://[1:2:3:4:5:6:7:0]/"),
+        ).isTrue()
+        assertThat(
+            CalDavUrlUtils.isSameOrigin("https://[1:2:3:4:5:6:192.0.2.1]/", "https://[1:2:3:4:5:6:c000:0201]/"),
+        ).isTrue()
     }
 
     @Test
@@ -61,7 +67,25 @@ class CalDavUrlUtilsTest {
             CalDavUrlUtils.isSameOrigin("https://user:pass@bücher.example/dav/", "https://xn--bcher-kva.example/tasks/"),
         ).isTrue()
 
-        // Invalid or unsupported inputs fail closed.
+        // Invalid or unsupported inputs fail closed without throwing.
+        assertThat(
+            CalDavUrlUtils.isSameOrigin("https://[1:2:3:4:5:6:7::8]/", "https://[1:2:3:4:5:6:7::8]/"),
+        ).isFalse()
+        assertThat(
+            CalDavUrlUtils.isSameOrigin("https://[1:2:3:4:5:6:7:8::]/", "https://[1:2:3:4:5:6:7:8::]/"),
+        ).isFalse()
+        assertThat(
+            CalDavUrlUtils.isSameOrigin("https://[::1:2:3:4:5:6:7:8]/", "https://[::1:2:3:4:5:6:7:8]/"),
+        ).isFalse()
+        assertThat(
+            CalDavUrlUtils.isSameOrigin("https://[1:2:3:4:5:6::192.0.2.1]/", "https://[1:2:3:4:5:6::192.0.2.1]/"),
+        ).isFalse()
+        assertThat(
+            CalDavUrlUtils.isSameOrigin("https://[1:2:3:4:5:6:7:192.0.2.1]/", "https://[1:2:3:4:5:6:7:192.0.2.1]/"),
+        ).isFalse()
+        assertThat(
+            CalDavUrlUtils.isSameOrigin("https://[::1.2.3.4.5]/", "https://[::1.2.3.4.5]/"),
+        ).isFalse()
         assertThat(
             CalDavUrlUtils.isSameOrigin("https://[fe80::1%25eth0]/", "https://[fe80::1%25eth0]/"),
         ).isFalse()

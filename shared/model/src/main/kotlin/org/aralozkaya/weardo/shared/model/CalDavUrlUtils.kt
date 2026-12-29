@@ -155,6 +155,7 @@ object CalDavUrlUtils {
                 if (input.startsWith(":", startIndex = i)) {
                     i++
                 } else if (input.startsWith(".", startIndex = i)) {
+                    if (b < 2 || b + 2 > address.size) return null
                     if (!decodeIpv4Suffix(input, groupOffset, limit, address, b - 2)) return null
                     b += 2
                     break
@@ -162,6 +163,8 @@ object CalDavUrlUtils {
                     return null
                 }
             }
+
+            if (b + 2 > address.size) return null
 
             var value = 0
             groupOffset = i
@@ -193,11 +196,11 @@ object CalDavUrlUtils {
         address: ByteArray,
         addressOffset: Int,
     ): Boolean {
-        if (pos < 0) return false
+        if (pos < 0 || addressOffset < 0 || addressOffset + 4 > address.size) return false
         var b = addressOffset
         var i = pos
         while (i < limit) {
-            if (b == address.size) return false
+            if (b == addressOffset + 4) return false
             if (b != addressOffset) {
                 if (input[i] != '.') return false
                 i++
