@@ -109,6 +109,27 @@ class IcsFileServiceTest {
     }
 
     @Test
+    fun importMissingFile_reportsFailureWithoutWritingTasks() = runTest(testDispatcher) {
+        val missingFile = File(tempFolder.root, "missing.ics")
+
+        val result = container.icsFileService.importFromUri(Uri.fromFile(missingFile))
+
+        assertThat(result).isInstanceOf(IcsImportResult.Failed::class.java)
+        assertThat(container.taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()).isEmpty()
+        assertThat(container.taskRepository.getPendingOperations()).isEmpty()
+    }
+
+    @Test
+    fun exportToDirectory_reportsFailure() = runTest(testDispatcher) {
+        val directory = tempFolder.newFolder("destination")
+        val task = TodoTask(id = "task-1", uid = "task-1", collectionId = "local", summary = "Pack")
+
+        val result = container.icsFileService.exportToUri(Uri.fromFile(directory), listOf(task))
+
+        assertThat(result).isInstanceOf(IcsExportResult.Failed::class.java)
+    }
+
+    @Test
     fun mixedVEventAndVTodo_importsOnlyTodos_andVEventOnlyReturnsNoTasksFound() = runTest(testDispatcher) {
         val mixedFile = File(tempFolder.root, "mixed.ics")
         mixedFile.writeText(
