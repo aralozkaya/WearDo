@@ -815,6 +815,51 @@ class CompanionDataLayerSyncTest {
     }
 
     @Test
+    fun handler_sequencedLocalDeleteRequiresOwningRowEvenWithMatchingUid(): Unit = runBlocking {
+        val providerTask = TodoTask(
+            id = "provider-task",
+            uid = "shared-uid",
+            collectionId = "dmfs://list/1",
+            summary = "Keep this provider task",
+        )
+        val repository = container.taskRepository
+        repository.applyRemoteSyncResult(providerTask.collectionId, listOf(providerTask))
+        val original = checkNotNull(repository.getTask(providerTask.id))
+        val delete = WearTaskMutationPayload(
+            operation = MutationOperation.DELETE.name,
+            taskId = "watch-task",
+            taskUid = providerTask.uid,
+            collectionId = "local",
+            createdAtEpochMs = fixedNow.toEpochMilli(),
+            mutationSeqId = 1L,
+        )
+
+        val rejected = container.dataLayerSyncHandler.onTaskMutationReceivedWithReceipt(
+            WearDataLayerCodec.encodeTaskMutation(delete),
+            peerId = "watch-1",
+        )
+        assertThat(rejected).isNull()
+        assertThat(repository.getTask(providerTask.id)).isEqualTo(original)
+        assertThat(repository.getPendingOperations()).isEmpty()
+
+        // A watch-owned row that moved to a provider list still has its original ID.
+        val ownedTask = providerTask.copy(id = delete.taskId, collectionId = "dmfs://list/2")
+        repository.applyRemoteSyncResult(ownedTask.collectionId, listOf(ownedTask))
+        val accepted = checkNotNull(
+            container.dataLayerSyncHandler.onTaskMutationReceivedWithReceipt(
+                WearDataLayerCodec.encodeTaskMutation(delete),
+                peerId = "watch-1",
+            ),
+        )
+        assertThat(accepted.conflict).isFalse()
+        assertThat(accepted.committedCollectionId).isEqualTo(ownedTask.collectionId)
+        assertThat(repository.getTask(providerTask.id)).isEqualTo(original)
+        val pending = repository.getPendingOperations().single()
+        assertThat(pending.operation).isEqualTo(MutationOperation.DELETE)
+        assertThat(pending.taskId).isEqualTo(ownedTask.id)
+    }
+
+    @Test
     fun relayCoordinator_staleDeleteConflict_marksConflictAndContinuesQueue(): Unit = runBlocking {
         val watchContainer = TestWearDoAppContainer(
             context = context,

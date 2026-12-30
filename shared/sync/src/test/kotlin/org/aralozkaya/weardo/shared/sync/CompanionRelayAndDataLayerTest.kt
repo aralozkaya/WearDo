@@ -1661,6 +1661,38 @@ class CompanionRelayAndDataLayerTest {
     }
 
     @Test
+    fun verifiedDeleteReceipt_preservesConflictAndRejectsReceiptForDifferentMutation() {
+        val request = WearTaskMutationPayload(
+            operation = MutationOperation.DELETE.name,
+            taskId = "watch-task",
+            taskUid = "shared-uid",
+            collectionId = "dmfs:1",
+            expectedEtag = "outdated",
+            createdAtEpochMs = 100L,
+            mutationSeqId = 7L,
+        )
+        val requestBytes = WearDataLayerCodec.encodeTaskMutation(request).toByteArray(Charsets.UTF_8)
+        val conflict = WearTaskMutationReceipt(
+            operation = request.operation,
+            taskId = request.taskId,
+            taskUid = request.taskUid,
+            collectionId = request.collectionId,
+            mutationSeqId = request.mutationSeqId,
+            conflict = true,
+            conflictReason = "Task changed on companion",
+        )
+
+        fun parse(receipt: WearTaskMutationReceipt): WearTaskMutationReceipt? {
+            val bytes = WearDataLayerCodec.encodeTaskMutationReceipt(receipt).toByteArray(Charsets.UTF_8)
+            return PlayServicesWearDataLayerClient.parseVerifiedMutationReceipt(request, requestBytes, bytes)
+        }
+
+        assertThat(parse(conflict)).isEqualTo(conflict)
+        assertThat(parse(conflict.copy(mutationSeqId = 8L))).isNull()
+        assertThat(parse(conflict.copy(taskId = "other-task"))).isNull()
+    }
+
+    @Test
     fun companionRelaySync_unassignedCreateWithDuplicateUidInMultipleLists_usesCommittedReceiptTarget() =
         runTest(testDispatcher) {
             val local = taskRepository.upsertLocalTask(

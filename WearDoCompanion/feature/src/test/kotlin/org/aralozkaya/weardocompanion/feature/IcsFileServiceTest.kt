@@ -109,6 +109,34 @@ class IcsFileServiceTest {
     }
 
     @Test
+    fun importIntoSelectedCollection_doesNotOverwriteLocalTaskWithSameUid() = runTest(testDispatcher) {
+        val localTask = TodoTask(id = "local-task", uid = "shared-uid", collectionId = "local", summary = "Keep local")
+        container.taskRepository.upsertLocalTask(localTask)
+        val collectionId = "https://cal.example.com/imports/"
+        val file = tempFolder.newFile("selected.ics")
+        file.writeText(
+            """
+            BEGIN:VCALENDAR
+            VERSION:2.0
+            PRODID:-//Test//Test//EN
+            BEGIN:VTODO
+            UID:shared-uid
+            SUMMARY:Préparer le café
+            END:VTODO
+            END:VCALENDAR
+            """.trimIndent(),
+        )
+
+        val result = container.icsFileService.importFromUri(Uri.fromFile(file), collectionId)
+
+        assertThat(result).isEqualTo(IcsImportResult.Imported(1))
+        val tasks = container.taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+        assertThat(tasks).hasSize(2)
+        assertThat(tasks.filter { it.uid == localTask.uid }.associate { it.collectionId to it.summary })
+            .containsExactly("local", "Keep local", collectionId, "Préparer le café")
+    }
+
+    @Test
     fun importMissingFile_reportsFailureWithoutWritingTasks() = runTest(testDispatcher) {
         val missingFile = File(tempFolder.root, "missing.ics")
 

@@ -213,6 +213,62 @@ class WearDoDatabaseAndRepositoryTest {
         assertThat(repository.getPendingOperations()).containsExactly(tombstone)
     }
 
+    @Test
+    fun conditionalUpdate_rejectsConcurrentReminderEditWithoutChangingOutbox() = runTest(testDispatcher) {
+        val reminder = TaskReminder(
+            id = "reminder-1",
+            offsetMinutes = -15,
+            relation = ReminderRelation.END,
+            action = ReminderAction.DISPLAY,
+        )
+        val task = relayTask().copy(
+            due = Instant.parse("2026-12-04T10:00:00Z"),
+            reminders = listOf(reminder),
+        )
+        repository.upsertLocalTask(task)
+        val baseline = checkNotNull(repository.getTask(task.id))
+        val changedReminder = baseline.reminders.single().copy(offsetMinutes = -30)
+        repository.upsertLocalTask(baseline.copy(reminders = listOf(changedReminder)))
+        val newerMutation = repository.getPendingOperations().single()
+
+        val result = repository.updateLocalTaskIfUnchanged(baseline, baseline.copy(summary = "Stale edit"))
+
+        assertThat(result).isEqualTo(ConditionalUpdateResult.StaleOrDeleted)
+        val current = checkNotNull(repository.getTask(task.id))
+        assertThat(current.summary).isEqualTo(baseline.summary)
+        assertThat(current.reminders).containsExactly(changedReminder)
+        assertThat(repository.getPendingOperations()).containsExactly(newerMutation)
+    }
+
+    @Test
+    fun conditionalUpdate_afterSyncMetadataRefresh_usesLatestEtagAndRemoteHref() = runTest(testDispatcher) {
+        val task = relayTask().copy(
+            etag = "\"v1\"",
+            remoteHref = "https://cal.example.com/tasks/original.ics",
+        )
+        repository.applyRemoteSyncResult(task.collectionId, listOf(task))
+        val baseline = checkNotNull(repository.getTask(task.id))
+        val refreshed = task.copy(
+            etag = "\"v2\"",
+            remoteHref = "https://cal.example.com/tasks/renamed.ics",
+        )
+        repository.applyRemoteSyncResult(task.collectionId, listOf(refreshed))
+        assertThat(repository.getTask(task.id)?.etag).isEqualTo(refreshed.etag)
+        assertThat(repository.getTask(task.id)?.remoteHref).isEqualTo(refreshed.remoteHref)
+
+        val result = repository.updateLocalTaskIfUnchanged(baseline, baseline.copy(summary = "Edited on phone"))
+
+        assertThat(result).isInstanceOf(ConditionalUpdateResult.Updated::class.java)
+        val current = checkNotNull(repository.getTask(task.id))
+        assertThat(current.summary).isEqualTo("Edited on phone")
+        assertThat(current.etag).isEqualTo(refreshed.etag)
+        assertThat(current.remoteHref).isEqualTo(refreshed.remoteHref)
+        val pending = repository.getPendingOperations().single()
+        assertThat(pending.operation).isEqualTo(MutationOperation.UPDATE)
+        assertThat(pending.expectedEtag).isEqualTo(refreshed.etag)
+        assertThat(pending.remoteHref).isEqualTo(refreshed.remoteHref)
+    }
+
     private fun relayTask() = TodoTask(
         id = "relay-task",
         uid = "relay-uid",
