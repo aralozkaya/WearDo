@@ -8,15 +8,18 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.aralozkaya.weardo.shared.caldav.CalDavClient
 import org.aralozkaya.weardo.shared.data.repository.SettingsRepository
+import org.aralozkaya.weardo.shared.data.repository.TaskRepository
 import org.aralozkaya.weardo.shared.model.CalDavCredentials
 import org.aralozkaya.weardo.shared.model.CalDavDirectory
 import org.aralozkaya.weardo.shared.model.ErrorMessageFormatter
 import org.aralozkaya.weardo.shared.model.SyncConfig
 import org.aralozkaya.weardo.shared.model.SyncMode
+import org.aralozkaya.weardo.shared.model.TaskFilter
 import org.aralozkaya.weardo.shared.model.isCompanionBridgeOnly
 import org.aralozkaya.weardo.shared.sync.Davx5SetupHelper
 import org.aralozkaya.weardo.shared.sync.DmfsAvailability
@@ -67,6 +70,7 @@ class OnboardingViewModel(
     private val reminderScheduler: ReminderScheduler,
     private val watchInstallCoordinator: WatchInstallCoordinator,
     private val ioDispatcher: CoroutineDispatcher,
+    private val taskRepository: TaskRepository? = null,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -234,7 +238,13 @@ class OnboardingViewModel(
             try {
                 val availability = dmfsTasksBridge.checkAvailability()
                 val lists = if (availability == DmfsAvailability.Available) {
-                    runCatching { dmfsTasksBridge.fetchAllTasks().taskLists }.getOrDefault(emptyList())
+                    try {
+                        dmfsTasksBridge.fetchAllTasks().taskLists
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        emptyList()
+                    }
                 } else {
                     emptyList()
                 }
@@ -318,6 +328,9 @@ class OnboardingViewModel(
                 }
                 if (newConfig.mode.isCompanionBridgeOnly()) {
                     runCatching { reminderScheduler.syncSchedules(emptyList()) }
+                } else if (taskRepository != null) {
+                    val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+                    reminderScheduler.syncSchedules(allTasks)
                 }
                 if (newConfig.mode == SyncMode.LOCAL_ONLY) {
                     syncCoordinator.cancelPeriodicSync()

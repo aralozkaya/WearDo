@@ -149,6 +149,8 @@ data class WearTaskMutationReceipt(
     val committedCollectionId: String? = null,
     val committedRemoteHref: String? = null,
     val committedEtag: String? = null,
+    val conflict: Boolean = false,
+    val conflictReason: String? = null,
 ) {
     fun matchesRequest(request: WearTaskMutationPayload): Boolean =
         operation == request.operation &&
@@ -305,7 +307,7 @@ class PlayServicesWearDataLayerClient(
     }
 
     override suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int =
-        if (sendTaskMutationWithReceipt(nodeId, mutation) != null) 1 else 0
+        if (sendTaskMutationWithReceipt(nodeId, mutation)?.let { !it.conflict } == true) 1 else 0
 
     override suspend fun sendTaskMutationWithReceipt(
         nodeId: String,

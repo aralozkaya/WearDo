@@ -25,7 +25,12 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
         )
         window.isNavigationBarContrastEnforced = false
-        handleReminderIntent(intent)
+        if (savedInstanceState != null) {
+            initialTaskId = savedInstanceState.getString(KEY_PENDING_TASK_ID)
+            initialTaskRequestId = savedInstanceState.getLong(KEY_REQUEST_ID, 0L)
+        } else {
+            handleReminderIntent(intent)
+        }
 
         val container = (application as WearDoContainerProvider).wearDoContainer
         setContent {
@@ -37,6 +42,12 @@ class MainActivity : ComponentActivity() {
                 showOnboardingIfNeeded = true,
             )
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(KEY_PENDING_TASK_ID, initialTaskId)
+        outState.putLong(KEY_REQUEST_ID, initialTaskRequestId)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -51,5 +62,10 @@ class MainActivity : ComponentActivity() {
             ?: return
         initialTaskId = taskId
         initialTaskRequestId++
+    }
+
+    companion object {
+        private const val KEY_PENDING_TASK_ID = "state_pending_task_id"
+        private const val KEY_REQUEST_ID = "state_pending_task_request_id"
     }
 }

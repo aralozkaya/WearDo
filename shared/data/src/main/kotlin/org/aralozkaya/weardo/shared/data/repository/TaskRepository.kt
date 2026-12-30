@@ -14,6 +14,7 @@ import org.aralozkaya.weardo.shared.data.db.AppliedCollectionMoveEntity
 import org.aralozkaya.weardo.shared.data.db.DeferredCollectionMigrationEntity
 import org.aralozkaya.weardo.shared.data.db.MutationOperation
 import org.aralozkaya.weardo.shared.data.db.PendingMutationEntity
+import org.aralozkaya.weardo.shared.data.db.ProcessedRelayMutationEntity
 import org.aralozkaya.weardo.shared.data.db.WearDoDatabase
 import org.aralozkaya.weardo.shared.data.db.toDomain
 import org.aralozkaya.weardo.shared.data.db.toEntity
@@ -73,6 +74,78 @@ sealed interface ConditionalUpdateResult {
     data object StaleOrDeleted : ConditionalUpdateResult
 }
 
+private data class CanonicalReminderContent(
+    val id: String,
+    val offsetMinutes: Int,
+    val relation: org.aralozkaya.weardo.shared.model.ReminderRelation,
+    val action: org.aralozkaya.weardo.shared.model.ReminderAction,
+    val triggerAtEpochMs: Long?,
+    val description: String?,
+    val repeatCount: Int,
+    val snoozeDurationMinutes: Int?,
+    val offsetSeconds: Int?,
+)
+
+private data class CanonicalTaskContent(
+    val id: String,
+    val uid: String,
+    val recurrenceId: String,
+    val summary: String,
+    val description: String?,
+    val status: org.aralozkaya.weardo.shared.model.TaskStatus,
+    val completedAtEpochMs: Long?,
+    val priority: Int,
+    val dtStartEpochMs: Long?,
+    val dueEpochMs: Long?,
+    val percentComplete: Int,
+    val categories: List<String>,
+    val recurrenceRule: String?,
+    val exDatesEpochMs: List<Long>,
+    val rDatesEpochMs: List<Long>,
+    val parentUid: String?,
+    val reminders: List<CanonicalReminderContent>,
+    val extraProperties: Map<String, String>,
+    val sequence: Int,
+    val dtStampEpochMs: Long?,
+    val temporalMetadata: Map<String, String>,
+)
+
+private fun TodoTask.canonicalPersistedContent(): CanonicalTaskContent = CanonicalTaskContent(
+    id = id,
+    uid = uid,
+    recurrenceId = recurrenceId.orEmpty(),
+    summary = summary,
+    description = description,
+    status = status,
+    completedAtEpochMs = completedAt?.toEpochMilli(),
+    priority = priority,
+    dtStartEpochMs = dtStart?.toEpochMilli(),
+    dueEpochMs = due?.toEpochMilli(),
+    percentComplete = percentComplete,
+    categories = categories,
+    recurrenceRule = recurrenceRule,
+    exDatesEpochMs = exDates.map { it.toEpochMilli() },
+    rDatesEpochMs = rDates.map { it.toEpochMilli() },
+    parentUid = parentUid,
+    reminders = reminders.map {
+        CanonicalReminderContent(
+            id = it.id,
+            offsetMinutes = it.offsetMinutes,
+            relation = it.relation,
+            action = it.action,
+            triggerAtEpochMs = it.triggerAt?.toEpochMilli(),
+            description = it.description,
+            repeatCount = it.repeatCount,
+            snoozeDurationMinutes = it.snoozeDurationMinutes,
+            offsetSeconds = it.offsetSeconds,
+        )
+    },
+    extraProperties = extraProperties,
+    sequence = sequence,
+    dtStampEpochMs = dtStamp?.toEpochMilli(),
+    temporalMetadata = temporalMetadata,
+)
+
 interface TaskRepository {
     fun observeTasks(filter: TaskFilter = TaskFilter()): Flow<List<TodoTask>>
     fun observeTask(id: String): Flow<TodoTask?>
@@ -91,8 +164,33 @@ interface TaskRepository {
     suspend fun upsertLocalTask(task: TodoTask): TodoTask
     suspend fun updateLocalTaskIfUnchanged(baseline: TodoTask, updated: TodoTask): ConditionalUpdateResult {
         val current = getTask(baseline.id) ?: return ConditionalUpdateResult.StaleOrDeleted
-        if (current != baseline) return ConditionalUpdateResult.StaleOrDeleted
-        return ConditionalUpdateResult.Updated(upsertLocalTask(updated))
+        if (current.canonicalPersistedContent() != baseline.canonicalPersistedContent()) {
+            return ConditionalUpdateResult.StaleOrDeleted
+        }
+        val merged = updated.copy(
+            collectionId = current.collectionId,
+            etag = current.etag,
+            remoteHref = current.remoteHref,
+            syncState = current.syncState,
+        )
+        return ConditionalUpdateResult.Updated(upsertLocalTask(merged))
+    }
+    suspend fun getProcessedRelayReceiptJson(mutationKey: String): String? = null
+    suspend fun recordProcessedRelayReceiptJson(mutationKey: String, receiptJson: String) {}
+    suspend fun upsertLocalTaskWithRelayReceipt(
+        task: TodoTask,
+        mutationKey: String?,
+        buildReceiptJson: (TodoTask) -> String,
+    ): Pair<TodoTask?, String?> {
+        if (mutationKey != null) {
+            getProcessedRelayReceiptJson(mutationKey)?.let { return null to it }
+        }
+        val saved = upsertLocalTask(task)
+        val receiptJson = buildReceiptJson(saved)
+        if (mutationKey != null) {
+            recordProcessedRelayReceiptJson(mutationKey, receiptJson)
+        }
+        return saved to receiptJson
     }
     suspend fun toggleComplete(id: String): TodoTask?
     suspend fun completeIfOpen(id: String): TodoTask? {
@@ -109,6 +207,28 @@ interface TaskRepository {
         }
         deleteLocalTask(id)
         return ConditionalDeleteResult.DELETED
+    }
+    suspend fun deleteLocalTaskIfEtagMatchesWithRelayReceipt(
+        id: String,
+        expectedEtag: String?,
+        mutationKey: String?,
+        buildReceiptJson: (TodoTask?) -> String,
+    ): Pair<ConditionalDeleteResult, String?> {
+        if (mutationKey != null) {
+            getProcessedRelayReceiptJson(mutationKey)?.let {
+                return ConditionalDeleteResult.DELETED to it
+            }
+        }
+        val existing = getTask(id)
+        val result = deleteLocalTaskIfEtagMatches(id, expectedEtag)
+        if (result == ConditionalDeleteResult.ETAG_MISMATCH) {
+            return ConditionalDeleteResult.ETAG_MISMATCH to null
+        }
+        val receiptJson = buildReceiptJson(existing)
+        if (mutationKey != null) {
+            recordProcessedRelayReceiptJson(mutationKey, receiptJson)
+        }
+        return result to receiptJson
     }
     suspend fun importTasks(tasks: List<TodoTask>, collectionId: String): Int
     suspend fun getPendingOperations(): List<PendingMutation>
@@ -216,6 +336,7 @@ class RoomTaskRepository(
     private val taskDao = database.taskDao()
     private val outboxDao = database.pendingMutationDao()
     private val collectionMoveDao = database.collectionMoveDao()
+    private val processedRelayDao = database.processedRelayMutationDao()
     private val accountWrites = AccountWrites.forDao(database.directoryDao())
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -280,10 +401,67 @@ class RoomTaskRepository(
                     return@withTransaction ConditionalUpdateResult.StaleOrDeleted
                 }
                 val current = existing.toDomain()
-                if (current != baseline) {
+                if (current.canonicalPersistedContent() != baseline.canonicalPersistedContent()) {
                     return@withTransaction ConditionalUpdateResult.StaleOrDeleted
                 }
-                ConditionalUpdateResult.Updated(upsertLocalTaskInTransaction(updated))
+                val merged = updated.copy(
+                    collectionId = current.collectionId,
+                    etag = current.etag,
+                    remoteHref = current.remoteHref,
+                    syncState = current.syncState,
+                )
+                ConditionalUpdateResult.Updated(upsertLocalTaskInTransaction(merged))
+            }
+        }
+    }
+
+    override suspend fun getProcessedRelayReceiptJson(mutationKey: String): String? =
+        withContext(ioDispatcher) {
+            accountWrites.read { processedRelayDao.getReceiptJson(mutationKey) }
+        }
+
+    override suspend fun recordProcessedRelayReceiptJson(mutationKey: String, receiptJson: String) {
+        withContext(ioDispatcher) {
+            accountWrites.write {
+                database.withTransaction {
+                    processedRelayDao.upsert(
+                        ProcessedRelayMutationEntity(
+                            mutationKey = mutationKey,
+                            receiptJson = receiptJson,
+                            recordedAtEpochMs = clockNow().toEpochMilli(),
+                        ),
+                    )
+                    processedRelayDao.pruneOldest(RELAY_RECEIPT_LIMIT)
+                }
+            }
+        }
+    }
+
+    override suspend fun upsertLocalTaskWithRelayReceipt(
+        task: TodoTask,
+        mutationKey: String?,
+        buildReceiptJson: (TodoTask) -> String,
+    ): Pair<TodoTask?, String?> = withContext(ioDispatcher) {
+        accountWrites.write {
+            database.withTransaction {
+                if (mutationKey != null) {
+                    processedRelayDao.getReceiptJson(mutationKey)?.let { cached ->
+                        return@withTransaction null to cached
+                    }
+                }
+                val saved = upsertLocalTaskInTransaction(task)
+                val receiptJson = buildReceiptJson(saved)
+                if (mutationKey != null) {
+                    processedRelayDao.upsert(
+                        ProcessedRelayMutationEntity(
+                            mutationKey = mutationKey,
+                            receiptJson = receiptJson,
+                            recordedAtEpochMs = clockNow().toEpochMilli(),
+                        ),
+                    )
+                    processedRelayDao.pruneOldest(RELAY_RECEIPT_LIMIT)
+                }
+                saved to receiptJson
             }
         }
     }
@@ -354,6 +532,66 @@ class RoomTaskRepository(
                 ConditionalDeleteResult.DELETED
             }
         }
+    }
+
+    override suspend fun deleteLocalTaskIfEtagMatchesWithRelayReceipt(
+        id: String,
+        expectedEtag: String?,
+        mutationKey: String?,
+        buildReceiptJson: (TodoTask?) -> String,
+    ): Pair<ConditionalDeleteResult, String?> = withContext(ioDispatcher) {
+        val now = clockNow()
+        accountWrites.write {
+            database.withTransaction {
+                if (mutationKey != null) {
+                    processedRelayDao.getReceiptJson(mutationKey)?.let { cached ->
+                        return@withTransaction ConditionalDeleteResult.DELETED to cached
+                    }
+                }
+                val existing = taskDao.getTaskById(id)
+                if (existing == null) {
+                    val receiptJson = buildReceiptJson(null)
+                    if (mutationKey != null) {
+                        processedRelayDao.upsert(
+                            ProcessedRelayMutationEntity(
+                                mutationKey = mutationKey,
+                                receiptJson = receiptJson,
+                                recordedAtEpochMs = now.toEpochMilli(),
+                            ),
+                        )
+                        processedRelayDao.pruneOldest(RELAY_RECEIPT_LIMIT)
+                    }
+                    return@withTransaction ConditionalDeleteResult.NOT_FOUND to receiptJson
+                }
+                val normalizedExpected = EtagUtils.normalizeEtag(expectedEtag)
+                if (normalizedExpected != null) {
+                    val existingDelete = outboxDao.getForTask(id)
+                        .firstOrNull { it.operation == MutationOperation.DELETE }
+                    val currentEtag = EtagUtils.normalizeEtag(existingDelete?.expectedEtag ?: existing.task.etag)
+                    if (currentEtag != normalizedExpected) {
+                        return@withTransaction ConditionalDeleteResult.ETAG_MISMATCH to null
+                    }
+                }
+                val targetDomain = existing.toDomain()
+                deleteLocalTaskInTransaction(existing, now)
+                val receiptJson = buildReceiptJson(targetDomain)
+                if (mutationKey != null) {
+                    processedRelayDao.upsert(
+                        ProcessedRelayMutationEntity(
+                            mutationKey = mutationKey,
+                            receiptJson = receiptJson,
+                            recordedAtEpochMs = now.toEpochMilli(),
+                        ),
+                    )
+                    processedRelayDao.pruneOldest(RELAY_RECEIPT_LIMIT)
+                }
+                ConditionalDeleteResult.DELETED to receiptJson
+            }
+        }
+    }
+
+    private companion object {
+        const val RELAY_RECEIPT_LIMIT = 500
     }
 
     private suspend fun deleteLocalTaskInTransaction(

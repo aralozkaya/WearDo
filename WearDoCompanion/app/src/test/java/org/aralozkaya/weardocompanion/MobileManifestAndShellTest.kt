@@ -205,4 +205,32 @@ END:VCALENDAR</C:calendar-data>
             org.aralozkaya.weardocompanion.feature.ui.components.isPostNotificationsGranted(app),
         ).isTrue()
     }
+
+    @Test
+    fun mainActivity_preservesConsumedReminderStateAcrossRecreation() {
+        val launchIntent = android.content.Intent(
+            ApplicationProvider.getApplicationContext<WearDoCompanionApplication>(),
+            MainActivity::class.java,
+        ).apply {
+            putExtra(ReminderAlarmReceiver.EXTRA_TASK_ID, "task-rotate-1")
+        }
+        val controller = org.robolectric.Robolectric.buildActivity(MainActivity::class.java, launchIntent)
+            .create()
+            .start()
+            .resume()
+        val outState = android.os.Bundle()
+        controller.saveInstanceState(outState)
+        assertThat(outState.getLong("state_pending_task_request_id")).isEqualTo(1L)
+
+        // Recreate with saved state and same intent -> must restore saved request id instead of incrementing again
+        val recreated = org.robolectric.Robolectric.buildActivity(MainActivity::class.java, launchIntent)
+            .create(outState)
+            .get()
+        val outState2 = android.os.Bundle()
+        org.robolectric.Robolectric.buildActivity(MainActivity::class.java, launchIntent)
+            .create(outState)
+            .saveInstanceState(outState2)
+        assertThat(outState2.getLong("state_pending_task_request_id")).isEqualTo(1L)
+        assertThat(recreated).isNotNull()
+    }
 }

@@ -475,21 +475,9 @@ class SyncSetupAndSettingsViewModelTest {
                 override fun cancelPeriodicSync() = Unit
             }
 
-            val cancelNextSaveDirectories = CompletableDeferred<Boolean>()
-            cancelNextSaveDirectories.complete(true)
-            val cancellingRepo = object : SettingsRepository by container.settingsRepository {
-                override suspend fun saveDirectoriesFor(
-                    config: SyncConfig,
-                    directories: List<CalDavDirectory>,
-                    appliedMoveIds: Collection<String>,
-                ): Boolean {
-                    throw CancellationException("Cancelled during directory save")
-                }
-            }
-
             val vm = createTrackedViewModel {
                 SyncSetupViewModel(
-                    settingsRepository = cancellingRepo,
+                    settingsRepository = container.settingsRepository,
                     taskRepository = container.taskRepository,
                     calDavClient = container.calDavClient,
                     dmfsTasksBridge = container.dmfsTasksBridge,
@@ -498,7 +486,7 @@ class SyncSetupAndSettingsViewModelTest {
                     ioDispatcher = Dispatchers.IO,
                 )
             }
-            withTimeout(5_000) { vm.uiState.first { it.isLoaded } }
+            withTimeout(5_000) { vm.uiState.first { it.isInitialized } }
 
             vm.selectMode(SyncMode.DIRECT_CALDAV)
             vm.updateServerUrl(server.url("/dav/").toString())
@@ -517,15 +505,56 @@ class SyncSetupAndSettingsViewModelTest {
             withTimeout(5_000) { vm.uiState.first { !it.isSavingAndSyncing } }
             assertThat(callIndex.get()).isEqualTo(2)
 
-            // discoverDirectories cancelled mid-flight -> isDiscovering resets to false and errorMessage stays null
-            vm.discoverDirectories()
-            withTimeout(5_000) {
-                while (vm.uiState.value.isDiscovering) {
-                    delay(10)
+            // discoverDirectories cancelled mid-flight via gated MockWebServer -> resets flag & next discovery succeeds
+            val discoverStarted = CompletableDeferred<Unit>()
+            val releaseDiscover = CompletableDeferred<Unit>()
+            var shouldGateDiscover = true
+            server.dispatcher = object : mockwebserver3.Dispatcher() {
+                override fun dispatch(request: mockwebserver3.RecordedRequest): MockResponse {
+                    if (shouldGateDiscover) {
+                        discoverStarted.complete(Unit)
+                        runBlocking { releaseDiscover.await() }
+                    }
+                    return MockResponse.Builder()
+                        .code(207)
+                        .addHeader("Content-Type", "application/xml; charset=utf-8")
+                        .body(
+                            """<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:response>
+    <D:href>/dav/tasks/</D:href>
+    <D:propstat>
+      <D:prop>
+        <D:displayname>Recovered Tasks</D:displayname>
+        <D:resourcetype><D:collection/><C:calendar/></D:resourcetype>
+        <C:supported-calendar-component-set><C:comp name="VTODO"/></C:supported-calendar-component-set>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>""",
+                        )
+                        .build()
                 }
             }
+            val beforeChildren = vm.viewModelScope.coroutineContext.job.children.toSet()
+            vm.discoverDirectories()
+            withTimeout(5_000) { discoverStarted.await() }
+            val activeDiscoverJob = vm.viewModelScope.coroutineContext.job.children.first { it !in beforeChildren }
+            activeDiscoverJob.cancel(CancellationException("Cancel in-flight discovery"))
+            releaseDiscover.complete(Unit)
+            withTimeout(5_000) { activeDiscoverJob.join() }
+            assertThat(activeDiscoverJob.isCancelled).isTrue()
+            withTimeout(5_000) { vm.uiState.first { !it.isDiscovering } }
             assertThat(vm.uiState.value.isDiscovering).isFalse()
             assertThat(vm.uiState.value.errorMessage).isNull()
+
+            shouldGateDiscover = false
+            vm.discoverDirectories()
+            val afterRetry = withTimeout(5_000) {
+                vm.uiState.first { !it.isDiscovering && it.discoveredDirectories.isNotEmpty() }
+            }
+            assertThat(afterRetry.discoveredDirectories.single().displayName).isEqualTo("Recovered Tasks")
         }
 
     @Test
@@ -1130,12 +1159,48 @@ class SyncSetupAndSettingsViewModelTest {
                 withTimeout(5_000) {
                     vm.uiState.first { it.statusMessage?.contains("disabled in DAVx⁵") == true }
                 }
-                assertThat(
-                    container.taskRepository.observeTasks(org.aralozkaya.weardo.shared.model.TaskFilter(includeCompleted = true))
-                        .first().map { it.uid },
-                ).doesNotContain("uid-bridge-blocked-1")
+        assertThat(
+            container.taskRepository.observeTasks(org.aralozkaya.weardo.shared.model.TaskFilter(includeCompleted = true))
+                .first().map { it.uid },
+        ).doesNotContain("uid-bridge-blocked-1")
             } finally {
                 collector.cancel()
             }
         }
+
+    @Test
+    fun onboardingViewModel_switchingToOffline_restoresPhoneReminders(): Unit = runBlocking {
+        val scheduledSizes = mutableListOf<Int>()
+        val recordingScheduler = object : org.aralozkaya.weardocompanion.feature.alerts.ReminderScheduler by container.reminderScheduler {
+            override suspend fun syncSchedules(tasks: List<TodoTask>) {
+                scheduledSizes += tasks.size
+            }
+        }
+        container.taskRepository.upsertLocalTask(
+            TodoTask(
+                id = "onb-rem-1",
+                uid = "uid-onb-rem-1",
+                collectionId = "local",
+                summary = "Retained task",
+                due = java.time.Instant.parse("2026-12-03T12:00:00Z"),
+            ),
+        )
+        val vm = createTrackedViewModel {
+            OnboardingViewModel(
+                settingsRepository = container.settingsRepository,
+                calDavClient = container.calDavClient,
+                dmfsTasksBridge = container.dmfsTasksBridge,
+                wearDataLayerClient = container.wearDataLayerClient,
+                syncCoordinator = RecordingSyncCoordinator(),
+                reminderScheduler = recordingScheduler,
+                watchInstallCoordinator = container.watchInstallCoordinator,
+                ioDispatcher = Dispatchers.IO,
+                taskRepository = container.taskRepository,
+            )
+        }
+        vm.selectMode(SyncMode.LOCAL_ONLY)
+        vm.saveSyncAndAdvance()
+        withTimeout(5_000) { vm.uiState.first { it.step == OnboardingStep.PERMISSIONS && !it.isSavingSync } }
+        assertThat(scheduledSizes).containsExactly(1)
+    }
 }

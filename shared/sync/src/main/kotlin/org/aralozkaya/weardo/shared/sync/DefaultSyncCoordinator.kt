@@ -2462,6 +2462,8 @@ class DefaultSyncCoordinator(
             ?: return SyncOutcome.Failure("Relay sync requires exactly one connected companion.", retryable = true)
 
         var pushedMutations = 0
+        var relayConflicts = 0
+        var lastRelayConflictMessage: String? = null
         val deliveredMutations = mutableListOf<Triple<PendingMutation, TodoTask?, WearTaskMutationReceipt>>()
         val pending = taskRepository.getPendingOperations()
         for (mutation in pending) {
@@ -2502,6 +2504,15 @@ class DefaultSyncCoordinator(
                 ),
             )
             if (receipt != null) {
+                if (receipt.conflict) {
+                    val conflictMessage = receipt.conflictReason?.takeIf { it.isNotBlank() }
+                        ?: "Companion rejected stale mutation due to ETag mismatch."
+                    if (taskRepository.markMutationConflict(mutation.taskId, conflictMessage, mutation)) {
+                        relayConflicts++
+                        lastRelayConflictMessage = conflictMessage
+                    }
+                    continue
+                }
                 deliveredMutations += Triple(mutation, effectivePayload, receipt)
                 pushedMutations++
             } else {
@@ -2647,7 +2658,16 @@ class DefaultSyncCoordinator(
         }
 
         val targetCollections = applyRelaySnapshot(snapshot)
-        if (withdrawnDeletes > 0) return SyncOutcome.PartialConflict(withdrawnDeletes, withdrawnMessage)
+        val totalConflicts = relayConflicts + withdrawnDeletes
+        if (totalConflicts > 0) {
+            val message = when {
+                withdrawnDeletes > 0 && relayConflicts > 0 ->
+                    "$withdrawnMessage ${lastRelayConflictMessage.orEmpty()}".trim()
+                withdrawnDeletes > 0 -> withdrawnMessage
+                else -> lastRelayConflictMessage ?: "Companion rejected stale mutation due to ETag mismatch."
+            }
+            return SyncOutcome.PartialConflict(totalConflicts, message)
+        }
         return SyncOutcome.Success(
             syncedCollections = targetCollections.size,
             pulledTasks = snapshot.tasks.size,

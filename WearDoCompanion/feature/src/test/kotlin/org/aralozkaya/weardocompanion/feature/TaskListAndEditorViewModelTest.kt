@@ -1594,4 +1594,62 @@ class TaskListAndEditorViewModelTest {
             collector.cancel()
         }
     }
+
+    @Test
+    fun taskEditorViewModel_allowsSaveWhenOnlySyncMetadataChanged_andSubMilliRetry(): Unit = runBlocking {
+        val nanoNow = Instant.parse("2026-12-03T10:00:00.123456789Z")
+        val col = "https://cloud.example.com/dav/tasks/"
+        container.taskRepository.applyRemoteSyncResult(
+            col,
+            listOf(
+                TodoTask(
+                    id = "meta-only-1",
+                    uid = "uid-meta-only-1",
+                    collectionId = col,
+                    summary = "Initial Summary",
+                    description = "Initial Notes",
+                    etag = "\"e1\"",
+                    remoteHref = "${col}meta-only-1.ics",
+                    syncState = SyncState.SYNCED,
+                    updatedAt = nanoNow,
+                ),
+            ),
+        )
+        val editor = createTrackedViewModel {
+            TaskEditorViewModel(
+                taskRepository = container.taskRepository,
+                settingsRepository = container.settingsRepository,
+                syncCoordinator = container.syncCoordinator,
+                reminderScheduler = container.reminderScheduler,
+                ioDispatcher = Dispatchers.IO,
+                nowProvider = { nanoNow },
+            )
+        }
+        editor.load(taskId = "meta-only-1", initialParentUid = null)
+        withTimeout(5_000) { editor.uiState.first { it.isInitialized } }
+
+        // Background sync updates only sync bookkeeping (etag, remoteHref, updatedAt) -> save must succeed
+        container.taskRepository.markMutationSynced(
+            taskId = "meta-only-1",
+            newEtag = "\"e2\"",
+            newRemoteHref = "${col}renamed.ics",
+            newCollectionId = col,
+        )
+        editor.updateSummary("Edited Summary")
+        editor.saveTask()
+        val afterSave = withTimeout(5_000) { editor.uiState.first { it.savedSuccessfully && !it.isSaving } }
+        assertThat(afterSave.savedSuccessfully).isTrue()
+        val stored = container.taskRepository.getTask("meta-only-1")!!
+        assertThat(stored.summary).isEqualTo("Edited Summary")
+        assertThat(stored.etag).isEqualTo("\"e2\"")
+        assertThat(stored.remoteHref).isEqualTo("${col}renamed.ics")
+
+        // Retry with nanosecond baseline against millisecond-rounded Room row must also succeed
+        val baselineNano = stored.copy(updatedAt = nanoNow.plusNanos(987654))
+        val retryResult = container.taskRepository.updateLocalTaskIfUnchanged(
+            baseline = baselineNano,
+            updated = baselineNano.copy(summary = "Retry Summary"),
+        )
+        assertThat(retryResult).isInstanceOf(ConditionalUpdateResult.Updated::class.java)
+    }
 }

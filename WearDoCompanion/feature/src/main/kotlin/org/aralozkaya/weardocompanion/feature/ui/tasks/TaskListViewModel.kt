@@ -638,7 +638,13 @@ class TaskListViewModel(
             try {
                 val availability = bridge.checkAvailability()
                 val count = if (availability == DmfsAvailability.Available) {
-                    runCatching { bridge.fetchAllTasks().taskLists.size }.getOrDefault(0)
+                    try {
+                        bridge.fetchAllTasks().taskLists.size
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        0
+                    }
                 } else {
                     0
                 }

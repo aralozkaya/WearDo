@@ -1029,7 +1029,7 @@ fun TaskEditorScreen(
                                 .testTag(WearDoTestTags.BTN_PARENT_OPTION_NONE),
                         ) { Text("None (Top-level)") }
                     }
-                    items(uiState.availableParents, key = { it.uid }) { candidate ->
+                    items(uiState.availableParents, key = { "parent_task_${it.id}" }) { candidate ->
                         TextButton(
                             onClick = {
                                 viewModel.selectParent(candidate.uid)
@@ -1037,7 +1037,7 @@ fun TaskEditorScreen(
                             },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .testTag(WearDoTestTags.btnParentOption(candidate.uid)),
+                                .testTag(WearDoTestTags.btnParentOption(candidate.id)),
                         ) { Text(candidate.summary) }
                     }
                 }

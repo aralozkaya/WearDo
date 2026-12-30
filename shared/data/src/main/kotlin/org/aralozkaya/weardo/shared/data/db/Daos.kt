@@ -187,3 +187,18 @@ interface CollectionMoveDao {
     @Query("DELETE FROM deferred_collection_migrations WHERE taskId = :taskId")
     suspend fun deleteDeferredMigration(taskId: String)
 }
+
+@Dao
+interface ProcessedRelayMutationDao {
+    @Query("SELECT receiptJson FROM processed_relay_mutations WHERE mutationKey = :mutationKey LIMIT 1")
+    suspend fun getReceiptJson(mutationKey: String): String?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: ProcessedRelayMutationEntity)
+
+    @Query(
+        "DELETE FROM processed_relay_mutations WHERE mutationKey NOT IN " +
+            "(SELECT mutationKey FROM processed_relay_mutations ORDER BY recordedAtEpochMs DESC LIMIT :keepLimit)",
+    )
+    suspend fun pruneOldest(keepLimit: Int)
+}

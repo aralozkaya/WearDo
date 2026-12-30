@@ -11,9 +11,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -107,6 +109,7 @@ fun WearDoCompanionApp(
                                 reminderScheduler = container.reminderScheduler,
                                 watchInstallCoordinator = container.watchInstallCoordinator,
                                 ioDispatcher = container.ioDispatcher,
+                                taskRepository = container.taskRepository,
                             )
                         }
                     },
@@ -141,13 +144,16 @@ fun WearDoCompanionApp(
                 },
             )
 
-            var lastConsumedTaskRequest by remember { mutableStateOf<Pair<String, Long>?>(null) }
+            var lastConsumedTaskId by rememberSaveable { mutableStateOf<String?>(null) }
+            var lastConsumedRequestId by rememberSaveable { mutableLongStateOf(-1L) }
             LaunchedEffect(initialTaskId, initialTaskRequestId, loadedSyncConfig?.mode) {
                 val resolvedMode = loadedSyncConfig?.mode ?: return@LaunchedEffect
                 val targetTaskId = initialTaskId?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
-                val requestKey = targetTaskId to initialTaskRequestId
-                if (lastConsumedTaskRequest == requestKey) return@LaunchedEffect
-                lastConsumedTaskRequest = requestKey
+                if (lastConsumedTaskId == targetTaskId && lastConsumedRequestId == initialTaskRequestId) {
+                    return@LaunchedEffect
+                }
+                lastConsumedTaskId = targetTaskId
+                lastConsumedRequestId = initialTaskRequestId
                 if (!resolvedMode.isCompanionBridgeOnly()) {
                     navController.navigate(WearDoRoutes.editorRoute(taskId = targetTaskId)) {
                         launchSingleTop = true

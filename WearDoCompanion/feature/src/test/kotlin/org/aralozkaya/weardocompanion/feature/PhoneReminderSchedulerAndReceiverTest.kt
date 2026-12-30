@@ -759,4 +759,71 @@ END:VCALENDAR</C:calendar-data>
         val causalChain = generateSequence(thrown) { it.cause }.toList()
         assertThat(causalChain.any { it is SecurityException }).isTrue()
     }
+
+    @Test
+    fun staleDeliveryCallback_doesNotCancelRescheduledAlarm_andFallbackWorkerPostsWithoutSelfCancel(): Unit =
+        runBlocking {
+            org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(true)
+            val alarmManager = context.getSystemService(AlarmManager::class.java)!!
+            val shadowAlarm = shadowOf(alarmManager)
+            val notifManager = context.getSystemService(NotificationManager::class.java)!!
+
+            val task = container.taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "stale-cb-1",
+                    uid = "uid-stale-cb-1",
+                    collectionId = "local",
+                    summary = "Rescheduled reminder",
+                    due = fixedNow.plusSeconds(7200),
+                    reminders = listOf(
+                        TaskReminder(id = "r-move", offsetMinutes = -15, relation = ReminderRelation.END),
+                    ),
+                ),
+            )
+            val oldTriggerMs = fixedNow.plusSeconds(3600).toEpochMilli()
+            container.reminderScheduler.scheduleTaskReminders(task)
+            val newTriggerMs = fixedNow.plusSeconds(7200 - 900).toEpochMilli()
+            assertThat(shadowAlarm.scheduledAlarms.map { it.triggerAtMs }).containsExactly(newTriggerMs)
+
+            // Late alarm callback for old trigger timestamp must NOT clear or cancel the replacement alarm or post
+            ReminderAlarmReceiver().onReceive(
+                context,
+                Intent(context, ReminderAlarmReceiver::class.java).apply {
+                    putExtra(ReminderAlarmReceiver.EXTRA_TASK_ID, task.id)
+                    putExtra(ReminderAlarmReceiver.EXTRA_REMINDER_ID, "r-move")
+                    putExtra(ReminderAlarmReceiver.EXTRA_TRIGGER_EPOCH_MS, oldTriggerMs)
+                },
+            )
+            container.awaitIdleReceivers()
+            assertThat(shadowAlarm.scheduledAlarms.map { it.triggerAtMs }).containsExactly(newTriggerMs)
+            assertThat(shadowOf(notifManager).allNotifications).isEmpty()
+
+            // Stale fallback worker skips posting
+            val staleWorker = TestListenableWorkerBuilder<ReminderFallbackWorker>(context)
+                .setInputData(
+                    workDataOf(
+                        ReminderAlarmReceiver.EXTRA_TASK_ID to task.id,
+                        ReminderAlarmReceiver.EXTRA_REMINDER_ID to "r-move",
+                        ReminderAlarmReceiver.EXTRA_TRIGGER_EPOCH_MS to oldTriggerMs,
+                    ),
+                )
+                .build()
+            assertThat(staleWorker.doWork()).isEqualTo(ListenableWorker.Result.success())
+            assertThat(shadowAlarm.scheduledAlarms.map { it.triggerAtMs }).containsExactly(newTriggerMs)
+            assertThat(shadowOf(notifManager).allNotifications).isEmpty()
+
+            // Matching fallback worker posts cleanly and clears tracking
+            val currentWorker = TestListenableWorkerBuilder<ReminderFallbackWorker>(context)
+                .setInputData(
+                    workDataOf(
+                        ReminderAlarmReceiver.EXTRA_TASK_ID to task.id,
+                        ReminderAlarmReceiver.EXTRA_REMINDER_ID to "r-move",
+                        ReminderAlarmReceiver.EXTRA_TRIGGER_EPOCH_MS to newTriggerMs,
+                    ),
+                )
+                .build()
+            assertThat(currentWorker.doWork()).isEqualTo(ListenableWorker.Result.success())
+            assertThat(shadowOf(notifManager).allNotifications).hasSize(1)
+            assertThat(shadowAlarm.scheduledAlarms).isEmpty()
+        }
 }

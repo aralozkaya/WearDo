@@ -110,16 +110,16 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
         val taskId = intent.getStringExtra(EXTRA_TASK_ID) ?: return
         val reminderId = intent.getStringExtra(EXTRA_REMINDER_ID).orEmpty()
         val fallbackHighPriority = intent.getBooleanExtra(EXTRA_IS_HIGH_PRIORITY, false)
-
-        if (reminderId.isNotEmpty()) {
-            runCatching {
-                WorkManager.getInstance(context)
-                    .cancelUniqueWork(PhoneReminderScheduler.uniqueWorkName(taskId, reminderId))
-            }
-        }
+        val triggerEpochMs = intent.getLongExtra(EXTRA_TRIGGER_EPOCH_MS, -1L).takeIf { it > 0L }
 
         val container = WearDoReminderRuntime.resolve(context)
         if (container == null) {
+            if (reminderId.isNotEmpty()) {
+                runCatching {
+                    WorkManager.getInstance(context)
+                        .cancelUniqueWork(PhoneReminderScheduler.uniqueWorkName(taskId, reminderId))
+                }
+            }
             ReminderNotificationPoster.postReminderNotification(
                 context = context,
                 taskId = taskId,
@@ -134,7 +134,15 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         container.receiverScope.launch(container.ioDispatcher) {
             try {
-                container.reminderScheduler.markReminderDelivered(taskId, reminderId)
+                val accepted = container.reminderScheduler.markReminderDelivered(
+                    taskId = taskId,
+                    reminderId = reminderId,
+                    triggerEpochMs = triggerEpochMs,
+                    cancelWork = true,
+                )
+                if (!accepted) {
+                    return@launch
+                }
                 if (container.settingsRepository.getSyncConfig().mode.isCompanionBridgeOnly()) {
                     return@launch
                 }
@@ -164,5 +172,6 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
         const val EXTRA_TASK_ID = "extra_task_id"
         const val EXTRA_REMINDER_ID = "extra_reminder_id"
         const val EXTRA_IS_HIGH_PRIORITY = "extra_is_high_priority"
+        const val EXTRA_TRIGGER_EPOCH_MS = "extra_trigger_epoch_ms"
     }
 }

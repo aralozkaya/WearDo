@@ -40,7 +40,6 @@ import org.aralozkaya.weardocompanion.feature.alerts.PhoneReminderScheduler
 import org.aralozkaya.weardocompanion.feature.alerts.ReminderScheduler
 import org.aralozkaya.weardocompanion.feature.ics.IcsFileService
 import org.aralozkaya.weardocompanion.feature.sync.CompanionDataLayerSyncHandler
-import org.aralozkaya.weardocompanion.feature.sync.SharedPreferencesRelayReceiptStore
 import org.aralozkaya.weardocompanion.feature.watchinstall.PlayServicesWatchInstallClient
 import org.aralozkaya.weardocompanion.feature.watchinstall.WatchInstallClient
 import org.aralozkaya.weardocompanion.feature.watchinstall.WatchInstallCoordinator
@@ -243,7 +242,6 @@ class DefaultWearDoAppContainer(
             syncCoordinator = syncCoordinator,
             reminderScheduler = reminderScheduler,
             dmfsTasksBridge = dmfsTasksBridge,
-            receiptStore = SharedPreferencesRelayReceiptStore(appContext),
         )
     }
 

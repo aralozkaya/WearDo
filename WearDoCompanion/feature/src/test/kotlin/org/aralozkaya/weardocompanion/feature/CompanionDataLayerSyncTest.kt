@@ -709,14 +709,12 @@ class CompanionDataLayerSyncTest {
 
     @Test
     fun handler_persistsIdempotentReceiptsPerPeer_andPreventsStaleRedeliveryOverwrite(): Unit = runBlocking {
-        val store = org.aralozkaya.weardocompanion.feature.sync.SharedPreferencesRelayReceiptStore(context)
         val handler1 = org.aralozkaya.weardocompanion.feature.sync.CompanionDataLayerSyncHandler(
             taskRepository = container.taskRepository,
             settingsRepository = container.settingsRepository,
             syncCoordinator = container.syncCoordinator,
             reminderScheduler = container.reminderScheduler,
             dmfsTasksBridge = container.dmfsTasksBridge,
-            receiptStore = store,
         )
         val task = TodoTask(
             id = "idem-1",
@@ -744,14 +742,13 @@ class CompanionDataLayerSyncTest {
         container.taskRepository.deleteLocalTask(task.id)
         assertThat(container.taskRepository.getTask(task.id)).isNull()
 
-        // New handler instance using same SharedPreferences store returns cached receipt without resurrecting
+        // Fresh handler sharing the same Room DB returns transactional cached receipt without resurrecting
         val handler2 = org.aralozkaya.weardocompanion.feature.sync.CompanionDataLayerSyncHandler(
             taskRepository = container.taskRepository,
             settingsRepository = container.settingsRepository,
             syncCoordinator = container.syncCoordinator,
             reminderScheduler = container.reminderScheduler,
             dmfsTasksBridge = container.dmfsTasksBridge,
-            receiptStore = store,
         )
         val retryReceipt = handler2.onTaskMutationReceivedWithReceipt(createJson, peerId = "watch-1")
         assertThat(retryReceipt).isEqualTo(firstReceipt)
@@ -792,7 +789,11 @@ class CompanionDataLayerSyncTest {
                 mutationSeqId = 55L,
             ),
         )
-        assertThat(container.dataLayerSyncHandler.onTaskMutationReceivedWithReceipt(staleDelete, "watch-1")).isNull()
+        val conflictReceipt = container.dataLayerSyncHandler.onTaskMutationReceivedWithReceipt(staleDelete, "watch-1")
+        assertThat(conflictReceipt).isNotNull()
+        assertThat(conflictReceipt!!.conflict).isTrue()
+        assertThat(conflictReceipt.conflictReason).contains("ETag mismatch")
+        assertThat(container.dataLayerSyncHandler.onTaskMutationReceived(staleDelete, "watch-1")).isFalse()
         assertThat(container.taskRepository.getTask("etag-del-1")?.syncState).isEqualTo(SyncState.SYNCED)
         assertThat(container.taskRepository.getPendingOperations()).isEmpty()
 
@@ -807,14 +808,129 @@ class CompanionDataLayerSyncTest {
                 mutationSeqId = 56L,
             ),
         )
-        assertThat(container.dataLayerSyncHandler.onTaskMutationReceivedWithReceipt(matchingDelete, "watch-1")).isNotNull()
+        val okReceipt = container.dataLayerSyncHandler.onTaskMutationReceivedWithReceipt(matchingDelete, "watch-1")
+        assertThat(okReceipt).isNotNull()
+        assertThat(okReceipt!!.conflict).isFalse()
         assertThat(container.taskRepository.getTask("etag-del-1")?.syncState).isEqualTo(SyncState.PENDING_DELETE)
+    }
+
+    @Test
+    fun relayCoordinator_staleDeleteConflict_marksConflictAndContinuesQueue(): Unit = runBlocking {
+        val watchContainer = TestWearDoAppContainer(
+            context = context,
+            tempDir = tempFolder.newFolder(),
+            ioDispatcher = Dispatchers.IO,
+            nowProvider = { fixedNow },
+        )
+        try {
+            val col = "dmfs://list/1"
+            watchContainer.settingsRepository.updateSyncConfig {
+                SyncConfig(mode = SyncMode.COMPANION_RELAY, relayFallbackEnabled = true)
+            }
+            watchContainer.taskRepository.applyRemoteSyncResult(
+                col,
+                listOf(
+                    TodoTask(
+                        id = "stale-1",
+                        uid = "uid-stale-1",
+                        collectionId = col,
+                        summary = "Stale on watch",
+                        etag = "\"e1\"",
+                        syncState = SyncState.SYNCED,
+                        updatedAt = fixedNow,
+                    ),
+                ),
+            )
+            watchContainer.taskRepository.deleteLocalTask("stale-1")
+            watchContainer.taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "later-1",
+                    uid = "uid-later-1",
+                    collectionId = col,
+                    summary = "Follow-up create",
+                    syncState = SyncState.PENDING_CREATE,
+                    updatedAt = fixedNow,
+                ),
+            )
+
+            val sentOps = mutableListOf<String>()
+            var lastReqId: String? = null
+            val relayClient = object : org.aralozkaya.weardo.shared.sync.WearDataLayerClient {
+                override suspend fun isWatchAppInstalled() = true
+                override suspend fun getConnectedNodes() =
+                    listOf(org.aralozkaya.weardo.shared.sync.WearNodeInfo("phone-1", "Phone", true))
+                override suspend fun pushSyncConfig(config: SyncConfig) = true
+                override suspend fun readLatestSyncConfig(): SyncConfig? = null
+                override suspend fun publishTasksSnapshot(snapshot: org.aralozkaya.weardo.shared.sync.WearTasksSnapshotPayload) = true
+                override suspend fun readLatestTasksSnapshot(nodeId: String) =
+                    org.aralozkaya.weardo.shared.sync.WearTasksSnapshotPayload(
+                        tasks = emptyList(),
+                        generatedAtEpochMs = fixedNow.toEpochMilli(),
+                        completeCollectionIds = setOf(col),
+                        requestId = lastReqId,
+                    )
+                override suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int {
+                    lastReqId = request.requestId
+                    return 1
+                }
+                override suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload) = 1
+                override suspend fun sendTaskMutationWithReceipt(
+                    nodeId: String,
+                    mutation: WearTaskMutationPayload,
+                ): org.aralozkaya.weardo.shared.sync.WearTaskMutationReceipt {
+                    sentOps += "${mutation.operation}:${mutation.taskId}"
+                    return if (mutation.taskId == "stale-1") {
+                        org.aralozkaya.weardo.shared.sync.WearTaskMutationReceipt(
+                            operation = mutation.operation,
+                            taskId = mutation.taskId,
+                            taskUid = mutation.taskUid,
+                            collectionId = mutation.collectionId,
+                            mutationSeqId = mutation.mutationSeqId,
+                            conflict = true,
+                            conflictReason = "ETag mismatch",
+                        )
+                    } else {
+                        org.aralozkaya.weardo.shared.sync.WearTaskMutationReceipt(
+                            operation = mutation.operation,
+                            taskId = mutation.taskId,
+                            taskUid = mutation.taskUid,
+                            collectionId = mutation.collectionId,
+                            mutationSeqId = mutation.mutationSeqId,
+                            committedCollectionId = col,
+                        )
+                    }
+                }
+            }
+            val coordinator = DefaultSyncCoordinator(
+                taskRepository = watchContainer.taskRepository,
+                settingsRepository = watchContainer.settingsRepository,
+                calDavClient = watchContainer.calDavClient,
+                dmfsTasksBridge = watchContainer.dmfsTasksBridge,
+                wearDataLayerClient = relayClient,
+                workScheduler = watchContainer.recordingWorkScheduler,
+                ioDispatcher = Dispatchers.IO,
+            )
+            val outcome = coordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
+            assertThat(outcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            assertThat(sentOps).containsExactly("DELETE:stale-1", "CREATE:later-1").inOrder()
+            assertThat(watchContainer.taskRepository.getTask("stale-1")?.syncState).isEqualTo(SyncState.CONFLICT)
+        } finally {
+            watchContainer.close()
+        }
     }
 
     @Test
     fun listenerService_onRequest_catchesRepositoryExceptionAndFailsTaskCleanly(): Unit = runBlocking {
         val throwingRepo = object : org.aralozkaya.weardo.shared.data.repository.TaskRepository by container.taskRepository {
             override suspend fun upsertLocalTask(task: TodoTask): TodoTask {
+                throw IllegalStateException("Simulated repo failure")
+            }
+
+            override suspend fun upsertLocalTaskWithRelayReceipt(
+                task: TodoTask,
+                mutationKey: String?,
+                buildReceiptJson: (TodoTask) -> String,
+            ): Pair<TodoTask?, String?> {
                 throw IllegalStateException("Simulated repo failure")
             }
         }
