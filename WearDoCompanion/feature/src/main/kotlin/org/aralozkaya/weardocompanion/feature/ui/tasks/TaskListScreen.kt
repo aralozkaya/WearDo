@@ -188,11 +188,13 @@ fun TaskListScreen(
                 if (isExpandedOverlay || searchBarState.currentValue == SearchBarValue.Expanded) {
                     IconButton(
                         onClick = { scope.launch { searchBarState.animateToCollapsed() } },
-                        modifier = if (isExpandedOverlay) {
-                            Modifier.testTag(WearDoTestTags.BTN_CLOSE_SEARCH)
-                        } else {
-                            Modifier
-                        },
+                        modifier = Modifier.testTag(
+                            if (isExpandedOverlay) {
+                                WearDoTestTags.BTN_CLOSE_SEARCH
+                            } else {
+                                WearDoTestTags.BTN_CLOSE_SEARCH_COLLAPSED
+                            },
+                        ),
                     ) {
                         Icon(
                             CompanionIcons.ArrowBack,
@@ -210,21 +212,25 @@ fun TaskListScreen(
                             searchTextFieldState.clearText()
                             viewModel.setSearchQuery("")
                         },
-                        modifier = if (isExpandedOverlay) {
-                            Modifier.testTag(WearDoTestTags.BTN_CLEAR_SEARCH)
-                        } else {
-                            Modifier
-                        },
+                        modifier = Modifier.testTag(
+                            if (isExpandedOverlay) {
+                                WearDoTestTags.BTN_CLEAR_SEARCH
+                            } else {
+                                WearDoTestTags.BTN_CLEAR_SEARCH_COLLAPSED
+                            },
+                        ),
                     ) {
                         Icon(CompanionIcons.Close, contentDescription = "Clear search")
                     }
                 }
             },
-            modifier = if (isExpandedOverlay) {
-                Modifier.testTag(WearDoTestTags.INPUT_SEARCH)
-            } else {
-                Modifier
-            },
+            modifier = Modifier.testTag(
+                if (isExpandedOverlay) {
+                    WearDoTestTags.INPUT_SEARCH
+                } else {
+                    WearDoTestTags.INPUT_SEARCH_COLLAPSED
+                },
+            ),
         )
     }
 
@@ -530,7 +536,9 @@ fun TaskListScreen(
                                                     password = "",
                                                 )
                                             },
-                                            modifier = Modifier.fillMaxWidth(),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag(WearDoTestTags.BTN_BRIDGE_LAUNCH_DAVX5),
                                         ) {
                                             Text("Open DAVx⁵ Setup")
                                         }
@@ -705,6 +713,7 @@ fun TaskListScreen(
                                         onClick = { viewModel.selectCategory(cat) },
                                         shape = MaterialShapes.Pill.toShape(),
                                         label = { Text(cat) },
+                                        modifier = Modifier.testTag(WearDoTestTags.categoryFilterChip(cat)),
                                     )
                                 }
                             }
@@ -811,6 +820,7 @@ fun TaskListScreen(
                                 onClick = { viewModel.selectCategory(cat) },
                                 shape = MaterialShapes.Pill.toShape(),
                                 label = { Text(cat) },
+                                modifier = Modifier.testTag(WearDoTestTags.searchCategoryFilterChip(cat)),
                             )
                         }
                     }
@@ -1079,6 +1089,7 @@ private fun TaskCardItem(
                             )
                         },
                         label = { Text("Sync conflict (HTTP 412)") },
+                        modifier = Modifier.testTag(WearDoTestTags.taskConflictChip(task.id)),
                     )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1132,6 +1143,7 @@ internal fun WearDoSnackbar(
                 TextButton(
                     colors = ButtonDefaults.textButtonColors(contentColor = actionColor),
                     onClick = { data.performAction() },
+                    modifier = Modifier.testTag(WearDoTestTags.SNACKBAR_ACTION),
                 ) {
                     Text(actionLabel)
                 }
@@ -1141,7 +1153,10 @@ internal fun WearDoSnackbar(
         },
         dismissAction = if (data.visuals.withDismissAction) {
             {
-                IconButton(onClick = { data.dismiss() }) {
+                IconButton(
+                    onClick = { data.dismiss() },
+                    modifier = Modifier.testTag(WearDoTestTags.SNACKBAR_DISMISS),
+                ) {
                     Icon(
                         imageVector = CompanionIcons.Close,
                         contentDescription = "Dismiss",

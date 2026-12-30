@@ -9,16 +9,20 @@ import androidx.room.Room
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.aralozkaya.weardo.shared.caldav.CalDavClient
 import org.aralozkaya.weardo.shared.data.db.WearDoDatabase
 import org.aralozkaya.weardo.shared.data.repository.CredentialStore
 import org.aralozkaya.weardo.shared.data.repository.DataStoreSettingsRepository
-import org.aralozkaya.weardo.shared.data.repository.InMemoryCredentialStore
 import org.aralozkaya.weardo.shared.data.repository.RoomTaskRepository
 import org.aralozkaya.weardo.shared.data.repository.SettingsRepository
 import org.aralozkaya.weardo.shared.data.repository.TaskRepository
 import org.aralozkaya.weardo.shared.data.repository.TinkCredentialStore
+import org.aralozkaya.weardo.shared.model.CalDavCredentials
 import org.aralozkaya.weardo.shared.model.SyncMode
 import org.aralozkaya.weardo.shared.model.TaskFilter
 import org.aralozkaya.weardo.shared.model.isCompanionBridgeOnly
@@ -36,6 +40,7 @@ import org.aralozkaya.weardocompanion.feature.alerts.PhoneReminderScheduler
 import org.aralozkaya.weardocompanion.feature.alerts.ReminderScheduler
 import org.aralozkaya.weardocompanion.feature.ics.IcsFileService
 import org.aralozkaya.weardocompanion.feature.sync.CompanionDataLayerSyncHandler
+import org.aralozkaya.weardocompanion.feature.sync.SharedPreferencesRelayReceiptStore
 import org.aralozkaya.weardocompanion.feature.watchinstall.PlayServicesWatchInstallClient
 import org.aralozkaya.weardocompanion.feature.watchinstall.WatchInstallClient
 import org.aralozkaya.weardocompanion.feature.watchinstall.WatchInstallCoordinator
@@ -83,31 +88,58 @@ val LocalWearDoContainer = staticCompositionLocalOf<WearDoAppContainer> {
     error("LocalWearDoContainer is not provided.")
 }
 
+internal class UnavailableCredentialStore(
+    private val cause: Throwable,
+) : CredentialStore {
+    override suspend fun getCredentials(): CalDavCredentials? = null
+
+    override suspend fun saveCredentials(credentials: CalDavCredentials) {
+        throw IllegalStateException("Secure credential storage is unavailable on this device.", cause)
+    }
+
+    override suspend fun clearCredentials() = Unit
+
+    override fun observeCredentials(): Flow<CalDavCredentials?> = flowOf(null)
+}
+
 fun createPhonePostSyncHook(
     taskRepository: TaskRepository,
     settingsRepository: SettingsRepository,
     reminderScheduler: ReminderScheduler,
-): PostSyncHook = PostSyncHook { _, outcome ->
-    when (outcome) {
-        is SyncOutcome.Success -> {
-            val config = settingsRepository.getSyncConfig()
-            if (config.mode.isCompanionBridgeOnly()) {
-                reminderScheduler.syncSchedules(emptyList())
-            } else if (config.mode != SyncMode.LOCAL_ONLY || outcome.pulledTasks > 0 || outcome.pushedMutations > 0) {
-                val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
-                reminderScheduler.syncSchedules(allTasks)
+): PostSyncHook {
+    val hookMutex = Mutex()
+    return PostSyncHook { _, outcome ->
+        hookMutex.withLock {
+            when (outcome) {
+                is SyncOutcome.Success -> {
+                    val config = settingsRepository.getSyncConfig()
+                    if (config.mode.isCompanionBridgeOnly()) {
+                        reminderScheduler.syncSchedules(emptyList())
+                    } else if (config.mode != SyncMode.LOCAL_ONLY || outcome.pulledTasks > 0 || outcome.pushedMutations > 0) {
+                        val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+                        reminderScheduler.syncSchedules(allTasks)
+                    }
+                }
+                is SyncOutcome.PartialConflict -> {
+                    val config = settingsRepository.getSyncConfig()
+                    if (config.mode.isCompanionBridgeOnly()) {
+                        reminderScheduler.syncSchedules(emptyList())
+                    } else {
+                        val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+                        reminderScheduler.syncSchedules(allTasks)
+                    }
+                }
+                is SyncOutcome.Failure -> {
+                    val config = settingsRepository.getSyncConfig()
+                    if (config.mode.isCompanionBridgeOnly()) {
+                        reminderScheduler.syncSchedules(emptyList())
+                    } else if (config.mode != SyncMode.LOCAL_ONLY) {
+                        val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+                        reminderScheduler.syncSchedules(allTasks)
+                    }
+                }
             }
         }
-        is SyncOutcome.PartialConflict -> {
-            val config = settingsRepository.getSyncConfig()
-            if (config.mode.isCompanionBridgeOnly()) {
-                reminderScheduler.syncSchedules(emptyList())
-            } else {
-                val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
-                reminderScheduler.syncSchedules(allTasks)
-            }
-        }
-        is SyncOutcome.Failure -> Unit
     }
 }
 
@@ -116,6 +148,7 @@ class DefaultWearDoAppContainer(
     override val ioDispatcher: CoroutineDispatcher,
     override val mainDispatcher: CoroutineDispatcher,
     private val calDavClientOverride: CalDavClient? = null,
+    private val credentialStoreOverride: CredentialStore? = null,
 ) : WearDoAppContainer {
     private val appContext = context.applicationContext
 
@@ -126,8 +159,9 @@ class DefaultWearDoAppContainer(
     }
 
     private val credentialStore: CredentialStore by lazy {
-        runCatching { TinkCredentialStore.create(appContext, ioDispatcher) }
-            .getOrElse { InMemoryCredentialStore() }
+        credentialStoreOverride
+            ?: runCatching { TinkCredentialStore.create(appContext, ioDispatcher) }
+                .getOrElse { UnavailableCredentialStore(it) }
     }
 
     override val taskRepository: TaskRepository by lazy {
@@ -209,6 +243,7 @@ class DefaultWearDoAppContainer(
             syncCoordinator = syncCoordinator,
             reminderScheduler = reminderScheduler,
             dmfsTasksBridge = dmfsTasksBridge,
+            receiptStore = SharedPreferencesRelayReceiptStore(appContext),
         )
     }
 

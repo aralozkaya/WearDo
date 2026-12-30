@@ -77,6 +77,14 @@ class OnboardingViewModel(
     )
     val uiState: StateFlow<OnboardingUiState> = _uiState.asStateFlow()
 
+    private val discoverLock = Any()
+    private var activeDiscoverCount = 0
+    private var discoverToken = 0L
+    private var cachedDiscoveredForAccount: Pair<Pair<String, String>, List<CalDavDirectory>>? = null
+
+    private fun accountKey(serverUrl: String, username: String): Pair<String, String> =
+        serverUrl.trim() to username
+
     init {
         viewModelScope.launch {
             watchInstallCoordinator.state.collect { watchState ->
@@ -98,11 +106,39 @@ class OnboardingViewModel(
     }
 
     fun updateServerUrl(url: String) {
-        _uiState.update { it.copy(serverUrl = url, errorMessage = null) }
+        synchronized(discoverLock) {
+            _uiState.update { current ->
+                val accountChanged = accountKey(current.serverUrl, current.username) != accountKey(url, current.username)
+                if (accountChanged) {
+                    discoverToken++
+                    cachedDiscoveredForAccount = null
+                }
+                current.copy(
+                    serverUrl = url,
+                    discoveredDirectories = if (accountChanged) emptyList() else current.discoveredDirectories,
+                    selectedCollectionUrls = if (accountChanged) emptySet() else current.selectedCollectionUrls,
+                    errorMessage = null,
+                )
+            }
+        }
     }
 
     fun updateUsername(username: String) {
-        _uiState.update { it.copy(username = username, errorMessage = null) }
+        synchronized(discoverLock) {
+            _uiState.update { current ->
+                val accountChanged = accountKey(current.serverUrl, current.username) != accountKey(current.serverUrl, username)
+                if (accountChanged) {
+                    discoverToken++
+                    cachedDiscoveredForAccount = null
+                }
+                current.copy(
+                    username = username,
+                    discoveredDirectories = if (accountChanged) emptyList() else current.discoveredDirectories,
+                    selectedCollectionUrls = if (accountChanged) emptySet() else current.selectedCollectionUrls,
+                    errorMessage = null,
+                )
+            }
+        }
     }
 
     fun updatePassword(password: String) {
@@ -121,51 +157,73 @@ class OnboardingViewModel(
     }
 
     fun discoverDirectories() {
-        val state = _uiState.value
-        val url = state.serverUrl.trim()
-        if (url.isEmpty()) {
-            _uiState.update { it.copy(errorMessage = "Enter a CalDAV server URL before discovering directories.") }
-            return
+        val activeToken: Long
+        val url: String
+        val username: String
+        val password: String
+        val capturedAccount: Pair<String, String>
+        synchronized(discoverLock) {
+            val state = _uiState.value
+            url = state.serverUrl.trim()
+            if (url.isEmpty()) {
+                _uiState.update { it.copy(errorMessage = "Enter a CalDAV server URL before discovering directories.") }
+                return
+            }
+            username = state.username
+            password = state.password
+            capturedAccount = accountKey(url, username)
+            activeDiscoverCount++
+            activeToken = ++discoverToken
+            _uiState.update { it.copy(isDiscovering = true, errorMessage = null, statusMessage = null) }
         }
-        _uiState.update { it.copy(isDiscovering = true, errorMessage = null, statusMessage = null) }
         viewModelScope.launch(ioDispatcher) {
+            var discoveredResult: List<CalDavDirectory>? = null
+            var pendingStatus: String? = null
+            var pendingError: String? = null
             try {
                 val discovered = calDavClient.discoverVTodoDirectories(
                     principalOrHomeUrl = url,
-                    credentials = CalDavCredentials(state.username, state.password),
+                    credentials = CalDavCredentials(username, password),
                 )
-                settingsRepository.saveDirectoriesFor(
-                    settingsRepository.getSyncConfig().copy(
-                        mode = SyncMode.DIRECT_CALDAV, serverUrl = url,
-                        username = state.username, password = state.password,
-                    ),
-                    discovered,
-                )
-                _uiState.update { current ->
-                    val nextSelected = if (current.selectedCollectionUrls.isEmpty()) {
-                        discovered.map { it.url }.toSet()
-                    } else {
-                        current.selectedCollectionUrls.intersect(discovered.map { it.url }.toSet())
-                    }
-                    current.copy(
-                        discoveredDirectories = discovered,
-                        selectedCollectionUrls = nextSelected,
-                        statusMessage = if (discovered.isEmpty()) {
-                            "No task-capable directories found on server."
-                        } else {
-                            "Found ${discovered.size} task directory(ies)."
-                        },
-                    )
+                discoveredResult = discovered
+                pendingStatus = if (discovered.isEmpty()) {
+                    "No task-capable directories found on server."
+                } else {
+                    "Found ${discovered.size} task directory(ies)."
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
-                _uiState.update {
-                    it.copy(
-                        errorMessage = ErrorMessageFormatter.fromThrowable(t, "Failed discovering CalDAV directories."),
-                    )
-                }
+                pendingError = ErrorMessageFormatter.fromThrowable(t, "Failed discovering CalDAV directories.")
             } finally {
-                _uiState.update { it.copy(isDiscovering = false) }
+                synchronized(discoverLock) {
+                    activeDiscoverCount = (activeDiscoverCount - 1).coerceAtLeast(0)
+                    val stillActive = activeDiscoverCount > 0
+                    val isLatest = activeToken == discoverToken
+                    _uiState.update { current ->
+                        val accountMatches = accountKey(current.serverUrl, current.username) == capturedAccount
+                        val acceptResult = isLatest && accountMatches
+                        val discovered = if (acceptResult) discoveredResult else null
+                        if (discovered != null) {
+                            cachedDiscoveredForAccount = capturedAccount to discovered
+                        }
+                        val nextSelected = if (discovered != null) {
+                            if (current.selectedCollectionUrls.isEmpty()) {
+                                discovered.map { it.url }.toSet()
+                            } else {
+                                current.selectedCollectionUrls.intersect(discovered.map { it.url }.toSet())
+                            }
+                        } else {
+                            current.selectedCollectionUrls
+                        }
+                        current.copy(
+                            discoveredDirectories = discovered ?: current.discoveredDirectories,
+                            selectedCollectionUrls = nextSelected,
+                            isDiscovering = stillActive,
+                            statusMessage = if (acceptResult && pendingStatus != null) pendingStatus else current.statusMessage,
+                            errorMessage = if (acceptResult && pendingError != null) pendingError else current.errorMessage,
+                        )
+                    }
+                }
             }
         }
     }
@@ -235,6 +293,19 @@ class OnboardingViewModel(
                     relayFallbackEnabled = state.mode.isCompanionBridgeOnly() && state.relayFallbackEnabled,
                 )
                 settingsRepository.updateSyncConfig { newConfig }
+                if (newConfig.mode == SyncMode.DIRECT_CALDAV) {
+                    val dirsToPersist = synchronized(discoverLock) {
+                        val cached = cachedDiscoveredForAccount
+                        if (cached != null && cached.first == accountKey(newConfig.serverUrl, newConfig.username)) {
+                            cached.second
+                        } else {
+                            null
+                        }
+                    }
+                    if (dirsToPersist != null) {
+                        settingsRepository.saveDirectoriesFor(newConfig, dirsToPersist)
+                    }
+                }
                 if (!newConfig.relayFallbackEnabled) {
                     val withdrawal = settingsRepository.pendingRelayWithdrawal()
                     val configCleared = wearDataLayerClient.clearSyncConfig()

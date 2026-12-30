@@ -887,4 +887,255 @@ class SyncSetupAndSettingsViewModelTest {
         assertThat(afterOnboardingSync.errorMessage)
             .isEqualTo("Saved configuration, but initial sync failed: Initial sync failed. (ro)")
     }
+
+    @Test
+    fun syncSetupAndOnboarding_bindDiscoveryToAccount_andPersistAfterSave(): Unit = runBlocking {
+        val serverA = serverRule.server.url("/davA/").toString()
+        val serverB = serverRule.server.url("/davB/").toString()
+        val discoveryGate = CompletableDeferred<Unit>()
+        val discoveryStarted = CompletableDeferred<Unit>()
+        var failLoad = true
+        val flakySettings = object : SettingsRepository by container.settingsRepository {
+            override suspend fun getSyncConfig(): SyncConfig {
+                if (failLoad) throw java.io.IOException("Load boom")
+                return container.settingsRepository.getSyncConfig()
+            }
+        }
+        serverRule.server.dispatcher = object : mockwebserver3.Dispatcher() {
+            override fun dispatch(request: mockwebserver3.RecordedRequest): MockResponse {
+                val path = request.target
+                return if (path.startsWith("/davA/")) {
+                    discoveryStarted.complete(Unit)
+                    runBlocking { discoveryGate.await() }
+                    MockResponse.Builder()
+                        .code(207)
+                        .addHeader("Content-Type", "application/xml; charset=utf-8")
+                        .body(
+                            """<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:response>
+    <D:href>/davA/tasks/</D:href>
+    <D:propstat>
+      <D:prop>
+        <D:displayname>Tasks A</D:displayname>
+        <D:resourcetype><D:collection/><C:calendar/></D:resourcetype>
+        <C:supported-calendar-component-set><C:comp name="VTODO"/></C:supported-calendar-component-set>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>""",
+                        )
+                        .build()
+                } else {
+                    MockResponse.Builder()
+                        .code(207)
+                        .addHeader("Content-Type", "application/xml; charset=utf-8")
+                        .body(
+                            """<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+  <D:response>
+    <D:href>/davB/tasks/</D:href>
+    <D:propstat>
+      <D:prop>
+        <D:displayname>Tasks B</D:displayname>
+        <D:resourcetype><D:collection/><C:calendar/></D:resourcetype>
+        <C:supported-calendar-component-set><C:comp name="VTODO"/></C:supported-calendar-component-set>
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>
+</D:multistatus>""",
+                        )
+                        .build()
+                }
+            }
+        }
+
+        // Load failure must keep isInitialized=false and block saveAndSync
+        val failedVm = createTrackedViewModel {
+            SyncSetupViewModel(
+                settingsRepository = flakySettings,
+                taskRepository = container.taskRepository,
+                calDavClient = container.calDavClient,
+                dmfsTasksBridge = container.dmfsTasksBridge,
+                wearDataLayerClient = container.wearDataLayerClient,
+                syncCoordinator = RecordingSyncCoordinator(),
+                ioDispatcher = Dispatchers.IO,
+            )
+        }
+        withTimeout(5_000) { failedVm.uiState.first { it.isLoaded } }
+        assertThat(failedVm.uiState.value.isInitialized).isFalse()
+        failedVm.saveAndSync()
+        assertThat(failedVm.uiState.value.isSavingAndSyncing).isFalse()
+
+        // Account change during in-flight discovery invalidates stale result
+        failLoad = false
+        val setupVm = createTrackedViewModel {
+            SyncSetupViewModel(
+                settingsRepository = container.settingsRepository,
+                taskRepository = container.taskRepository,
+                calDavClient = container.calDavClient,
+                dmfsTasksBridge = container.dmfsTasksBridge,
+                wearDataLayerClient = container.wearDataLayerClient,
+                syncCoordinator = RecordingSyncCoordinator(),
+                ioDispatcher = Dispatchers.IO,
+                reminderScheduler = container.reminderScheduler,
+            )
+        }
+        withTimeout(5_000) { setupVm.uiState.first { it.isInitialized } }
+        setupVm.selectMode(SyncMode.DIRECT_CALDAV)
+        setupVm.updateServerUrl(serverA)
+        setupVm.updateUsername("alice")
+        setupVm.discoverDirectories()
+        withTimeout(5_000) { discoveryStarted.await() }
+        setupVm.updateServerUrl(serverB)
+        discoveryGate.complete(Unit)
+        withTimeout(5_000) { setupVm.uiState.first { !it.isDiscovering } }
+        assertThat(setupVm.uiState.value.discoveredDirectories).isEmpty()
+        assertThat(setupVm.uiState.value.selectedCollectionUrls).isEmpty()
+
+        // Discover on serverB -> saveAndSync persists directories for serverB
+        setupVm.discoverDirectories()
+        withTimeout(5_000) {
+            setupVm.uiState.first { !it.isDiscovering && it.discoveredDirectories.isNotEmpty() }
+        }
+        assertThat(setupVm.uiState.value.discoveredDirectories.single().displayName).isEqualTo("Tasks B")
+        setupVm.saveAndSync()
+        withTimeout(5_000) { setupVm.uiState.first { !it.isSavingAndSyncing && it.statusMessage != null } }
+        assertThat(container.settingsRepository.observeDirectories().first().map { it.displayName })
+            .containsExactly("Tasks B")
+    }
+
+    @Test
+    fun syncSetup_switchingFromBridgeToOfflineOrFailedCalDav_reschedulesReminders(): Unit = runBlocking {
+        val baseNow = java.time.Instant.parse("2026-12-03T10:00:00Z")
+        var syncCallCount = 0
+        val failingCoordinator = object : SyncCoordinator {
+            override suspend fun syncNow(trigger: SyncTrigger): SyncOutcome {
+                syncCallCount++
+                return SyncOutcome.Failure("Offline server", retryable = true)
+            }
+            override fun schedulePeriodicSync(intervalMinutes: Int) = Unit
+            override fun cancelPeriodicSync() = Unit
+        }
+        val recordedScheduleSizes = mutableListOf<Int>()
+        val recordingScheduler = object : org.aralozkaya.weardocompanion.feature.alerts.ReminderScheduler by container.reminderScheduler {
+            override suspend fun syncSchedules(tasks: List<TodoTask>) {
+                recordedScheduleSizes += tasks.size
+            }
+        }
+        container.taskRepository.upsertLocalTask(
+            TodoTask(
+                id = "bridge-switch-1",
+                uid = "uid-bridge-switch-1",
+                collectionId = "local",
+                summary = "Local task",
+                due = baseNow.plusSeconds(3600),
+            ),
+        )
+        container.settingsRepository.updateSyncConfig { SyncConfig(mode = SyncMode.DAVX5_PROVIDER) }
+
+        val vm = createTrackedViewModel {
+            SyncSetupViewModel(
+                settingsRepository = container.settingsRepository,
+                taskRepository = container.taskRepository,
+                calDavClient = container.calDavClient,
+                dmfsTasksBridge = container.dmfsTasksBridge,
+                wearDataLayerClient = container.wearDataLayerClient,
+                syncCoordinator = failingCoordinator,
+                ioDispatcher = Dispatchers.IO,
+                reminderScheduler = recordingScheduler,
+            )
+        }
+        withTimeout(5_000) { vm.uiState.first { it.isInitialized } }
+        vm.selectMode(SyncMode.LOCAL_ONLY)
+        vm.saveAndSync()
+        withTimeout(5_000) { vm.uiState.first { !it.isSavingAndSyncing && it.statusMessage != null } }
+        assertThat(recordedScheduleSizes).containsExactly(1)
+
+        recordedScheduleSizes.clear()
+        vm.selectMode(SyncMode.DIRECT_CALDAV)
+        vm.updateServerUrl("https://cal.example.com/dav/")
+        vm.saveAndSync()
+        withTimeout(5_000) { vm.uiState.first { !it.isSavingAndSyncing && it.errorMessage != null } }
+        assertThat(syncCallCount).isEqualTo(1)
+        assertThat(recordedScheduleSizes).containsExactly(1)
+    }
+
+    @Test
+    fun settingsViewModel_epochClearPreservesNewerStatus_andImportIcsUsesLocalOfflineAndRejectsBridge(): Unit =
+        runBlocking {
+            val icsFile = File(tempFolder.root, "offline_import.ics").apply {
+                writeText(
+                    """
+                    BEGIN:VCALENDAR
+                    VERSION:2.0
+                    PRODID:-//Test//EN
+                    BEGIN:VTODO
+                    UID:uid-offline-imp-1
+                    DTSTAMP:20261203T100000Z
+                    SUMMARY:Offline Imported
+                    STATUS:NEEDS-ACTION
+                    END:VTODO
+                    END:VCALENDAR
+                    """.trimIndent(),
+                )
+            }
+            // Stale selectedCollectionUrls left over after switching to LOCAL_ONLY
+            container.settingsRepository.updateSyncConfig {
+                SyncConfig(
+                    mode = SyncMode.LOCAL_ONLY,
+                    selectedCollectionUrls = listOf("https://old.example.com/dav/tasks/"),
+                )
+            }
+            val vm = createTrackedViewModel {
+                SettingsViewModel(
+                    settingsRepository = container.settingsRepository,
+                    taskRepository = container.taskRepository,
+                    icsFileService = container.icsFileService,
+                    reminderScheduler = container.reminderScheduler,
+                    watchInstallCoordinator = container.watchInstallCoordinator,
+                    ioDispatcher = Dispatchers.IO,
+                )
+            }
+            val collector = launch(Dispatchers.Main.immediate) { vm.uiState.collect {} }
+            try {
+                vm.importIcs(Uri.fromFile(icsFile))
+                val afterImport = withTimeout(5_000) {
+                    vm.uiState.first { it.statusMessage?.startsWith("Imported ") == true }
+                }
+                val firstEpoch = afterImport.statusMessageEpoch
+                val imported = container.taskRepository.observeTasks(org.aralozkaya.weardo.shared.model.TaskFilter(includeCompleted = true))
+                    .first().single { it.uid == "uid-offline-imp-1" }
+                assertThat(imported.collectionId).isEqualTo("local")
+
+                // Export produces a newer epoch -> clearing firstEpoch must NOT clear export status
+                val exportFile = File(tempFolder.root, "export_check.ics")
+                vm.exportIcs(Uri.fromFile(exportFile))
+                val afterExport = withTimeout(5_000) {
+                    vm.uiState.first { it.statusMessage?.startsWith("Exported ") == true }
+                }
+                vm.clearStatusMessage(firstEpoch)
+                assertThat(vm.uiState.value.statusMessage).isEqualTo(afterExport.statusMessage)
+                vm.clearStatusMessage(afterExport.statusMessageEpoch)
+                withTimeout(5_000) { vm.uiState.first { it.statusMessage == null } }
+
+                // Bridge mode rejects importIcs at entry
+                container.settingsRepository.updateSyncConfig { SyncConfig(mode = SyncMode.DAVX5_PROVIDER) }
+                val icsFile2 = File(tempFolder.root, "bridge_blocked.ics").apply {
+                    writeText(icsFile.readText().replace("uid-offline-imp-1", "uid-bridge-blocked-1"))
+                }
+                vm.importIcs(Uri.fromFile(icsFile2))
+                withTimeout(5_000) {
+                    vm.uiState.first { it.statusMessage?.contains("disabled in DAVx⁵") == true }
+                }
+                assertThat(
+                    container.taskRepository.observeTasks(org.aralozkaya.weardo.shared.model.TaskFilter(includeCompleted = true))
+                        .first().map { it.uid },
+                ).doesNotContain("uid-bridge-blocked-1")
+            } finally {
+                collector.cancel()
+            }
+        }
 }

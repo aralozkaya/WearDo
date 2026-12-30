@@ -51,6 +51,7 @@ data class SyncSetupUiState(
     val isSavingAndSyncing: Boolean = false,
     val isPushingToWatch: Boolean = false,
     val isLoaded: Boolean = false,
+    val isInitialized: Boolean = false,
     val statusMessage: String? = null,
     val errorMessage: String? = null,
 )
@@ -76,6 +77,10 @@ class SyncSetupViewModel(
     private val discoverLock = Any()
     private var activeDiscoverCount = 0
     private var discoverToken = 0L
+    private var cachedDiscoveredForAccount: Pair<Pair<String, String>, List<CalDavDirectory>>? = null
+
+    private fun accountKey(serverUrl: String, username: String): Pair<String, String> =
+        serverUrl.trim() to username
 
     private val saveSyncMutex = Mutex()
     private val saveSyncLock = Any()
@@ -123,13 +128,25 @@ class SyncSetupViewModel(
                     config.mode
                 }
                 _uiState.update { current ->
+                    val effectiveServerUrl = if (userModifiedServerUrl) current.serverUrl else config.serverUrl
+                    val effectiveUsername = if (userModifiedUsername) current.username else config.username
+                    val accountMatchesLoaded =
+                        accountKey(effectiveServerUrl, effectiveUsername) == accountKey(config.serverUrl, config.username)
                     current.copy(
                         mode = if (userModifiedMode) current.mode else normalizedMode,
-                        serverUrl = if (userModifiedServerUrl) current.serverUrl else config.serverUrl,
-                        username = if (userModifiedUsername) current.username else config.username,
+                        serverUrl = effectiveServerUrl,
+                        username = effectiveUsername,
                         password = if (userModifiedPassword) current.password else config.password,
-                        discoveredDirectories = if (current.discoveredDirectories.isEmpty()) directories else current.discoveredDirectories,
-                        selectedCollectionUrls = if (userModifiedCollections) current.selectedCollectionUrls else config.selectedCollectionUrls.toSet(),
+                        discoveredDirectories = when {
+                            current.discoveredDirectories.isNotEmpty() -> current.discoveredDirectories
+                            accountMatchesLoaded -> directories
+                            else -> emptyList()
+                        },
+                        selectedCollectionUrls = when {
+                            userModifiedCollections -> current.selectedCollectionUrls
+                            accountMatchesLoaded -> config.selectedCollectionUrls.toSet()
+                            else -> emptySet()
+                        },
                         periodicIntervalMinutes = if (userModifiedInterval) {
                             current.periodicIntervalMinutes
                         } else {
@@ -141,6 +158,7 @@ class SyncSetupViewModel(
                             config.relayFallbackEnabled
                         },
                         isLoaded = true,
+                        isInitialized = true,
                     )
                 }
                 refreshDmfsStatus()
@@ -149,6 +167,7 @@ class SyncSetupViewModel(
                 _uiState.update {
                     it.copy(
                         isLoaded = true,
+                        isInitialized = false,
                         errorMessage = ErrorMessageFormatter.fromThrowable(t, "Failed loading sync configuration."),
                     )
                 }
@@ -167,12 +186,42 @@ class SyncSetupViewModel(
 
     fun updateServerUrl(url: String) {
         userModifiedServerUrl = true
-        _uiState.update { it.copy(serverUrl = url, errorMessage = null) }
+        synchronized(discoverLock) {
+            _uiState.update { current ->
+                val accountChanged = accountKey(current.serverUrl, current.username) != accountKey(url, current.username)
+                if (accountChanged) {
+                    discoverToken++
+                    cachedDiscoveredForAccount = null
+                    userModifiedCollections = true
+                }
+                current.copy(
+                    serverUrl = url,
+                    discoveredDirectories = if (accountChanged) emptyList() else current.discoveredDirectories,
+                    selectedCollectionUrls = if (accountChanged) emptySet() else current.selectedCollectionUrls,
+                    errorMessage = null,
+                )
+            }
+        }
     }
 
     fun updateUsername(username: String) {
         userModifiedUsername = true
-        _uiState.update { it.copy(username = username, errorMessage = null) }
+        synchronized(discoverLock) {
+            _uiState.update { current ->
+                val accountChanged = accountKey(current.serverUrl, current.username) != accountKey(current.serverUrl, username)
+                if (accountChanged) {
+                    discoverToken++
+                    cachedDiscoveredForAccount = null
+                    userModifiedCollections = true
+                }
+                current.copy(
+                    username = username,
+                    discoveredDirectories = if (accountChanged) emptyList() else current.discoveredDirectories,
+                    selectedCollectionUrls = if (accountChanged) emptySet() else current.selectedCollectionUrls,
+                    errorMessage = null,
+                )
+            }
+        }
     }
 
     fun updatePassword(password: String) {
@@ -217,6 +266,7 @@ class SyncSetupViewModel(
         }
         var cleanedUp = false
         fun finishDiscover(
+            capturedAccount: Pair<String, String>? = null,
             discoveredResult: List<CalDavDirectory>? = null,
             pendingStatus: String? = null,
             pendingError: String? = null,
@@ -227,11 +277,15 @@ class SyncSetupViewModel(
                 activeDiscoverCount = (activeDiscoverCount - 1).coerceAtLeast(0)
                 val stillActive = activeDiscoverCount > 0
                 val isLatest = activeToken == discoverToken
-                val discovered = if (isLatest) discoveredResult else null
-                if (discovered != null) {
-                    userModifiedCollections = true
-                }
                 _uiState.update { current ->
+                    val accountStillMatches = capturedAccount == null ||
+                        accountKey(current.serverUrl, current.username) == capturedAccount
+                    val acceptResult = isLatest && accountStillMatches
+                    val discovered = if (acceptResult) discoveredResult else null
+                    if (discovered != null && capturedAccount != null) {
+                        userModifiedCollections = true
+                        cachedDiscoveredForAccount = capturedAccount to discovered
+                    }
                     val nextSelected = if (discovered != null) {
                         if (current.selectedCollectionUrls.isEmpty()) {
                             discovered.map { it.url }.toSet()
@@ -245,7 +299,7 @@ class SyncSetupViewModel(
                         discoveredDirectories = discovered ?: current.discoveredDirectories,
                         selectedCollectionUrls = nextSelected,
                         isDiscovering = stillActive,
-                        statusMessage = if (isLatest) {
+                        statusMessage = if (acceptResult) {
                             when {
                                 pendingStatus != null -> pendingStatus
                                 pendingError != null -> null
@@ -254,7 +308,7 @@ class SyncSetupViewModel(
                         } else {
                             current.statusMessage
                         },
-                        errorMessage = if (isLatest) {
+                        errorMessage = if (acceptResult) {
                             when {
                                 pendingError != null -> pendingError
                                 pendingStatus != null -> null
@@ -270,6 +324,7 @@ class SyncSetupViewModel(
         var launched = false
         try {
             val job = viewModelScope.launch(ioDispatcher) {
+                var capturedAccount: Pair<String, String>? = null
                 var pendingStatus: String? = null
                 var pendingError: String? = null
                 var discoveredResult: List<CalDavDirectory>? = null
@@ -281,16 +336,10 @@ class SyncSetupViewModel(
                             pendingError = "Enter a CalDAV server URL before discovering directories."
                             return@withLock
                         }
+                        capturedAccount = accountKey(url, state.username)
                         val discovered = calDavClient.discoverVTodoDirectories(
                             principalOrHomeUrl = url,
                             credentials = CalDavCredentials(state.username, state.password),
-                        )
-                        settingsRepository.saveDirectoriesFor(
-                            settingsRepository.getSyncConfig().copy(
-                                mode = SyncMode.DIRECT_CALDAV, serverUrl = url,
-                                username = state.username, password = state.password,
-                            ),
-                            discovered,
                         )
                         discoveredResult = discovered
                         pendingStatus = if (discovered.isEmpty()) {
@@ -304,6 +353,7 @@ class SyncSetupViewModel(
                     pendingError = ErrorMessageFormatter.fromThrowable(t, "Failed discovering CalDAV directories.")
                 } finally {
                     finishDiscover(
+                        capturedAccount = capturedAccount,
                         discoveredResult = discoveredResult,
                         pendingStatus = pendingStatus,
                         pendingError = pendingError,
@@ -399,6 +449,9 @@ class SyncSetupViewModel(
         val activeToken: Long
         synchronized(saveSyncLock) {
             val snapshot = _uiState.value
+            if (!snapshot.isInitialized) {
+                return
+            }
             val clampedInterval = snapshot.periodicIntervalMinutes
                 .coerceAtLeast(WearSyncWorkConstants.MIN_PERIODIC_INTERVAL_MINUTES.toInt())
 
@@ -463,6 +516,7 @@ class SyncSetupViewModel(
                 try {
                     saveSyncMutex.withLock {
                         val state = _uiState.value
+                        if (!state.isInitialized) return@withLock
                         val interval = state.periodicIntervalMinutes
                             .coerceAtLeast(WearSyncWorkConstants.MIN_PERIODIC_INTERVAL_MINUTES.toInt())
                         if (state.mode == SyncMode.DIRECT_CALDAV && state.serverUrl.trim().isEmpty()) {
@@ -479,8 +533,18 @@ class SyncSetupViewModel(
                             relayFallbackEnabled = state.relayFallbackEnabled,
                         )
                         settingsRepository.updateSyncConfig { newConfig }
-                        if (newConfig.mode.isCompanionBridgeOnly()) {
-                            runCatching { reminderScheduler?.syncSchedules(emptyList()) }
+                        if (newConfig.mode == SyncMode.DIRECT_CALDAV) {
+                            val dirsToPersist = synchronized(discoverLock) {
+                                val cached = cachedDiscoveredForAccount
+                                if (cached != null && cached.first == accountKey(newConfig.serverUrl, newConfig.username)) {
+                                    cached.second
+                                } else {
+                                    null
+                                }
+                            }
+                            if (dirsToPersist != null) {
+                                settingsRepository.saveDirectoriesFor(newConfig, dirsToPersist)
+                            }
                         }
 
                         if (newConfig.mode == SyncMode.DIRECT_CALDAV || newConfig.mode == SyncMode.LOCAL_ONLY ||
@@ -494,6 +558,13 @@ class SyncSetupViewModel(
                             } else if (withdrawal != null) {
                                 settingsRepository.confirmRelayWithdrawal(withdrawal)
                             }
+                        }
+                        if (newConfig.mode.isCompanionBridgeOnly()) {
+                            runCatching { reminderScheduler?.syncSchedules(emptyList()) }
+                        } else {
+                            reminderScheduler?.syncSchedules(
+                                taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first(),
+                            )
                         }
                         if (newConfig.mode == SyncMode.LOCAL_ONLY) {
                             syncCoordinator.cancelPeriodicSync()
@@ -551,6 +622,7 @@ class SyncSetupViewModel(
     fun pushConfigToWatch() {
         val activeToken: Long
         synchronized(pushLock) {
+            if (!_uiState.value.isInitialized) return
             activePushCount++
             activeToken = ++pushToken
             _uiState.update { it.copy(isPushingToWatch = true, errorMessage = null, statusMessage = null) }
@@ -599,6 +671,7 @@ class SyncSetupViewModel(
                 try {
                     pushMutex.withLock {
                         val state = _uiState.value
+                        if (!state.isInitialized) return@withLock
                         val config = SyncConfig(
                             mode = state.mode,
                             serverUrl = state.serverUrl.trim(),

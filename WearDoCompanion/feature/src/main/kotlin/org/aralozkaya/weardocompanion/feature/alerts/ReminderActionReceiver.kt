@@ -6,7 +6,6 @@ import android.content.Context
 import android.content.Intent
 import androidx.work.WorkManager
 import kotlinx.coroutines.launch
-import org.aralozkaya.weardo.shared.model.PriorityStatusUtils
 import org.aralozkaya.weardo.shared.model.SyncMode
 import org.aralozkaya.weardo.shared.sync.ReminderTriggerCalculator
 import org.aralozkaya.weardo.shared.sync.SyncTrigger
@@ -27,10 +26,7 @@ class ReminderActionReceiver : BroadcastReceiver() {
             try {
                 when (intent.action) {
                     ACTION_COMPLETE_TASK -> {
-                        val existing = container.taskRepository.getTask(taskId)
-                        if (existing != null && !PriorityStatusUtils.isDone(existing.status)) {
-                            container.taskRepository.toggleComplete(taskId)
-                        }
+                        container.taskRepository.completeIfOpen(taskId)
                         container.reminderScheduler.cancelTaskReminders(taskId)
                         val mode = container.settingsRepository.getSyncConfig().mode
                         if (mode != SyncMode.LOCAL_ONLY) {

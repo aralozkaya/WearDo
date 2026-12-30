@@ -120,6 +120,7 @@ fun TaskEditorScreen(
     animatedVisibilityScope: AnimatedVisibilityScope? = null,
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val canEdit = uiState.isInitialized && !uiState.isSaving
     val useModalTopBar = isFullScreenModal && !uiState.isEditingExisting
     val scrollBehavior = if (useModalTopBar) {
         TopAppBarDefaults.pinnedScrollBehavior()
@@ -130,6 +131,13 @@ fun TaskEditorScreen(
     var pendingTimeTarget by remember { mutableStateOf<Pair<DatePickerTarget, LocalDate>?>(null) }
     var showParentDialog by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(uiState.isInitialized, uiState.taskUid) {
+        if (!uiState.isInitialized) return@LaunchedEffect
+        viewModel.relatedTasksFlow.collect { allTasks ->
+            viewModel.applyRelatedTasksSnapshot(allTasks)
+        }
+    }
 
     LaunchedEffect(uiState.validationErrorEventId) {
         if (uiState.validationErrors.isEmpty()) return@LaunchedEffect
@@ -191,14 +199,17 @@ fun TaskEditorScreen(
                 TopAppBar(
                     title = { Text("New Task") },
                     navigationIcon = {
-                        IconButton(onClick = onNavigateBack) {
+                        IconButton(
+                            onClick = onNavigateBack,
+                            modifier = Modifier.testTag(WearDoTestTags.BTN_EDITOR_BACK),
+                        ) {
                             Icon(CompanionIcons.Close, contentDescription = "Close")
                         }
                     },
                     actions = {
                         TextButton(
                             onClick = viewModel::saveTask,
-                            enabled = !uiState.isSaving,
+                            enabled = canEdit,
                             modifier = Modifier.testTag(WearDoTestTags.BTN_SAVE_TASK),
                         ) {
                             if (uiState.isSaving && !uiState.isDeleting) {
@@ -217,14 +228,17 @@ fun TaskEditorScreen(
                 MediumFlexibleTopAppBar(
                     title = { Text(if (uiState.isEditingExisting) "Edit Task" else "New Task") },
                     navigationIcon = {
-                        IconButton(onClick = onNavigateBack) {
+                        IconButton(
+                            onClick = onNavigateBack,
+                            modifier = Modifier.testTag(WearDoTestTags.BTN_EDITOR_BACK),
+                        ) {
                             Icon(CompanionIcons.ArrowBack, contentDescription = "Back")
                         }
                     },
                     actions = {
                         TextButton(
                             onClick = viewModel::saveTask,
-                            enabled = !uiState.isSaving,
+                            enabled = canEdit,
                             modifier = Modifier.testTag(WearDoTestTags.BTN_SAVE_TASK),
                         ) {
                             if (uiState.isSaving && !uiState.isDeleting) {
@@ -265,6 +279,7 @@ fun TaskEditorScreen(
                 value = uiState.summary,
                 onValueChange = viewModel::updateSummary,
                 label = { Text("Summary *") },
+                enabled = canEdit,
                 singleLine = true,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -275,6 +290,7 @@ fun TaskEditorScreen(
                 value = uiState.description,
                 onValueChange = viewModel::updateDescription,
                 label = { Text("Description") },
+                enabled = canEdit,
                 minLines = 3,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -312,8 +328,11 @@ fun TaskEditorScreen(
                             ToggleButton(
                                 checked = uiState.status == status,
                                 onCheckedChange = { if (it) viewModel.updateStatus(status) },
+                                enabled = canEdit,
                                 shapes = shape,
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag(WearDoTestTags.editorStatusOption(status.name.lowercase())),
                             ) {
                                 Text(label, maxLines = 1)
                             }
@@ -327,6 +346,7 @@ fun TaskEditorScreen(
                     Slider(
                         value = uiState.percentComplete.toFloat(),
                         onValueChange = { viewModel.updatePercentComplete(it.roundToInt()) },
+                        enabled = canEdit,
                         valueRange = 0f..100f,
                         steps = 19,
                         modifier = Modifier
@@ -357,7 +377,9 @@ fun TaskEditorScreen(
                             FilterChip(
                                 selected = uiState.priority == prio,
                                 onClick = { viewModel.updatePriority(prio) },
+                                enabled = canEdit,
                                 label = { Text(label) },
+                                modifier = Modifier.testTag(WearDoTestTags.editorPriorityOption(prio)),
                             )
                         }
                     }
@@ -368,12 +390,18 @@ fun TaskEditorScreen(
                         Text("Priority level (0–9):", style = MaterialTheme.typography.bodySmall)
                         OutlinedButton(
                             onClick = { viewModel.updatePriority((uiState.priority - 1).coerceAtLeast(0)) },
-                            modifier = Modifier.semantics { contentDescription = "Decrease priority" },
+                            enabled = canEdit,
+                            modifier = Modifier
+                                .testTag(WearDoTestTags.BTN_PRIORITY_DECREASE)
+                                .semantics { contentDescription = "Decrease priority" },
                         ) { Text("-") }
                         Text("${uiState.priority}", style = MaterialTheme.typography.titleMedium)
                         OutlinedButton(
                             onClick = { viewModel.updatePriority((uiState.priority + 1).coerceAtMost(9)) },
-                            modifier = Modifier.semantics { contentDescription = "Increase priority" },
+                            enabled = canEdit,
+                            modifier = Modifier
+                                .testTag(WearDoTestTags.BTN_PRIORITY_INCREASE)
+                                .semantics { contentDescription = "Increase priority" },
                         ) { Text("+") }
                     }
                 }
@@ -406,6 +434,7 @@ fun TaskEditorScreen(
                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                             FilledTonalButton(
                                 onClick = { activeDateTarget = DatePickerTarget.START },
+                                enabled = canEdit,
                                 modifier = Modifier.testTag(WearDoTestTags.BTN_PICK_START_DATE),
                             ) {
                                 Icon(CompanionIcons.Schedule, null)
@@ -415,6 +444,7 @@ fun TaskEditorScreen(
                             if (uiState.dtStart != null) {
                                 IconButton(
                                     onClick = { viewModel.updateDtStart(null) },
+                                    enabled = canEdit,
                                     modifier = Modifier.testTag(WearDoTestTags.BTN_CLEAR_START_DATE),
                                 ) {
                                     Icon(CompanionIcons.Close, contentDescription = "Clear start date")
@@ -437,6 +467,7 @@ fun TaskEditorScreen(
                         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                             FilledTonalButton(
                                 onClick = { activeDateTarget = DatePickerTarget.DUE },
+                                enabled = canEdit,
                                 modifier = Modifier.testTag(WearDoTestTags.BTN_PICK_DUE_DATE),
                             ) {
                                 Icon(CompanionIcons.Schedule, null)
@@ -446,6 +477,7 @@ fun TaskEditorScreen(
                             if (uiState.due != null) {
                                 IconButton(
                                     onClick = { viewModel.updateDue(null) },
+                                    enabled = canEdit,
                                     modifier = Modifier.testTag(WearDoTestTags.BTN_CLEAR_DUE_DATE),
                                 ) {
                                     Icon(CompanionIcons.Close, contentDescription = "Clear due date")
@@ -479,6 +511,7 @@ fun TaskEditorScreen(
                             value = uiState.categoryInput,
                             onValueChange = viewModel::updateCategoryInput,
                             label = { Text("Add category") },
+                            enabled = canEdit,
                             singleLine = true,
                             modifier = Modifier
                                 .weight(1f)
@@ -486,6 +519,7 @@ fun TaskEditorScreen(
                         )
                         FilledTonalButton(
                             onClick = { viewModel.addCategory() },
+                            enabled = canEdit,
                             modifier = Modifier.testTag(WearDoTestTags.BTN_ADD_CATEGORY),
                         ) {
                             Text("Add")
@@ -500,9 +534,11 @@ fun TaskEditorScreen(
                                 InputChip(
                                     selected = true,
                                     onClick = { viewModel.removeCategory(cat) },
+                                    enabled = canEdit,
                                     shape = MaterialShapes.Pill.toShape(),
                                     label = { Text(cat) },
                                     trailingIcon = { Icon(CompanionIcons.Close, contentDescription = "Remove") },
+                                    modifier = Modifier.testTag(WearDoTestTags.editorCategoryChip(cat)),
                                 )
                             }
                         }
@@ -542,7 +578,11 @@ fun TaskEditorScreen(
                             FilterChip(
                                 selected = uiState.recurrenceFrequency == freq,
                                 onClick = { viewModel.updateRecurrenceFrequency(freq) },
+                                enabled = canEdit,
                                 label = { Text(label) },
+                                modifier = Modifier.testTag(
+                                    WearDoTestTags.recurrenceFreqOption(freq?.name?.lowercase() ?: "none"),
+                                ),
                             )
                         }
                     }
@@ -556,11 +596,17 @@ fun TaskEditorScreen(
                                 Text("Every ${uiState.recurrenceInterval} cycle(s)", style = MaterialTheme.typography.bodyMedium)
                                 OutlinedButton(
                                     onClick = { viewModel.updateRecurrenceInterval((uiState.recurrenceInterval - 1).coerceAtLeast(1)) },
-                                    modifier = Modifier.semantics { contentDescription = "Decrease recurrence interval" },
+                                    enabled = canEdit,
+                                    modifier = Modifier
+                                        .testTag(WearDoTestTags.BTN_RECURRENCE_INTERVAL_DECREASE)
+                                        .semantics { contentDescription = "Decrease recurrence interval" },
                                 ) { Text("-") }
                                 OutlinedButton(
                                     onClick = { viewModel.updateRecurrenceInterval(uiState.recurrenceInterval + 1) },
-                                    modifier = Modifier.semantics { contentDescription = "Increase recurrence interval" },
+                                    enabled = canEdit,
+                                    modifier = Modifier
+                                        .testTag(WearDoTestTags.BTN_RECURRENCE_INTERVAL_INCREASE)
+                                        .semantics { contentDescription = "Increase recurrence interval" },
                                 ) { Text("+") }
                             }
 
@@ -573,7 +619,9 @@ fun TaskEditorScreen(
                                         FilterChip(
                                             selected = day in uiState.recurrenceByDay,
                                             onClick = { viewModel.toggleRecurrenceWeekday(day) },
+                                            enabled = canEdit,
                                             label = { Text(day) },
+                                            modifier = Modifier.testTag(WearDoTestTags.recurrenceWeekdayOption(day)),
                                         )
                                     }
                                 }
@@ -584,10 +632,12 @@ fun TaskEditorScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(
                             onClick = { activeDateTarget = DatePickerTarget.EXDATE },
+                            enabled = canEdit,
                             modifier = Modifier.testTag(WearDoTestTags.BTN_ADD_EXDATE),
                         ) { Text("+ Skip date (${uiState.exDates.size})") }
                         OutlinedButton(
                             onClick = { activeDateTarget = DatePickerTarget.RDATE },
+                            enabled = canEdit,
                             modifier = Modifier.testTag(WearDoTestTags.BTN_ADD_RDATE),
                         ) { Text("+ Extra date (${uiState.rDates.size})") }
                     }
@@ -596,12 +646,14 @@ fun TaskEditorScreen(
                             modifier = Modifier.horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            uiState.exDates.forEach { inst ->
+                            uiState.exDates.forEachIndexed { index, inst ->
                                 InputChip(
                                     selected = false,
                                     onClick = { viewModel.removeExDate(inst) },
+                                    enabled = canEdit,
                                     label = { Text("Skip ${DateTimeUtils.formatDisplayDate(inst)}") },
                                     trailingIcon = { Icon(CompanionIcons.Close, null) },
+                                    modifier = Modifier.testTag(WearDoTestTags.exDateChip(index)),
                                 )
                             }
                         }
@@ -611,12 +663,14 @@ fun TaskEditorScreen(
                             modifier = Modifier.horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            uiState.rDates.forEach { inst ->
+                            uiState.rDates.forEachIndexed { index, inst ->
                                 InputChip(
                                     selected = false,
                                     onClick = { viewModel.removeRDate(inst) },
+                                    enabled = canEdit,
                                     label = { Text("Extra ${DateTimeUtils.formatDisplayDate(inst)}") },
                                     trailingIcon = { Icon(CompanionIcons.Close, null) },
+                                    modifier = Modifier.testTag(WearDoTestTags.rDateChip(index)),
                                 )
                             }
                         }
@@ -653,6 +707,7 @@ fun TaskEditorScreen(
                         )
                         FilledTonalButton(
                             onClick = { showParentDialog = true },
+                            enabled = canEdit,
                             modifier = Modifier.testTag(WearDoTestTags.BTN_SELECT_PARENT),
                         ) {
                             Text("Choose")
@@ -664,7 +719,9 @@ fun TaskEditorScreen(
                         uiState.subtasks.forEach { sub ->
                             OutlinedButton(
                                 onClick = { onOpenSubtask(sub.id) },
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag(WearDoTestTags.subtaskItemButton(sub.id)),
                             ) {
                                 Icon(CompanionIcons.SubdirectoryArrowRight, null)
                                 Spacer(Modifier.width(6.dp))
@@ -676,6 +733,7 @@ fun TaskEditorScreen(
                     if (uiState.isEditingExisting) {
                         OutlinedButton(
                             onClick = { onCreateSubtask(uiState.taskUid) },
+                            enabled = canEdit,
                             modifier = Modifier.testTag(WearDoTestTags.BTN_ADD_SUBTASK),
                         ) {
                             Icon(CompanionIcons.Add, null)
@@ -707,6 +765,7 @@ fun TaskEditorScreen(
                         Text("Reminders", style = MaterialTheme.typography.titleMedium)
                         FilledTonalButton(
                             onClick = { viewModel.addReminder() },
+                            enabled = canEdit,
                             modifier = Modifier.testTag(WearDoTestTags.BTN_ADD_REMINDER),
                         ) {
                             Icon(CompanionIcons.NotificationsActive, null)
@@ -721,7 +780,9 @@ fun TaskEditorScreen(
                             colors = CardDefaults.cardColors(
                                 containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                             ),
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag(WearDoTestTags.reminderCard(reminder.id)),
                         ) {
                             Column(
                                 modifier = Modifier.padding(12.dp),
@@ -740,10 +801,13 @@ fun TaskEditorScreen(
                                         } else {
                                             "from due"
                                         }
+                                        val effectiveSecs = reminder.effectiveOffsetSeconds
                                         val offsetLabel = when {
-                                            reminder.offsetMinutes == 0 -> "At time"
-                                            reminder.offsetMinutes < 0 -> "${-reminder.offsetMinutes}m before"
-                                            else -> "${reminder.offsetMinutes}m after"
+                                            effectiveSecs == 0L -> "At time"
+                                            effectiveSecs % 60L == 0L && effectiveSecs < 0L -> "${-(effectiveSecs / 60L)}m before"
+                                            effectiveSecs % 60L == 0L -> "${effectiveSecs / 60L}m after"
+                                            effectiveSecs < 0L -> "${-effectiveSecs}s before"
+                                            else -> "${effectiveSecs}s after"
                                         }
                                         "$offsetLabel ($relationLabel)"
                                     }
@@ -751,7 +815,11 @@ fun TaskEditorScreen(
                                         text = reminderLabel,
                                         style = MaterialTheme.typography.bodyMedium,
                                     )
-                                    IconButton(onClick = { viewModel.removeReminder(reminder.id) }) {
+                                    IconButton(
+                                        onClick = { viewModel.removeReminder(reminder.id) },
+                                        enabled = canEdit,
+                                        modifier = Modifier.testTag(WearDoTestTags.btnRemoveReminder(reminder.id)),
+                                    ) {
                                         Icon(CompanionIcons.Close, contentDescription = "Remove reminder")
                                     }
                                 }
@@ -761,11 +829,15 @@ fun TaskEditorScreen(
                                 ) {
                                     listOf(0 to "At time", -15 to "-15m", -30 to "-30m", -60 to "-1h", -1440 to "-1d").forEach { (off, label) ->
                                         FilterChip(
-                                            selected = reminder.triggerAt == null && reminder.offsetMinutes == off,
+                                            selected = reminder.triggerAt == null && reminder.effectiveOffsetSeconds == off * 60L,
                                             onClick = {
                                                 viewModel.setReminderRelativeOffset(index, off)
                                             },
+                                            enabled = canEdit,
                                             label = { Text(label) },
+                                            modifier = Modifier.testTag(
+                                                WearDoTestTags.reminderOffsetOption(reminder.id, off),
+                                            ),
                                         )
                                     }
                                 }
@@ -779,14 +851,22 @@ fun TaskEditorScreen(
                                         onClick = {
                                             viewModel.setReminderRelation(index, ReminderRelation.START)
                                         },
+                                        enabled = canEdit,
                                         label = { Text("From Start") },
+                                        modifier = Modifier.testTag(
+                                            WearDoTestTags.reminderRelationOption(reminder.id, "start"),
+                                        ),
                                     )
                                     FilterChip(
                                         selected = reminder.triggerAt == null && reminder.relation == ReminderRelation.END,
                                         onClick = {
                                             viewModel.setReminderRelation(index, ReminderRelation.END)
                                         },
+                                        enabled = canEdit,
                                         label = { Text("From Due") },
+                                        modifier = Modifier.testTag(
+                                            WearDoTestTags.reminderRelationOption(reminder.id, "end"),
+                                        ),
                                     )
                                     FilterChip(
                                         selected = reminder.action == ReminderAction.AUDIO,
@@ -798,11 +878,13 @@ fun TaskEditorScreen(
                                             }
                                             viewModel.updateReminder(index) { it.copy(action = nextAction) }
                                         },
+                                        enabled = canEdit,
                                         label = {
                                             Text(
                                                 if (reminder.action == ReminderAction.AUDIO) "Sound" else "Notification",
                                             )
                                         },
+                                        modifier = Modifier.testTag(WearDoTestTags.reminderActionToggle(reminder.id)),
                                     )
                                 }
                             }
@@ -814,7 +896,7 @@ fun TaskEditorScreen(
             if (uiState.isEditingExisting) {
                 Button(
                     onClick = viewModel::deleteTask,
-                    enabled = !uiState.isSaving,
+                    enabled = canEdit,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.error,
                         contentColor = MaterialTheme.colorScheme.onError,
@@ -845,6 +927,7 @@ fun TaskEditorScreen(
         val datePickerState = rememberDatePickerState()
         DatePickerDialog(
             onDismissRequest = { activeDateTarget = null },
+            modifier = Modifier.testTag(WearDoTestTags.DATE_PICKER_DIALOG),
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -871,10 +954,14 @@ fun TaskEditorScreen(
                         }
                         activeDateTarget = null
                     },
+                    modifier = Modifier.testTag(WearDoTestTags.BTN_DATE_PICKER_CONFIRM),
                 ) { Text("OK") }
             },
             dismissButton = {
-                TextButton(onClick = { activeDateTarget = null }) { Text("Cancel") }
+                TextButton(
+                    onClick = { activeDateTarget = null },
+                    modifier = Modifier.testTag(WearDoTestTags.BTN_DATE_PICKER_CANCEL),
+                ) { Text("Cancel") }
             },
         ) {
             DatePicker(state = datePickerState)
@@ -885,6 +972,7 @@ fun TaskEditorScreen(
         val timeState = rememberTimePickerState(initialHour = 9, initialMinute = 0, is24Hour = true)
         AlertDialog(
             onDismissRequest = { pendingTimeTarget = null },
+            modifier = Modifier.testTag(WearDoTestTags.TIME_PICKER_DIALOG),
             title = { Text("Select Time") },
             text = { TimePicker(state = timeState) },
             confirmButton = {
@@ -901,10 +989,14 @@ fun TaskEditorScreen(
                         }
                         pendingTimeTarget = null
                     },
+                    modifier = Modifier.testTag(WearDoTestTags.BTN_TIME_PICKER_CONFIRM),
                 ) { Text("Confirm") }
             },
             dismissButton = {
-                TextButton(onClick = { pendingTimeTarget = null }) { Text("Cancel") }
+                TextButton(
+                    onClick = { pendingTimeTarget = null },
+                    modifier = Modifier.testTag(WearDoTestTags.BTN_TIME_PICKER_CANCEL),
+                ) { Text("Cancel") }
             },
         )
     }
@@ -913,6 +1005,7 @@ fun TaskEditorScreen(
         ModalBottomSheet(
             onDismissRequest = { showParentDialog = false },
             shape = MaterialTheme.shapes.extraLarge,
+            modifier = Modifier.testTag(WearDoTestTags.PARENT_PICKER_SHEET),
         ) {
             Column(
                 modifier = Modifier
@@ -931,7 +1024,9 @@ fun TaskEditorScreen(
                                 viewModel.selectParent(null)
                                 showParentDialog = false
                             },
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag(WearDoTestTags.BTN_PARENT_OPTION_NONE),
                         ) { Text("None (Top-level)") }
                     }
                     items(uiState.availableParents, key = { it.uid }) { candidate ->
@@ -940,7 +1035,9 @@ fun TaskEditorScreen(
                                 viewModel.selectParent(candidate.uid)
                                 showParentDialog = false
                             },
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag(WearDoTestTags.btnParentOption(candidate.uid)),
                         ) { Text(candidate.summary) }
                     }
                 }
@@ -948,7 +1045,10 @@ fun TaskEditorScreen(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End,
                 ) {
-                    TextButton(onClick = { showParentDialog = false }) { Text("Close") }
+                    TextButton(
+                        onClick = { showParentDialog = false },
+                        modifier = Modifier.testTag(WearDoTestTags.BTN_PARENT_PICKER_CLOSE),
+                    ) { Text("Close") }
                 }
                 Spacer(Modifier.height(16.dp))
             }

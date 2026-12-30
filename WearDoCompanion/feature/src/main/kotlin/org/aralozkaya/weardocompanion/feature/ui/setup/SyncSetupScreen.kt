@@ -126,7 +126,10 @@ fun SyncSetupScreen(
                 title = { Text("Sync & DAVx⁵ Setup") },
                 subtitle = { Text("Configure offline, Direct CalDAV, or DAVx⁵ sync") },
                 navigationIcon = {
-                    IconButton(onClick = onNavigateBack) {
+                    IconButton(
+                        onClick = onNavigateBack,
+                        modifier = Modifier.testTag(WearDoTestTags.BTN_SETUP_BACK),
+                    ) {
                         Icon(CompanionIcons.ArrowBack, contentDescription = "Back")
                     }
                 },
@@ -338,6 +341,7 @@ fun SyncSetupScreen(
                             OutlinedButton(
                                 onClick = viewModel::refreshDmfsStatus,
                                 enabled = !uiState.isCheckingDmfs,
+                                modifier = Modifier.testTag(WearDoTestTags.BTN_RECHECK_DMFS),
                             ) {
                                 if (uiState.isCheckingDmfs) {
                                     CircularProgressIndicator(
@@ -403,7 +407,7 @@ fun SyncSetupScreen(
 
             Button(
                 onClick = viewModel::saveAndSync,
-                enabled = !uiState.isSavingAndSyncing,
+                enabled = uiState.isInitialized && !uiState.isSavingAndSyncing,
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag(WearDoTestTags.BTN_SAVE_AND_SYNC),
@@ -423,7 +427,7 @@ fun SyncSetupScreen(
 
             FilledTonalButton(
                 onClick = viewModel::pushConfigToWatch,
-                enabled = !uiState.isPushingToWatch,
+                enabled = uiState.isInitialized && !uiState.isPushingToWatch,
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag(WearDoTestTags.BTN_PUSH_CONFIG_TO_WATCH),

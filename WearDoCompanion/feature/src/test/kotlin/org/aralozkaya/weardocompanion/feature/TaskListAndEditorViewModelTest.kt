@@ -27,6 +27,7 @@ import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withTimeout
 import java.util.concurrent.atomic.AtomicInteger
 import org.aralozkaya.weardo.shared.caldav.IcsCodec
+import org.aralozkaya.weardo.shared.data.repository.ConditionalUpdateResult
 import org.aralozkaya.weardo.shared.data.repository.SettingsRepository
 import org.aralozkaya.weardo.shared.data.repository.TaskRepository
 import org.aralozkaya.weardo.shared.model.AppSettings
@@ -448,7 +449,11 @@ class TaskListAndEditorViewModelTest {
             remoteBatch = listOf(syncedTask.copy(summary = "Server winner"))
             vm.acceptServerConflictTask(container.taskRepository.getTask(syncedTask.id)!!)
             withTimeout(5_000) {
-                while (container.taskRepository.getTask(syncedTask.id)?.syncState != SyncState.SYNCED) {
+                while (
+                    container.taskRepository.getTask(syncedTask.id)?.let {
+                        it.syncState == SyncState.SYNCED && it.summary == "Server winner"
+                    } != true
+                ) {
                     kotlinx.coroutines.delay(20)
                 }
             }
@@ -766,9 +771,14 @@ class TaskListAndEditorViewModelTest {
             while (attempts.get() < 1) {
                 kotlinx.coroutines.delay(10)
             }
-            kotlinx.coroutines.delay(50)
+            while (true) {
+                val children = editor.viewModelScope.coroutineContext.job.children.toList()
+                if (children.isEmpty()) break
+                children.forEach { it.join() }
+            }
         }
         assertThat(editor.uiState.value.isEditingExisting).isFalse()
+        assertThat(editor.uiState.value.isInitialized).isFalse()
         assertThat(editor.uiState.value.validationErrors).isEmpty()
 
         // Attempt 2: transient IOException -> surfaces error with isLoaded=true, must NOT wedge loadedKey
@@ -959,6 +969,14 @@ class TaskListAndEditorViewModelTest {
                     upsertCount.incrementAndGet()
                     return container.taskRepository.upsertLocalTask(task)
                 }
+
+                override suspend fun updateLocalTaskIfUnchanged(
+                    baseline: TodoTask,
+                    updated: TodoTask,
+                ): ConditionalUpdateResult {
+                    upsertCount.incrementAndGet()
+                    return container.taskRepository.updateLocalTaskIfUnchanged(baseline, updated)
+                }
             }
             val countingScheduler = object : ReminderScheduler by container.reminderScheduler {
                 override suspend fun cancelTaskReminders(taskId: String) {
@@ -1043,6 +1061,16 @@ class TaskListAndEditorViewModelTest {
                     upsertStarted2.complete(Unit)
                     releaseUpsert2.await()
                     return container.taskRepository.upsertLocalTask(task)
+                }
+
+                override suspend fun updateLocalTaskIfUnchanged(
+                    baseline: TodoTask,
+                    updated: TodoTask,
+                ): ConditionalUpdateResult {
+                    upsertCount2.incrementAndGet()
+                    upsertStarted2.complete(Unit)
+                    releaseUpsert2.await()
+                    return container.taskRepository.updateLocalTaskIfUnchanged(baseline, updated)
                 }
 
                 override suspend fun deleteLocalTask(id: String) {
@@ -1407,6 +1435,163 @@ class TaskListAndEditorViewModelTest {
             assertThat(listAfterDelete.statusMessageEvent?.isError).isTrue()
         } finally {
             listCollector.cancel()
+        }
+    }
+
+    @Test
+    fun taskEditorViewModel_preservesRruleExtraParts_metadata_recurrenceId_andClearsOffsetSeconds(): Unit = runBlocking {
+        val originalDtStamp = Instant.parse("2026-12-01T08:00:00Z")
+        val existing = container.taskRepository.upsertLocalTask(
+            TodoTask(
+                id = "meta-task-1",
+                uid = "uid-meta-1",
+                collectionId = "local",
+                summary = "Last Weekday Meeting",
+                due = fixedNow.plusSeconds(7200),
+                recurrenceRule = "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1",
+                dtStamp = originalDtStamp,
+                recurrenceId = "20261203T100000Z",
+                temporalMetadata = mapOf("X-TZ" to "Europe/Istanbul"),
+                reminders = listOf(
+                    TaskReminder(
+                        id = "sec-rem-1",
+                        offsetMinutes = -60,
+                        offsetSeconds = -3600,
+                        relation = ReminderRelation.END,
+                    ),
+                ),
+            ),
+        )
+        val editor = createTrackedViewModel {
+            TaskEditorViewModel(
+                taskRepository = container.taskRepository,
+                settingsRepository = container.settingsRepository,
+                syncCoordinator = container.syncCoordinator,
+                reminderScheduler = container.reminderScheduler,
+                ioDispatcher = Dispatchers.IO,
+                nowProvider = { fixedNow },
+            )
+        }
+        editor.load(taskId = existing.id, initialParentUid = null)
+        withTimeout(5_000) { editor.uiState.first { it.isInitialized } }
+
+        editor.updateSummary("Renamed Last Weekday Meeting")
+        editor.setReminderRelativeOffset(0, -15)
+        editor.saveTask()
+        withTimeout(5_000) { editor.uiState.first { it.savedSuccessfully && !it.isSaving } }
+
+        val saved = container.taskRepository.getTask(existing.id)!!
+        assertThat(saved.summary).isEqualTo("Renamed Last Weekday Meeting")
+        assertThat(saved.recurrenceRule).contains("BYSETPOS=-1")
+        assertThat(saved.dtStamp).isEqualTo(originalDtStamp)
+        assertThat(saved.recurrenceId).isEqualTo("20261203T100000Z")
+        assertThat(saved.temporalMetadata).containsEntry("X-TZ", "Europe/Istanbul")
+        val savedReminder = saved.reminders.single()
+        assertThat(savedReminder.offsetMinutes).isEqualTo(-15)
+        assertThat(savedReminder.offsetSeconds).isNull()
+        assertThat(savedReminder.effectiveOffsetSeconds).isEqualTo(-900L)
+    }
+
+    @Test
+    fun taskEditorViewModel_blocksEditsAndSaveBeforeInit_rejectsStaleSave_andRefreshesSubtasks(): Unit = runBlocking {
+        val gate = CompletableDeferred<Unit>()
+        val existing = container.taskRepository.upsertLocalTask(
+            TodoTask(
+                id = "edit-guard-1",
+                uid = "uid-edit-guard-1",
+                collectionId = "local",
+                summary = "Original",
+                description = "Original notes",
+            ),
+        )
+        val gatedRepo = object : TaskRepository by container.taskRepository {
+            override suspend fun getTask(id: String): TodoTask? {
+                gate.await()
+                return container.taskRepository.getTask(id)
+            }
+        }
+        val editor = createTrackedViewModel {
+            TaskEditorViewModel(
+                taskRepository = gatedRepo,
+                settingsRepository = container.settingsRepository,
+                syncCoordinator = container.syncCoordinator,
+                reminderScheduler = container.reminderScheduler,
+                ioDispatcher = Dispatchers.IO,
+                nowProvider = { fixedNow },
+            )
+        }
+        editor.load(taskId = existing.id, initialParentUid = null)
+        // Before load finishes: edits and save must be ignored
+        editor.updateSummary("Premature edit")
+        editor.saveTask()
+        assertThat(editor.uiState.value.summary).isEmpty()
+        assertThat(editor.uiState.value.isInitialized).isFalse()
+
+        gate.complete(Unit)
+        withTimeout(5_000) { editor.uiState.first { it.isInitialized } }
+        assertThat(editor.uiState.value.summary).isEqualTo("Original")
+
+        // Create a subtask and reload the retained editor -> subtasks refresh without losing unsaved edits
+        editor.updateSummary("Unsaved local summary")
+        container.taskRepository.upsertLocalTask(
+            TodoTask(
+                id = "sub-1",
+                uid = "uid-sub-1",
+                collectionId = "local",
+                summary = "New Subtask",
+                parentUid = existing.uid,
+            ),
+        )
+        editor.load(taskId = existing.id, initialParentUid = null)
+        val withSubtask = withTimeout(5_000) { editor.uiState.first { it.subtasks.any { s -> s.id == "sub-1" } } }
+        assertThat(withSubtask.summary).isEqualTo("Unsaved local summary")
+
+        // Intervening change in repository -> save must reject stale snapshot without overwriting description
+        container.taskRepository.upsertLocalTask(existing.copy(description = "Synced newer description"))
+        editor.saveTask()
+        val afterConflict = withTimeout(5_000) {
+            editor.uiState.first { !it.isSaving && it.validationErrors.isNotEmpty() }
+        }
+        assertThat(afterConflict.savedSuccessfully).isFalse()
+        assertThat(container.taskRepository.getTask(existing.id)?.description).isEqualTo("Synced newer description")
+    }
+
+    @Test
+    fun taskListViewModel_clearsSelectedCategoryWhenNoTaskContainsIt(): Unit = runBlocking {
+        val task = container.taskRepository.upsertLocalTask(
+            TodoTask(
+                id = "cat-task-1",
+                uid = "uid-cat-1",
+                collectionId = "local",
+                summary = "Categorized",
+                categories = listOf("Work"),
+            ),
+        )
+        val listVm = createTrackedViewModel {
+            TaskListViewModel(
+                taskRepository = container.taskRepository,
+                settingsRepository = container.settingsRepository,
+                syncCoordinator = container.syncCoordinator,
+                icsFileService = container.icsFileService,
+                reminderScheduler = container.reminderScheduler,
+                watchInstallCoordinator = container.watchInstallCoordinator,
+                ioDispatcher = Dispatchers.IO,
+                nowProvider = { fixedNow },
+            )
+        }
+        val collector = launch(Dispatchers.Main.immediate) { listVm.uiState.collect {} }
+        try {
+            withTimeout(5_000) { listVm.uiState.first { it.availableCategories == listOf("Work") } }
+            listVm.selectCategory("Work")
+            withTimeout(5_000) { listVm.uiState.first { it.selectedCategory == "Work" } }
+
+            container.taskRepository.upsertLocalTask(task.copy(categories = emptyList()))
+            val updated = withTimeout(5_000) {
+                listVm.uiState.first { it.availableCategories.isEmpty() && it.selectedCategory == null }
+            }
+            assertThat(updated.visibleTasks.map { it.id }).containsExactly(task.id)
+        } finally {
+            collector.cancel()
         }
     }
 }

@@ -16,6 +16,7 @@ import org.aralozkaya.weardocompanion.feature.ui.WearDoCompanionApp
 
 class MainActivity : ComponentActivity() {
     private var initialTaskId by mutableStateOf<String?>(null)
+    private var initialTaskRequestId by mutableStateOf(0L)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -24,13 +25,15 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
         )
         window.isNavigationBarContrastEnforced = false
-        initialTaskId = intent?.getStringExtra(ReminderAlarmReceiver.EXTRA_TASK_ID)
+        handleReminderIntent(intent)
 
         val container = (application as WearDoContainerProvider).wearDoContainer
         setContent {
             WearDoCompanionApp(
                 container = container,
                 initialTaskId = initialTaskId,
+                initialTaskRequestId = initialTaskRequestId,
+                onInitialTaskConsumed = { initialTaskId = null },
                 showOnboardingIfNeeded = true,
             )
         }
@@ -39,6 +42,14 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        initialTaskId = intent.getStringExtra(ReminderAlarmReceiver.EXTRA_TASK_ID)
+        handleReminderIntent(intent)
+    }
+
+    private fun handleReminderIntent(intent: Intent?) {
+        val taskId = intent?.getStringExtra(ReminderAlarmReceiver.EXTRA_TASK_ID)
+            ?.takeIf { it.isNotBlank() }
+            ?: return
+        initialTaskId = taskId
+        initialTaskRequestId++
     }
 }

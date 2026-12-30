@@ -947,4 +947,73 @@ class WearDoCompanionUiTest {
             failingContainer.close()
         }
     }
+
+    @Test
+    fun reminderNavigation_repeatsForSameTask_andIsBlockedInBridgeModeOnColdStart() = runBlocking {
+        val task = container.taskRepository.upsertLocalTask(
+            TodoTask(
+                id = "rem-nav-1",
+                uid = "uid-rem-nav-1",
+                collectionId = "local",
+                summary = "Reminder Target Task",
+            ),
+        )
+        val initialTaskIdState = androidx.compose.runtime.mutableStateOf<String?>(task.id)
+        val requestIdState = androidx.compose.runtime.mutableStateOf(1L)
+
+        composeRule.setContent {
+            WearDoCompanionApp(
+                container = container,
+                initialTaskId = initialTaskIdState.value,
+                initialTaskRequestId = requestIdState.value,
+                onInitialTaskConsumed = { initialTaskIdState.value = null },
+                autoCheckWatchInstallOnStart = false,
+            )
+        }
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag(WearDoTestTags.EDITOR_SCREEN).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag(WearDoTestTags.BTN_EDITOR_BACK).performClick()
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag(WearDoTestTags.TASK_LIST_SCREEN).fetchSemanticsNodes().isNotEmpty()
+        }
+
+        // Second reminder tap for the exact same task ID with incremented requestId must reopen editor
+        composeRule.runOnIdle {
+            initialTaskIdState.value = task.id
+            requestIdState.value = 2L
+        }
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag(WearDoTestTags.EDITOR_SCREEN).fetchSemanticsNodes().isNotEmpty()
+        }
+    }
+
+    @Test
+    fun coldStart_inBridgeModeWithInitialTaskId_doesNotOpenEditor() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val bridgeContainer = TestWearDoAppContainer(
+            context = context,
+            tempDir = tempFolder.newFolder(),
+            ioDispatcher = Dispatchers.IO,
+        )
+        try {
+            bridgeContainer.settingsRepository.updateSyncConfig {
+                org.aralozkaya.weardo.shared.model.SyncConfig(mode = SyncMode.DAVX5_PROVIDER)
+            }
+            composeRule.setContent {
+                WearDoCompanionApp(
+                    container = bridgeContainer,
+                    initialTaskId = "should-not-open",
+                    initialTaskRequestId = 1L,
+                    autoCheckWatchInstallOnStart = false,
+                )
+            }
+            composeRule.waitUntil(5_000) {
+                composeRule.onAllNodesWithTag(WearDoTestTags.COMPANION_BRIDGE_VIEW).fetchSemanticsNodes().isNotEmpty()
+            }
+            assertThat(composeRule.onAllNodesWithTag(WearDoTestTags.EDITOR_SCREEN).fetchSemanticsNodes()).isEmpty()
+        } finally {
+            bridgeContainer.close()
+        }
+    }
 }

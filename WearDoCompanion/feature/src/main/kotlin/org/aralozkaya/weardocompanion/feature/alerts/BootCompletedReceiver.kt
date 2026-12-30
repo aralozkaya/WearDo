@@ -7,6 +7,7 @@ import android.content.Intent
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.aralozkaya.weardo.shared.model.TaskFilter
+import org.aralozkaya.weardo.shared.model.isCompanionBridgeOnly
 import org.aralozkaya.weardocompanion.feature.di.WearDoReminderRuntime
 
 class BootCompletedReceiver : BroadcastReceiver() {
@@ -19,6 +20,10 @@ class BootCompletedReceiver : BroadcastReceiver() {
         container.receiverScope.launch(container.ioDispatcher) {
             try {
                 NotificationChannels.ensureChannels(context)
+                if (container.settingsRepository.getSyncConfig().mode.isCompanionBridgeOnly()) {
+                    container.reminderScheduler.syncSchedules(emptyList())
+                    return@launch
+                }
                 val activeTasks = container.taskRepository
                     .observeTasks(TaskFilter(includeCompleted = false))
                     .first()

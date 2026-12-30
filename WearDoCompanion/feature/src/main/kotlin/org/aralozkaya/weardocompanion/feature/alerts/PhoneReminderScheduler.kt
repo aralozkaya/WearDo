@@ -10,6 +10,7 @@ import android.provider.Settings
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
@@ -18,6 +19,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.aralozkaya.weardo.shared.model.TodoTask
+import org.aralozkaya.weardo.shared.model.isCompanionBridgeOnly
 import org.aralozkaya.weardo.shared.sync.ReminderTriggerCalculator
 import org.aralozkaya.weardocompanion.feature.di.WearDoReminderRuntime
 import java.security.MessageDigest
@@ -29,6 +31,7 @@ interface ReminderScheduler {
     suspend fun scheduleTaskReminders(task: TodoTask)
     suspend fun cancelTaskReminders(taskId: String)
     suspend fun scheduleSnooze(task: TodoTask, snoozeMinutes: Int = ReminderTriggerCalculator.DEFAULT_SNOOZE_MINUTES)
+    suspend fun markReminderDelivered(taskId: String, reminderId: String) {}
     fun canScheduleExactAlarms(): Boolean
     fun buildExactAlarmSettingsIntent(): Intent
 }
@@ -75,6 +78,24 @@ class PhoneReminderScheduler(
         withContext(ioDispatcher) {
             scheduleMutex.withLock {
                 cancelTaskRemindersInternal(taskId)
+            }
+        }
+    }
+
+    override suspend fun markReminderDelivered(taskId: String, reminderId: String) {
+        withContext(ioDispatcher) {
+            scheduleMutex.withLock {
+                if (reminderId.isBlank()) return@withLock
+                if (ReminderTriggerCalculator.isSnoozeReminderId(reminderId)) {
+                    cancelSnoozeInternal(taskId)
+                } else {
+                    removeTrackedRegularReminder(taskId, reminderId)
+                    cancelAlarmPendingIntent(appContext, taskId, reminderId, alarmManagerProvider())
+                    runCatching {
+                        WorkManager.getInstance(appContext).cancelUniqueWork(uniqueWorkName(taskId, reminderId))
+                    }
+                }
+                pruneTrackedTaskIfEmpty(taskId)
             }
         }
     }
@@ -126,29 +147,73 @@ class PhoneReminderScheduler(
         }
 
     private fun scheduleTaskRemindersInternal(task: TodoTask) {
-        cancelRegularTaskRemindersInternal(task.id)
+        if (!ReminderTriggerCalculator.isTaskEligibleForReminders(task)) {
+            cancelTaskRemindersInternal(task.id)
+            return
+        }
         val now = nowProvider()
+        val desiredById = task.reminders.mapNotNull { reminder ->
+            ReminderTriggerCalculator.computeTriggerInstant(task, reminder)?.let { reminder.id to it }
+        }.toMap()
+        val prevTriggers = readScheduledRegularRemindersWithTriggers(task.id)
+
+        for ((prevId, prevTriggerMs) in prevTriggers) {
+            val desired = desiredById[prevId]
+            when {
+                desired == null -> {
+                    cancelSingleRegularReminderInternal(task.id, prevId)
+                }
+                desired.isBefore(now) -> {
+                    val isUndeliveredOverdue = prevTriggerMs != null && prevTriggerMs == desired.toEpochMilli()
+                    if (isUndeliveredOverdue) {
+                        if (!hasPendingAlarmOrWork(task.id, prevId)) {
+                            scheduleAlarmOrFallback(
+                                taskId = task.id,
+                                reminderId = prevId,
+                                triggerAt = desired,
+                                now = now,
+                                isHighPriority = ReminderTriggerCalculator.isHighPriority(task),
+                            )
+                        }
+                    } else {
+                        cancelSingleRegularReminderInternal(task.id, prevId)
+                    }
+                }
+            }
+        }
+
         val snoozeTriggerEpochMs = readSnoozeTriggerEpochMs(task.id)
         if (snoozeTriggerEpochMs != null) {
-            if (ReminderTriggerCalculator.isActiveFutureSnooze(task, snoozeTriggerEpochMs, now)) {
+            val snoozeReminderId = ReminderTriggerCalculator.snoozeReminderId(task.id)
+            if (snoozeTriggerEpochMs > now.toEpochMilli()) {
                 scheduleAlarmOrFallback(
                     taskId = task.id,
-                    reminderId = ReminderTriggerCalculator.snoozeReminderId(task.id),
+                    reminderId = snoozeReminderId,
                     triggerAt = Instant.ofEpochMilli(snoozeTriggerEpochMs),
                     now = now,
                     isHighPriority = ReminderTriggerCalculator.isHighPriority(task),
                 )
             } else {
-                cancelSnoozeInternal(task.id)
+                // Keep overdue snooze pending until delivery is resolved.
+                if (!hasPendingAlarmOrWork(task.id, snoozeReminderId)) {
+                    scheduleAlarmOrFallback(
+                        taskId = task.id,
+                        reminderId = snoozeReminderId,
+                        triggerAt = Instant.ofEpochMilli(snoozeTriggerEpochMs),
+                        now = now,
+                        isHighPriority = ReminderTriggerCalculator.isHighPriority(task),
+                    )
+                }
             }
         }
+
         val upcoming = ReminderTriggerCalculator.computeUpcomingTriggers(
             task = task,
             now = now,
             includeGraceWindowSeconds = 0L,
         )
         for (trigger in upcoming) {
-            recordScheduledRegularReminder(trigger.taskId, trigger.reminderId)
+            recordScheduledRegularReminder(trigger.taskId, trigger.reminderId, trigger.triggerAt.toEpochMilli())
             scheduleAlarmOrFallback(
                 taskId = trigger.taskId,
                 reminderId = trigger.reminderId,
@@ -158,6 +223,14 @@ class PhoneReminderScheduler(
             )
         }
         pruneTrackedTaskIfEmpty(task.id)
+    }
+
+    private fun hasPendingAlarmOrWork(taskId: String, reminderId: String): Boolean {
+        if (hasPendingAlarmIntent(appContext, taskId, reminderId)) return true
+        val workInfos = runCatching {
+            WorkManager.getInstance(appContext).getWorkInfosForUniqueWork(uniqueWorkName(taskId, reminderId)).get()
+        }.getOrNull() ?: return false
+        return workInfos.any { it.state == WorkInfo.State.ENQUEUED || it.state == WorkInfo.State.RUNNING }
     }
 
     private fun scheduleAlarmOrFallback(
@@ -229,6 +302,15 @@ class PhoneReminderScheduler(
         }
     }
 
+    private fun cancelSingleRegularReminderInternal(taskId: String, reminderId: String) {
+        removeTrackedRegularReminder(taskId, reminderId)
+        val alarmManager = alarmManagerProvider()
+        cancelAlarmPendingIntent(appContext, taskId, reminderId, alarmManager)
+        runCatching {
+            WorkManager.getInstance(appContext).cancelUniqueWork(uniqueWorkName(taskId, reminderId))
+        }
+    }
+
     private fun cancelRegularTaskRemindersInternal(taskId: String) {
         val reminderIds = consumeScheduledRegularReminders(taskId)
         val alarmManager = alarmManagerProvider()
@@ -261,7 +343,16 @@ class PhoneReminderScheduler(
         if (prefs.contains(key)) prefs.getLong(key, 0L) else null
     }
 
-    private fun recordScheduledRegularReminder(taskId: String, reminderId: String) {
+    private fun readScheduledRegularRemindersWithTriggers(taskId: String): Map<String, Long?> =
+        synchronized(prefsLock) {
+            val reminderIds = prefs.getStringSet(taskRemindersKey(taskId), emptySet()).orEmpty()
+            reminderIds.associateWith { reminderId ->
+                val triggerKey = regularTriggerKey(taskId, reminderId)
+                if (prefs.contains(triggerKey)) prefs.getLong(triggerKey, 0L) else null
+            }
+        }
+
+    private fun recordScheduledRegularReminder(taskId: String, reminderId: String, triggerEpochMs: Long) {
         synchronized(prefsLock) {
             val allTaskIds = prefs.getStringSet(KEY_ALL_TASK_IDS, emptySet()).orEmpty().toMutableSet()
             allTaskIds.add(taskId)
@@ -271,7 +362,23 @@ class PhoneReminderScheduler(
             prefs.edit()
                 .putStringSet(KEY_ALL_TASK_IDS, allTaskIds)
                 .putStringSet(taskKey, reminderIds)
+                .putLong(regularTriggerKey(taskId, reminderId), triggerEpochMs)
                 .commit()
+        }
+    }
+
+    private fun removeTrackedRegularReminder(taskId: String, reminderId: String) {
+        synchronized(prefsLock) {
+            val taskKey = taskRemindersKey(taskId)
+            val reminderIds = prefs.getStringSet(taskKey, emptySet()).orEmpty().toMutableSet()
+            reminderIds.remove(reminderId)
+            val editor = prefs.edit().remove(regularTriggerKey(taskId, reminderId))
+            if (reminderIds.isEmpty()) {
+                editor.remove(taskKey)
+            } else {
+                editor.putStringSet(taskKey, reminderIds)
+            }
+            editor.commit()
         }
     }
 
@@ -289,9 +396,11 @@ class PhoneReminderScheduler(
     private fun consumeScheduledRegularReminders(taskId: String): Set<String> = synchronized(prefsLock) {
         val taskKey = taskRemindersKey(taskId)
         val existing = prefs.getStringSet(taskKey, emptySet()).orEmpty().toSet()
-        prefs.edit()
-            .remove(taskKey)
-            .commit()
+        val editor = prefs.edit().remove(taskKey)
+        for (reminderId in existing) {
+            editor.remove(regularTriggerKey(taskId, reminderId))
+        }
+        editor.commit()
         existing
     }
 
@@ -344,6 +453,24 @@ class PhoneReminderScheduler(
 
         private fun taskRemindersKey(taskId: String): String = "task_$taskId"
         private fun taskSnoozeTriggerKey(taskId: String): String = "snooze_at_$taskId"
+        private fun regularTriggerKey(taskId: String, reminderId: String): String =
+            "regular_at_${taskId}_$reminderId"
+
+        fun hasPendingAlarmIntent(
+            context: Context,
+            taskId: String,
+            reminderId: String,
+        ): Boolean {
+            val intent = Intent(context, ReminderAlarmReceiver::class.java).apply {
+                data = alarmDataUri(taskId, reminderId)
+            }
+            return PendingIntent.getBroadcast(
+                context,
+                requestCodeFor(taskId, reminderId),
+                intent,
+                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
+            ) != null
+        }
 
         fun alarmDataUri(taskId: String, reminderId: String): Uri =
             Uri.parse("weardo://reminder/${Uri.encode(taskId)}/${Uri.encode(reminderId)}")
@@ -419,6 +546,10 @@ class ReminderFallbackWorker(
         val isHighPriority = inputData.getBoolean(ReminderAlarmReceiver.EXTRA_IS_HIGH_PRIORITY, false)
         val container = WearDoReminderRuntime.resolve(applicationContext)
         val task = if (container != null) {
+            container.reminderScheduler.markReminderDelivered(taskId, reminderId)
+            if (container.settingsRepository.getSyncConfig().mode.isCompanionBridgeOnly()) {
+                return Result.success()
+            }
             val resolved = container.taskRepository.getTask(taskId)
             if (resolved == null || !ReminderTriggerCalculator.isTaskEligibleForReminders(resolved)) {
                 return Result.success()

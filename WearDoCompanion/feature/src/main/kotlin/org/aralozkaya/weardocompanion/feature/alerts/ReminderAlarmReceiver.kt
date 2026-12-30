@@ -134,6 +134,7 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
         val pendingResult = goAsync()
         container.receiverScope.launch(container.ioDispatcher) {
             try {
+                container.reminderScheduler.markReminderDelivered(taskId, reminderId)
                 if (container.settingsRepository.getSyncConfig().mode.isCompanionBridgeOnly()) {
                     return@launch
                 }

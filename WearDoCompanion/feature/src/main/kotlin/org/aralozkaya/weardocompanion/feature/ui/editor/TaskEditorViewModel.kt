@@ -4,12 +4,14 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import org.aralozkaya.weardo.shared.data.repository.ConditionalUpdateResult
 import org.aralozkaya.weardo.shared.data.repository.SettingsRepository
 import org.aralozkaya.weardo.shared.data.repository.TaskRepository
 import org.aralozkaya.weardo.shared.model.ErrorMessageFormatter
@@ -56,6 +58,7 @@ data class TaskEditorUiState(
     val recurrenceUntil: Instant? = null,
     val recurrenceByMonthDay: List<Int> = emptyList(),
     val recurrenceByMonth: List<Int> = emptyList(),
+    val recurrenceExtraParts: Map<String, String> = emptyMap(),
     val exDates: List<Instant> = emptyList(),
     val rDates: List<Instant> = emptyList(),
     val parentUid: String? = null,
@@ -63,6 +66,9 @@ data class TaskEditorUiState(
     val subtasks: List<TodoTask> = emptyList(),
     val availableParents: List<TodoTask> = emptyList(),
     val extraProperties: Map<String, String> = emptyMap(),
+    val dtStamp: Instant? = null,
+    val recurrenceId: String? = null,
+    val temporalMetadata: Map<String, String> = emptyMap(),
     val etag: String? = null,
     val remoteHref: String? = null,
     val sequence: Int = 0,
@@ -70,6 +76,8 @@ data class TaskEditorUiState(
     val validationErrors: List<String> = emptyList(),
     val validationErrorEventId: Long = 0L,
     val isLoaded: Boolean = false,
+    val isInitialized: Boolean = false,
+    val loadFailed: Boolean = false,
     val isSaving: Boolean = false,
     val isDeleting: Boolean = false,
     val savedSuccessfully: Boolean = false,
@@ -89,8 +97,13 @@ class TaskEditorViewModel(
     private val _uiState = MutableStateFlow(TaskEditorUiState())
     val uiState: StateFlow<TaskEditorUiState> = _uiState.asStateFlow()
 
+    val relatedTasksFlow: Flow<List<TodoTask>> =
+        taskRepository.observeTasks(TaskFilter(includeCompleted = true))
+
     @Volatile
     private var parentUidByTaskUid: Map<String, String?> = emptyMap()
+    @Volatile
+    private var loadedBaseline: TodoTask? = null
     private val loadLock = Any()
     private var loadedKey: Pair<String?, String?>? = null
     private var isLoading = false
@@ -102,22 +115,35 @@ class TaskEditorViewModel(
 
     fun load(taskId: String?, initialParentUid: String?) {
         val normalizedKey = taskId?.takeIf { it.isNotBlank() } to initialParentUid?.takeIf { it.isNotBlank() }
+        val shouldRefreshRelated: Boolean
         val activeToken = synchronized(loadLock) {
-            if (loadedKey == normalizedKey && (_uiState.value.isLoaded || isLoading)) {
-                return
+            if (loadedKey == normalizedKey && (_uiState.value.isInitialized || isLoading)) {
+                shouldRefreshRelated = _uiState.value.isInitialized && !isLoading
+                -1L
+            } else {
+                shouldRefreshRelated = false
+                loadedKey = normalizedKey
+                isLoading = true
+                loadedBaseline = null
+                val nextToken = ++loadToken
+                _uiState.update {
+                    it.copy(
+                        isLoaded = false,
+                        isInitialized = false,
+                        loadFailed = false,
+                        validationErrors = emptyList(),
+                        savedSuccessfully = false,
+                        deletedSuccessfully = false,
+                    )
+                }
+                nextToken
             }
-            loadedKey = normalizedKey
-            isLoading = true
-            val nextToken = ++loadToken
-            _uiState.update {
-                it.copy(
-                    isLoaded = false,
-                    validationErrors = emptyList(),
-                    savedSuccessfully = false,
-                    deletedSuccessfully = false,
-                )
+        }
+        if (activeToken < 0L) {
+            if (shouldRefreshRelated) {
+                refreshRelatedTasks()
             }
-            nextToken
+            return
         }
         var launched = false
         try {
@@ -127,10 +153,31 @@ class TaskEditorViewModel(
                     val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
                     val parentMap = allTasks.associate { it.uid to it.parentUid }
 
-                    val existing = normalizedKey.first?.let { taskRepository.getTask(it) }
+                    val requestedExistingId = normalizedKey.first
+                    val existing = requestedExistingId?.let { taskRepository.getTask(it) }
+                    if (requestedExistingId != null && existing == null) {
+                        synchronized(loadLock) {
+                            if (activeToken == loadToken) {
+                                _uiState.update {
+                                    it.copy(
+                                        isLoaded = true,
+                                        isInitialized = false,
+                                        loadFailed = true,
+                                        validationErrors = listOf("Task could not be found."),
+                                        validationErrorEventId = it.validationErrorEventId + 1,
+                                    )
+                                }
+                            }
+                        }
+                        return@launch
+                    }
                     val appSettings = settingsRepository.getAppSettings()
                     val syncConfig = settingsRepository.getSyncConfig()
-                    val defaultCollectionId = syncConfig.selectedCollectionUrls.firstOrNull() ?: "local"
+                    val defaultCollectionId = if (syncConfig.mode == SyncMode.LOCAL_ONLY) {
+                        "local"
+                    } else {
+                        syncConfig.selectedCollectionUrls.firstOrNull() ?: "local"
+                    }
 
                     val nextState = if (existing != null) {
                         val parsedRrule = RecurrenceRuleCodec.parse(existing.recurrenceRule)
@@ -157,6 +204,7 @@ class TaskEditorViewModel(
                             recurrenceUntil = parsedRrule?.until,
                             recurrenceByMonthDay = parsedRrule?.byMonthDay.orEmpty(),
                             recurrenceByMonth = parsedRrule?.byMonth.orEmpty(),
+                            recurrenceExtraParts = parsedRrule?.extraParts.orEmpty(),
                             exDates = existing.exDates,
                             rDates = existing.rDates,
                             parentUid = existing.parentUid,
@@ -164,11 +212,16 @@ class TaskEditorViewModel(
                             subtasks = subtasks,
                             availableParents = eligibleParents,
                             extraProperties = existing.extraProperties,
+                            dtStamp = existing.dtStamp,
+                            recurrenceId = existing.recurrenceId,
+                            temporalMetadata = existing.temporalMetadata,
                             etag = existing.etag,
                             remoteHref = existing.remoteHref,
                             sequence = existing.sequence,
                             syncState = existing.syncState,
                             isLoaded = true,
+                            isInitialized = true,
+                            loadFailed = false,
                         )
                     } else {
                         val newId = UUID.randomUUID().toString()
@@ -196,11 +249,14 @@ class TaskEditorViewModel(
                             reminders = defaultReminders,
                             availableParents = eligibleParents,
                             isLoaded = true,
+                            isInitialized = true,
+                            loadFailed = false,
                         )
                     }
                     synchronized(loadLock) {
                         if (activeToken == loadToken) {
                             parentUidByTaskUid = parentMap
+                            loadedBaseline = existing
                             _uiState.update { current ->
                                 nextState.copy(
                                     isSaving = current.isSaving,
@@ -218,6 +274,8 @@ class TaskEditorViewModel(
                             _uiState.update {
                                 it.copy(
                                     isLoaded = true,
+                                    isInitialized = false,
+                                    loadFailed = true,
                                     validationErrors = listOf(
                                         ErrorMessageFormatter.fromThrowable(t, "Failed loading task."),
                                     ),
@@ -258,6 +316,42 @@ class TaskEditorViewModel(
         }
     }
 
+    fun refreshRelatedTasks() {
+        viewModelScope.launch(ioDispatcher) {
+            try {
+                val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+                applyRelatedTasksSnapshot(allTasks)
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+            }
+        }
+    }
+
+    fun applyRelatedTasksSnapshot(allTasks: List<TodoTask>) {
+        val parentMap = allTasks.associate { it.uid to it.parentUid }
+        synchronized(loadLock) {
+            val current = _uiState.value
+            if (!current.isInitialized) return
+            parentUidByTaskUid = parentMap
+            val updatedSubtasks = if (current.isEditingExisting) {
+                allTasks.filter { it.parentUid == current.taskUid }
+            } else {
+                current.subtasks
+            }
+            val updatedParents = eligibleParentCandidates(current.taskUid, allTasks, parentMap)
+            _uiState.update { state ->
+                if (!state.isInitialized || state.taskUid != current.taskUid) {
+                    state
+                } else {
+                    state.copy(
+                        subtasks = updatedSubtasks,
+                        availableParents = updatedParents,
+                    )
+                }
+            }
+        }
+    }
+
     private fun eligibleParentCandidates(
         currentUid: String,
         allTasks: List<TodoTask>,
@@ -273,15 +367,16 @@ class TaskEditorViewModel(
         }
 
     fun updateSummary(value: String) {
-        _uiState.update { it.copy(summary = value, validationErrors = emptyList()) }
+        _uiState.update { if (!it.isInitialized) it else it.copy(summary = value, validationErrors = emptyList()) }
     }
 
     fun updateDescription(value: String) {
-        _uiState.update { it.copy(description = value) }
+        _uiState.update { if (!it.isInitialized) it else it.copy(description = value) }
     }
 
     fun updateStatus(status: TaskStatus) {
         _uiState.update { state ->
+            if (!state.isInitialized) return@update state
             val now = nowProvider()
             val nextPercent = when (status) {
                 TaskStatus.COMPLETED -> 100
@@ -300,6 +395,7 @@ class TaskEditorViewModel(
     fun updatePercentComplete(percent: Int) {
         val clamped = TaskValidation.clampPercentComplete(percent)
         _uiState.update { state ->
+            if (!state.isInitialized) return@update state
             val nextStatus = when {
                 clamped == 100 -> TaskStatus.COMPLETED
                 state.status == TaskStatus.COMPLETED && clamped < 100 -> TaskStatus.IN_PROCESS
@@ -314,25 +410,26 @@ class TaskEditorViewModel(
     }
 
     fun updatePriority(priority: Int) {
-        _uiState.update { it.copy(priority = TaskValidation.clampPriority(priority)) }
+        _uiState.update { if (!it.isInitialized) it else it.copy(priority = TaskValidation.clampPriority(priority)) }
     }
 
     fun updateDtStart(instant: Instant?) {
-        _uiState.update { it.copy(dtStart = instant, validationErrors = emptyList()) }
+        _uiState.update { if (!it.isInitialized) it else it.copy(dtStart = instant, validationErrors = emptyList()) }
     }
 
     fun updateDue(instant: Instant?) {
-        _uiState.update { it.copy(due = instant, validationErrors = emptyList()) }
+        _uiState.update { if (!it.isInitialized) it else it.copy(due = instant, validationErrors = emptyList()) }
     }
 
     fun updateCategoryInput(input: String) {
-        _uiState.update { it.copy(categoryInput = input) }
+        _uiState.update { if (!it.isInitialized) it else it.copy(categoryInput = input) }
     }
 
     fun addCategory(raw: String = _uiState.value.categoryInput) {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return
         _uiState.update { state ->
+            if (!state.isInitialized) return@update state
             state.copy(
                 categories = TaskValidation.sanitizeCategories(state.categories + trimmed),
                 categoryInput = "",
@@ -342,12 +439,14 @@ class TaskEditorViewModel(
 
     fun removeCategory(category: String) {
         _uiState.update { state ->
+            if (!state.isInitialized) return@update state
             state.copy(categories = state.categories.filterNot { it == category })
         }
     }
 
     fun updateRecurrenceFrequency(frequency: RecurrenceFrequency?) {
         _uiState.update { state ->
+            if (!state.isInitialized) return@update state
             if (frequency == null) {
                 state.copy(
                     recurrenceFrequency = null,
@@ -356,6 +455,7 @@ class TaskEditorViewModel(
                     recurrenceUntil = null,
                     recurrenceByMonthDay = emptyList(),
                     recurrenceByMonth = emptyList(),
+                    recurrenceExtraParts = emptyMap(),
                 )
             } else {
                 val transitioned = RecurrenceRuleCodec.transitionFrequency(
@@ -367,6 +467,7 @@ class TaskEditorViewModel(
                         byDay = state.recurrenceByDay,
                         byMonthDay = state.recurrenceByMonthDay,
                         byMonth = state.recurrenceByMonth,
+                        extraParts = state.recurrenceExtraParts,
                     ),
                     targetFrequency = frequency,
                 )
@@ -375,18 +476,20 @@ class TaskEditorViewModel(
                     recurrenceByDay = transitioned.byDay,
                     recurrenceByMonthDay = transitioned.byMonthDay,
                     recurrenceByMonth = transitioned.byMonth,
+                    recurrenceExtraParts = transitioned.extraParts,
                 )
             }
         }
     }
 
     fun updateRecurrenceInterval(interval: Int) {
-        _uiState.update { it.copy(recurrenceInterval = interval.coerceAtLeast(1)) }
+        _uiState.update { if (!it.isInitialized) it else it.copy(recurrenceInterval = interval.coerceAtLeast(1)) }
     }
 
     fun toggleRecurrenceWeekday(dayCode: String) {
         val normalized = dayCode.trim().uppercase()
         _uiState.update { state ->
+            if (!state.isInitialized) return@update state
             val next = if (normalized in state.recurrenceByDay) {
                 state.recurrenceByDay - normalized
             } else {
@@ -397,31 +500,40 @@ class TaskEditorViewModel(
     }
 
     fun updateRecurrenceCount(count: Int?) {
-        _uiState.update { it.copy(recurrenceCount = count?.takeIf { c -> c > 0 }) }
+        _uiState.update { if (!it.isInitialized) it else it.copy(recurrenceCount = count?.takeIf { c -> c > 0 }) }
     }
 
     fun addExDate(instant: Instant) {
         _uiState.update { state ->
+            if (!state.isInitialized) return@update state
             if (instant in state.exDates) state else state.copy(exDates = state.exDates + instant)
         }
     }
 
     fun removeExDate(instant: Instant) {
-        _uiState.update { state -> state.copy(exDates = state.exDates - instant) }
+        _uiState.update { state ->
+            if (!state.isInitialized) return@update state
+            state.copy(exDates = state.exDates - instant)
+        }
     }
 
     fun addRDate(instant: Instant) {
         _uiState.update { state ->
+            if (!state.isInitialized) return@update state
             if (instant in state.rDates) state else state.copy(rDates = state.rDates + instant)
         }
     }
 
     fun removeRDate(instant: Instant) {
-        _uiState.update { state -> state.copy(rDates = state.rDates - instant) }
+        _uiState.update { state ->
+            if (!state.isInitialized) return@update state
+            state.copy(rDates = state.rDates - instant)
+        }
     }
 
     fun selectParent(parentUid: String?) {
         _uiState.update { state ->
+            if (!state.isInitialized) return@update state
             val sanitized = TaskValidation.sanitizeParentUid(state.taskUid, parentUid)
             if (sanitized != null &&
                 TaskValidation.wouldCreateParentCycle(state.taskUid, sanitized, parentUidByTaskUid)
@@ -442,6 +554,7 @@ class TaskEditorViewModel(
         action: ReminderAction = ReminderAction.DISPLAY,
     ) {
         _uiState.update { state ->
+            if (!state.isInitialized) return@update state
             val reminder = TaskReminder(
                 id = UUID.randomUUID().toString(),
                 offsetMinutes = offsetMinutes,
@@ -455,6 +568,7 @@ class TaskEditorViewModel(
 
     fun updateReminder(index: Int, transform: (TaskReminder) -> TaskReminder) {
         _uiState.update { state ->
+            if (!state.isInitialized) return@update state
             if (index !in state.reminders.indices) return@update state
             val updated = state.reminders.toMutableList()
             updated[index] = transform(updated[index])
@@ -463,7 +577,7 @@ class TaskEditorViewModel(
     }
 
     fun setReminderRelativeOffset(index: Int, offsetMinutes: Int) {
-        updateReminder(index) { it.copy(offsetMinutes = offsetMinutes, triggerAt = null) }
+        updateReminder(index) { it.copy(offsetMinutes = offsetMinutes, offsetSeconds = null, triggerAt = null) }
     }
 
     fun setReminderRelation(index: Int, relation: ReminderRelation) {
@@ -472,17 +586,19 @@ class TaskEditorViewModel(
 
     fun removeReminder(reminderId: String) {
         _uiState.update { state ->
+            if (!state.isInitialized) return@update state
             state.copy(reminders = state.reminders.filterNot { it.id == reminderId })
         }
     }
 
     fun saveTask() {
         val candidate: TodoTask
+        val baselineSnapshot: TodoTask?
         val activeSaveToken: Long
         synchronized(saveLock) {
-            if (inFlightSave || _uiState.value.isSaving || _uiState.value.deletedSuccessfully) return
-            inFlightSave = true
             val state = _uiState.value
+            if (!state.isInitialized || inFlightSave || state.isSaving || state.deletedSuccessfully) return
+            inFlightSave = true
             _uiState.update { it.copy(isSaving = true, validationErrors = emptyList()) }
             try {
                 val rruleString = state.recurrenceFrequency?.let { freq ->
@@ -495,6 +611,7 @@ class TaskEditorViewModel(
                             byDay = state.recurrenceByDay,
                             byMonthDay = state.recurrenceByMonthDay,
                             byMonth = state.recurrenceByMonth,
+                            extraParts = state.recurrenceExtraParts,
                         ),
                     )
                 }
@@ -522,6 +639,9 @@ class TaskEditorViewModel(
                     extraProperties = state.extraProperties,
                     sequence = state.sequence,
                     remoteHref = state.remoteHref,
+                    dtStamp = state.dtStamp,
+                    recurrenceId = state.recurrenceId,
+                    temporalMetadata = state.temporalMetadata,
                 )
 
                 val errors = TaskValidation.validate(built).toMutableList()
@@ -543,6 +663,7 @@ class TaskEditorViewModel(
                     return
                 }
                 candidate = built
+                baselineSnapshot = if (state.isEditingExisting) loadedBaseline else null
                 activeSaveToken = ++saveToken
             } catch (t: Throwable) {
                 inFlightSave = false
@@ -555,7 +676,31 @@ class TaskEditorViewModel(
         try {
             val job = viewModelScope.launch(ioDispatcher) {
                 try {
-                    val saved = taskRepository.upsertLocalTask(candidate)
+                    val saved = if (baselineSnapshot != null) {
+                        when (val updateResult = taskRepository.updateLocalTaskIfUnchanged(baselineSnapshot, candidate)) {
+                            is ConditionalUpdateResult.Updated -> updateResult.task
+                            ConditionalUpdateResult.StaleOrDeleted -> {
+                                synchronized(saveLock) {
+                                    if (activeSaveToken == saveToken) {
+                                        _uiState.update {
+                                            it.copy(
+                                                validationErrors = listOf(
+                                                    "Task changed while you were editing. Reopen it to avoid overwriting newer changes.",
+                                                ),
+                                                validationErrorEventId = it.validationErrorEventId + 1,
+                                            )
+                                        }
+                                    }
+                                }
+                                return@launch
+                            }
+                        }
+                    } else {
+                        taskRepository.upsertLocalTask(candidate)
+                    }
+                    synchronized(loadLock) {
+                        loadedBaseline = saved
+                    }
                     reminderScheduler.scheduleTaskReminders(saved)
                     val syncConfig = settingsRepository.getSyncConfig()
                     if (syncConfig.mode != SyncMode.LOCAL_ONLY) {

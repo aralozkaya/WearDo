@@ -181,11 +181,21 @@ class TaskListViewModel(
             QuickTaskFilter.OPEN -> false
             else -> snapshot.appSettings.showCompletedTasks
         }
+        val categories = snapshot.tasks
+            .flatMap { it.categories }
+            .distinct()
+            .sortedBy { it.lowercase() }
+        val effectiveSelectedCategory = params.selectedCategory?.takeIf { selected ->
+            categories.any { it.equals(selected, ignoreCase = true) }
+        }
+        if (params.selectedCategory != null && effectiveSelectedCategory == null) {
+            selectedCategoryFlow.compareAndSet(params.selectedCategory, null)
+        }
         val baseFiltered = PriorityStatusUtils.filterAndSort(
             tasks = snapshot.tasks,
             filter = TaskFilter(
                 includeCompleted = includeCompleted,
-                category = params.selectedCategory,
+                category = effectiveSelectedCategory,
                 searchQuery = params.searchQuery,
                 sortOrder = effectiveSortOrder,
             ),
@@ -197,10 +207,6 @@ class TaskListViewModel(
             QuickTaskFilter.DUE_TODAY -> baseFiltered.filter { DateTimeUtils.isDueToday(it, now, zoneId) }
             QuickTaskFilter.HIGH_PRIORITY -> baseFiltered.filter { ReminderTriggerCalculator.isHighPriority(it) }
         }
-        val categories = snapshot.tasks
-            .flatMap { it.categories }
-            .distinct()
-            .sortedBy { it.lowercase() }
         val subtaskCounts = snapshot.tasks
             .mapNotNull { it.parentUid?.takeIf { p -> p.isNotBlank() } }
             .groupingBy { it }
@@ -212,7 +218,7 @@ class TaskListViewModel(
             subtaskCountsByParentUid = subtaskCounts,
             quickFilter = params.quickFilter,
             searchQuery = params.searchQuery,
-            selectedCategory = params.selectedCategory,
+            selectedCategory = effectiveSelectedCategory,
             availableCategories = categories,
             sortOrder = effectiveSortOrder,
             showCompletedTasks = snapshot.appSettings.showCompletedTasks,
@@ -289,6 +295,7 @@ class TaskListViewModel(
                                             rawMessage = outcome.reason,
                                             fallback = "Failed syncing task changes.",
                                         )
+                                        scheduleRemindersAsync()
                                     }
                                 }
                             } catch (t: Throwable) {
@@ -320,8 +327,12 @@ class TaskListViewModel(
     private fun scheduleRemindersAsync() {
         viewModelScope.launch(ioDispatcher) {
             try {
-                val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
-                reminderScheduler.syncSchedules(allTasks)
+                if (settingsRepository.getSyncConfig().mode.isCompanionBridgeOnly()) {
+                    reminderScheduler.syncSchedules(emptyList())
+                } else {
+                    val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+                    reminderScheduler.syncSchedules(allTasks)
+                }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 emitThrowableError(t, "Failed updating reminders.")
@@ -405,6 +416,7 @@ class TaskListViewModel(
                                             rawMessage = outcome.reason,
                                             fallback = "Sync failed.",
                                         )
+                                        scheduleRemindersAsync()
                                     }
                                 }
                             }
@@ -419,12 +431,14 @@ class TaskListViewModel(
                                             rawMessage = outcome.message,
                                             fallback = "Conflict resolution completed with conflicts.",
                                         )
+                                        scheduleRemindersAsync()
                                     }
                                     is SyncOutcome.Failure -> {
                                         emitErrorMessage(
                                             rawMessage = outcome.reason,
                                             fallback = "Failed resolving conflict.",
                                         )
+                                        scheduleRemindersAsync()
                                     }
                                 }
                             }
@@ -439,12 +453,14 @@ class TaskListViewModel(
                                             rawMessage = outcome.message,
                                             fallback = "Conflict resolution completed with conflicts.",
                                         )
+                                        scheduleRemindersAsync()
                                     }
                                     is SyncOutcome.Failure -> {
                                         emitErrorMessage(
                                             rawMessage = outcome.reason,
                                             fallback = "Failed accepting server task.",
                                         )
+                                        scheduleRemindersAsync()
                                     }
                                 }
                             }
@@ -526,23 +542,40 @@ class TaskListViewModel(
     fun importIcs(uri: Uri) {
         viewModelScope.launch(ioDispatcher) {
             try {
-                val targetCollection = settingsRepository.getSyncConfig()
-                    .selectedCollectionUrls.firstOrNull() ?: "local"
-                when (val result = icsFileService.importFromUri(uri, targetCollection)) {
-                    is IcsImportResult.Imported -> {
-                        val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
-                        reminderScheduler.syncSchedules(allTasks)
-                        emitStatusMessage("Imported ${result.count} task(s) from .ics file.")
-                    }
-                    IcsImportResult.NoTasksFound -> {
-                        emitStatusMessage("No VTODO tasks found in the selected .ics file.")
-                    }
-                    is IcsImportResult.Failed -> {
-                        val detail = ErrorMessageFormatter.normalizeUserError(
-                            rawMessage = result.message,
-                            fallback = "Unable to import .ics file.",
+                settingsRepository.withAccountScope {
+                    val config = settingsRepository.getSyncConfig()
+                    if (config.mode.isCompanionBridgeOnly()) {
+                        emitErrorMessage(
+                            rawMessage = "Importing .ics files is disabled in DAVx⁵ companion bridge mode.",
+                            fallback = "Import failed.",
                         )
-                        emitErrorMessage("Import failed: $detail", "Import failed.")
+                        return@withAccountScope
+                    }
+                    val targetCollection = if (config.mode == SyncMode.LOCAL_ONLY) {
+                        "local"
+                    } else {
+                        config.selectedCollectionUrls.firstOrNull() ?: "local"
+                    }
+                    when (val result = icsFileService.importFromUri(uri, targetCollection)) {
+                        is IcsImportResult.Imported -> {
+                            if (settingsRepository.getSyncConfig().mode.isCompanionBridgeOnly()) {
+                                reminderScheduler.syncSchedules(emptyList())
+                            } else {
+                                val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+                                reminderScheduler.syncSchedules(allTasks)
+                            }
+                            emitStatusMessage("Imported ${result.count} task(s) from .ics file.")
+                        }
+                        IcsImportResult.NoTasksFound -> {
+                            emitStatusMessage("No VTODO tasks found in the selected .ics file.")
+                        }
+                        is IcsImportResult.Failed -> {
+                            val detail = ErrorMessageFormatter.normalizeUserError(
+                                rawMessage = result.message,
+                                fallback = "Unable to import .ics file.",
+                            )
+                            emitErrorMessage("Import failed: $detail", "Import failed.")
+                        }
                     }
                 }
             } catch (t: Throwable) {

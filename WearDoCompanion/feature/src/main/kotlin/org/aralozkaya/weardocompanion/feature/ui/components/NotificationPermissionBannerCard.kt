@@ -40,17 +40,23 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import org.aralozkaya.weardocompanion.feature.ui.WearDoTestTags
 
-fun isPostNotificationsGranted(context: Context): Boolean =
-    Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+fun isPostNotificationsGranted(context: Context): Boolean {
+    val notificationsEnabled = NotificationManagerCompat.from(context).areNotificationsEnabled()
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.POST_NOTIFICATIONS,
-        ) == PackageManager.PERMISSION_GRANTED
+        ) == PackageManager.PERMISSION_GRANTED && notificationsEnabled
+    } else {
+        notificationsEnabled
+    }
+}
 
 fun buildAppNotificationSettingsIntent(context: Context): Intent =
     Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
@@ -114,8 +120,13 @@ fun rememberNotificationPermissionState(): NotificationPermissionState {
     }
 
     val requestOrOpenSettings: () -> Unit = {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !isPostNotificationsGranted(context)) {
-            if (permanentlyDenied || context.findActivity() == null) {
+        if (!isPostNotificationsGranted(context)) {
+            val needsRuntimePermission = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS,
+                ) != PackageManager.PERMISSION_GRANTED
+            if (!needsRuntimePermission || permanentlyDenied || context.findActivity() == null) {
                 openSettings()
             } else {
                 val launched = runCatching {
@@ -183,7 +194,9 @@ fun NotificationPermissionBannerCard(
                     colors = ButtonDefaults.textButtonColors(
                         contentColor = MaterialTheme.colorScheme.onErrorContainer,
                     ),
-                    modifier = Modifier.heightIn(min = 48.dp),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag(WearDoTestTags.BTN_NOTIFICATION_BANNER_SETTINGS),
                 ) {
                     Text("Settings")
                 }

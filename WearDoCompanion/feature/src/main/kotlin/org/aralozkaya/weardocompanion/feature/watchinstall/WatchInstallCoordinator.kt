@@ -132,9 +132,9 @@ class WatchInstallCoordinator(
                     }
 
                     val installedNodeIds = client.getNodesWithCapability(WearDataLayerContract.CAPABILITY_WATCH_INSTALLED)
+                    autoPromptedNodeIds.removeAll(installedNodeIds)
                     val missingNodes = connectedNodes.filter { it.id !in installedNodeIds }
                     if (missingNodes.isEmpty()) {
-                        autoPromptedNodeIds.removeAll(installedNodeIds)
                         dismissedInSession = false
                         val state = WatchInstallState.AlreadyInstalled(
                             nodeNames = connectedNodes.map { it.displayName.ifBlank { it.id } },

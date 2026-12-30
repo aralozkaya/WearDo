@@ -238,6 +238,38 @@ class WatchInstallCoordinatorTest {
     }
 
     @Test
+    fun partialInstall_prunesInstalledWatchFromAutoPromptCache_evenWhileAnotherWatchRemainsUninstalled(): Unit =
+        runBlocking {
+            val watchA = WatchNode("node-a", "Watch A", isNearby = true)
+            val watchB = WatchNode("node-b", "Watch B", isNearby = true)
+            var installed = emptySet<String>()
+            val prompted = mutableListOf<String>()
+            val client = object : WatchInstallClient {
+                override suspend fun getConnectedWatchNodes(): List<WatchNode> = listOf(watchA, watchB)
+                override suspend fun getNodesWithCapability(capability: String): Set<String> = installed
+                override suspend fun launchWatchPlayStore(nodeId: String, packageName: String) {
+                    prompted += nodeId
+                }
+            }
+            val coordinator = WatchInstallCoordinator(client, Dispatchers.IO)
+
+            // Both A and B lack the app -> both prompted once
+            coordinator.checkAndPromptIfNeeded(forcePrompt = false)
+            assertThat(prompted).containsExactly("node-a", "node-b")
+            prompted.clear()
+
+            // A installs while B stays uninstalled -> A must be pruned from autoPromptedNodeIds
+            installed = setOf("node-a")
+            coordinator.checkAndPromptIfNeeded(forcePrompt = false)
+            assertThat(prompted).isEmpty()
+
+            // A later uninstalls while B is still uninstalled -> A must be auto-prompted again, B stays cached
+            installed = emptySet()
+            coordinator.checkAndPromptIfNeeded(forcePrompt = false)
+            assertThat(prompted).containsExactly("node-a")
+        }
+
+    @Test
     fun clientApiException_transitionsOutOfCheckingToUnavailable_andRecoversOnRetry() = runBlocking {
         var shouldThrowOnNodes = true
         var shouldThrowOnCapability = false

@@ -639,6 +639,217 @@ class CompanionDataLayerSyncTest {
         assertThat(container.taskRepository.getTask(task.id)?.collectionId).isEqualTo("local")
     }
 
+    @Test
+    fun handler_prefersMatchingLocalRowOverRemoteSameUid_andRejectsAmbiguousUidMatch(): Unit = runBlocking {
+        val remoteCol = "https://cloud.example.com/dav/tasks/"
+        container.taskRepository.upsertLocalTask(
+            TodoTask(
+                id = "local-row-1",
+                uid = "dup-uid",
+                collectionId = "local",
+                summary = "Local Original",
+                syncState = SyncState.PENDING_CREATE,
+                updatedAt = fixedNow,
+            ),
+        )
+        container.taskRepository.applyRemoteSyncResult(
+            collectionId = remoteCol,
+            remoteTasks = listOf(
+                TodoTask(
+                    id = "remote-row-1",
+                    uid = "dup-uid",
+                    collectionId = remoteCol,
+                    summary = "Remote Original",
+                    etag = "\"er1\"",
+                    remoteHref = "${remoteCol}dup-uid.ics",
+                    syncState = SyncState.SYNCED,
+                    updatedAt = fixedNow,
+                ),
+            ),
+        )
+
+        val updateLocalPayload = WearTaskMutationPayload(
+            operation = MutationOperation.UPDATE.name,
+            taskId = "local-row-1",
+            taskUid = "dup-uid",
+            collectionId = "local",
+            task = TodoTask(
+                id = "local-row-1",
+                uid = "dup-uid",
+                collectionId = "local",
+                summary = "Local Updated",
+                syncState = SyncState.PENDING_UPDATE,
+                updatedAt = fixedNow.plusSeconds(5),
+            ),
+            createdAtEpochMs = fixedNow.plusSeconds(5).toEpochMilli(),
+        )
+        assertThat(
+            container.dataLayerSyncHandler.onTaskMutationReceived(
+                WearDataLayerCodec.encodeTaskMutation(updateLocalPayload),
+                peerId = "watch-a",
+            ),
+        ).isTrue()
+        assertThat(container.taskRepository.getTask("local-row-1")?.summary).isEqualTo("Local Updated")
+        assertThat(container.taskRepository.getTask("remote-row-1")?.summary).isEqualTo("Remote Original")
+
+        // Unknown row ID with duplicate UID across local + remote must be rejected as ambiguous
+        val ambiguousPayload = updateLocalPayload.copy(
+            taskId = "unknown-watch-id",
+            task = updateLocalPayload.task!!.copy(id = "unknown-watch-id", summary = "Ambiguous"),
+        )
+        assertThat(
+            container.dataLayerSyncHandler.onTaskMutationReceived(
+                WearDataLayerCodec.encodeTaskMutation(ambiguousPayload),
+                peerId = "watch-a",
+            ),
+        ).isFalse()
+        assertThat(container.taskRepository.getTask("local-row-1")?.summary).isEqualTo("Local Updated")
+        assertThat(container.taskRepository.getTask("remote-row-1")?.summary).isEqualTo("Remote Original")
+    }
+
+    @Test
+    fun handler_persistsIdempotentReceiptsPerPeer_andPreventsStaleRedeliveryOverwrite(): Unit = runBlocking {
+        val store = org.aralozkaya.weardocompanion.feature.sync.SharedPreferencesRelayReceiptStore(context)
+        val handler1 = org.aralozkaya.weardocompanion.feature.sync.CompanionDataLayerSyncHandler(
+            taskRepository = container.taskRepository,
+            settingsRepository = container.settingsRepository,
+            syncCoordinator = container.syncCoordinator,
+            reminderScheduler = container.reminderScheduler,
+            dmfsTasksBridge = container.dmfsTasksBridge,
+            receiptStore = store,
+        )
+        val task = TodoTask(
+            id = "idem-1",
+            uid = "uid-idem-1",
+            collectionId = "local",
+            summary = "Initial Watch Create",
+            updatedAt = fixedNow,
+        )
+        val createJson = WearDataLayerCodec.encodeTaskMutation(
+            WearTaskMutationPayload(
+                operation = MutationOperation.CREATE.name,
+                taskId = task.id,
+                taskUid = task.uid,
+                collectionId = "local",
+                task = task,
+                createdAtEpochMs = fixedNow.toEpochMilli(),
+                mutationSeqId = 77L,
+            ),
+        )
+        val firstReceipt = handler1.onTaskMutationReceivedWithReceipt(createJson, peerId = "watch-1")
+        assertThat(firstReceipt).isNotNull()
+
+        // Phone user edits and deletes the task before watch retries CREATE seqId 77
+        container.taskRepository.upsertLocalTask(task.copy(summary = "Phone Edit"))
+        container.taskRepository.deleteLocalTask(task.id)
+        assertThat(container.taskRepository.getTask(task.id)).isNull()
+
+        // New handler instance using same SharedPreferences store returns cached receipt without resurrecting
+        val handler2 = org.aralozkaya.weardocompanion.feature.sync.CompanionDataLayerSyncHandler(
+            taskRepository = container.taskRepository,
+            settingsRepository = container.settingsRepository,
+            syncCoordinator = container.syncCoordinator,
+            reminderScheduler = container.reminderScheduler,
+            dmfsTasksBridge = container.dmfsTasksBridge,
+            receiptStore = store,
+        )
+        val retryReceipt = handler2.onTaskMutationReceivedWithReceipt(createJson, peerId = "watch-1")
+        assertThat(retryReceipt).isEqualTo(firstReceipt)
+        assertThat(container.taskRepository.getTask(task.id)).isNull()
+
+        // Different peerId is isolated from watch-1's cached receipt
+        val otherPeerReceipt = handler2.onTaskMutationReceivedWithReceipt(createJson, peerId = "watch-2")
+        assertThat(otherPeerReceipt).isNotNull()
+        assertThat(container.taskRepository.getTask(task.id)?.summary).isEqualTo("Initial Watch Create")
+    }
+
+    @Test
+    fun handler_rejectsStaleDeleteWithMismatchedEtag_andAcceptsMatchingOrNullEtag(): Unit = runBlocking {
+        val col = "https://cloud.example.com/dav/tasks/"
+        container.taskRepository.applyRemoteSyncResult(
+            collectionId = col,
+            remoteTasks = listOf(
+                TodoTask(
+                    id = "etag-del-1",
+                    uid = "uid-etag-del-1",
+                    collectionId = col,
+                    summary = "Server v2",
+                    etag = "\"e2\"",
+                    remoteHref = "${col}etag-del-1.ics",
+                    syncState = SyncState.SYNCED,
+                    updatedAt = fixedNow,
+                ),
+            ),
+        )
+        val staleDelete = WearDataLayerCodec.encodeTaskMutation(
+            WearTaskMutationPayload(
+                operation = MutationOperation.DELETE.name,
+                taskId = "etag-del-1",
+                taskUid = "uid-etag-del-1",
+                collectionId = col,
+                expectedEtag = "\"e1\"",
+                createdAtEpochMs = fixedNow.toEpochMilli(),
+                mutationSeqId = 55L,
+            ),
+        )
+        assertThat(container.dataLayerSyncHandler.onTaskMutationReceivedWithReceipt(staleDelete, "watch-1")).isNull()
+        assertThat(container.taskRepository.getTask("etag-del-1")?.syncState).isEqualTo(SyncState.SYNCED)
+        assertThat(container.taskRepository.getPendingOperations()).isEmpty()
+
+        val matchingDelete = WearDataLayerCodec.encodeTaskMutation(
+            WearTaskMutationPayload(
+                operation = MutationOperation.DELETE.name,
+                taskId = "etag-del-1",
+                taskUid = "uid-etag-del-1",
+                collectionId = col,
+                expectedEtag = "\"e2\"",
+                createdAtEpochMs = fixedNow.toEpochMilli(),
+                mutationSeqId = 56L,
+            ),
+        )
+        assertThat(container.dataLayerSyncHandler.onTaskMutationReceivedWithReceipt(matchingDelete, "watch-1")).isNotNull()
+        assertThat(container.taskRepository.getTask("etag-del-1")?.syncState).isEqualTo(SyncState.PENDING_DELETE)
+    }
+
+    @Test
+    fun listenerService_onRequest_catchesRepositoryExceptionAndFailsTaskCleanly(): Unit = runBlocking {
+        val throwingRepo = object : org.aralozkaya.weardo.shared.data.repository.TaskRepository by container.taskRepository {
+            override suspend fun upsertLocalTask(task: TodoTask): TodoTask {
+                throw IllegalStateException("Simulated repo failure")
+            }
+        }
+        val failingHandler = org.aralozkaya.weardocompanion.feature.sync.CompanionDataLayerSyncHandler(
+            taskRepository = throwingRepo,
+            settingsRepository = container.settingsRepository,
+            syncCoordinator = container.syncCoordinator,
+            reminderScheduler = container.reminderScheduler,
+            dmfsTasksBridge = container.dmfsTasksBridge,
+        )
+        val failingContainer = object : org.aralozkaya.weardocompanion.feature.di.WearDoAppContainer by container {
+            override val dataLayerSyncHandler = failingHandler
+        }
+        WearDoReminderRuntime.containerProvider = { failingContainer }
+        val service = Robolectric.buildService(CompanionWearableListenerService::class.java).create().get()
+        val payload = WearDataLayerCodec.encodeTaskMutation(
+            WearTaskMutationPayload(
+                operation = MutationOperation.CREATE.name,
+                taskId = "boom-1",
+                taskUid = "uid-boom-1",
+                collectionId = "local",
+                task = TodoTask(id = "boom-1", uid = "uid-boom-1", collectionId = "local", summary = "Boom"),
+                createdAtEpochMs = fixedNow.toEpochMilli(),
+                mutationSeqId = 123L,
+            ),
+        ).toByteArray(StandardCharsets.UTF_8)
+
+        val rpcTask = service.onRequest("watch-1", WearDataLayerContract.PATH_TASK_MUTATION, payload)
+        container.awaitIdleReceivers()
+
+        assertThat(rpcTask.isComplete).isTrue()
+        assertThat(rpcTask.isSuccessful).isFalse()
+        assertThat(rpcTask.exception).hasMessageThat().contains("Simulated repo failure")
+    }
+
     private fun fakeMessageEvent(path: String, data: ByteArray): MessageEvent = object : MessageEvent {
         override fun getRequestId(): Int = 1
         override fun getPath(): String = path

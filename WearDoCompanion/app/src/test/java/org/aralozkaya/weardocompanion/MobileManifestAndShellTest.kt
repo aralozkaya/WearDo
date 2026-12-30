@@ -189,4 +189,20 @@ END:VCALENDAR</C:calendar-data>
             org.aralozkaya.weardo.shared.sync.WearDoSyncRuntime.coordinatorProvider = previousProvider
         }
     }
+
+    @Test
+    @Config(sdk = [31])
+    fun isPostNotificationsGranted_onApi31_checksNotificationManagerEnabled() {
+        val app = ApplicationProvider.getApplicationContext<WearDoCompanionApplication>()
+        val shadowNotif = shadowOf(app.getSystemService(android.app.NotificationManager::class.java)!!)
+        shadowNotif.setNotificationsEnabled(false)
+        assertThat(
+            org.aralozkaya.weardocompanion.feature.ui.components.isPostNotificationsGranted(app),
+        ).isFalse()
+
+        shadowNotif.setNotificationsEnabled(true)
+        assertThat(
+            org.aralozkaya.weardocompanion.feature.ui.components.isPostNotificationsGranted(app),
+        ).isTrue()
+    }
 }

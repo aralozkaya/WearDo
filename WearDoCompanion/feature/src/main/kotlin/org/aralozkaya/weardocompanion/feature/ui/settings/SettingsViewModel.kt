@@ -23,6 +23,7 @@ import org.aralozkaya.weardo.shared.model.TaskFilter
 import org.aralozkaya.weardo.shared.model.TaskSortOrder
 import org.aralozkaya.weardo.shared.model.TaskValidation
 import org.aralozkaya.weardo.shared.model.ThemeMode
+import org.aralozkaya.weardo.shared.model.isCompanionBridgeOnly
 import org.aralozkaya.weardocompanion.feature.alerts.ReminderScheduler
 import org.aralozkaya.weardocompanion.feature.ics.IcsExportResult
 import org.aralozkaya.weardocompanion.feature.ics.IcsFileService
@@ -35,6 +36,7 @@ data class SettingsUiState(
     val watchInstallState: WatchInstallState = WatchInstallState.Idle,
     val canScheduleExactAlarms: Boolean = true,
     val statusMessage: String? = null,
+    val statusMessageEpoch: Long = 0L,
     val isImporting: Boolean = false,
     val isExporting: Boolean = false,
     val syncMode: SyncMode = SyncMode.LOCAL_ONLY,
@@ -51,7 +53,7 @@ class SettingsViewModel(
 
     private val settingsMutex = Mutex()
     private val exactAlarmAllowedFlow = MutableStateFlow(reminderScheduler.canScheduleExactAlarms())
-    private val statusMessageFlow = MutableStateFlow<String?>(null)
+    private val statusMessageFlow = MutableStateFlow<Pair<Long, String?>>(0L to null)
     private val isImportingFlow = MutableStateFlow(false)
     private val isExportingFlow = MutableStateFlow(false)
     private val statusLock = Any()
@@ -70,15 +72,16 @@ class SettingsViewModel(
             statusMessageFlow,
             isImportingFlow,
             isExportingFlow,
-        ) { status, isImporting, isExporting ->
-            Triple(status, isImporting, isExporting)
+        ) { statusEntry, isImporting, isExporting ->
+            Triple(statusEntry, isImporting, isExporting)
         },
-    ) { base, (status, isImporting, isExporting) ->
+    ) { base, (statusEntry, isImporting, isExporting) ->
         SettingsUiState(
             appSettings = base.appSettings,
             watchInstallState = base.watchState,
             canScheduleExactAlarms = base.exactAllowed,
-            statusMessage = status,
+            statusMessage = statusEntry.second,
+            statusMessageEpoch = statusEntry.first,
             isImporting = isImporting,
             isExporting = isExporting,
             syncMode = base.syncMode,
@@ -89,7 +92,8 @@ class SettingsViewModel(
         initialValue = SettingsUiState(
             watchInstallState = watchInstallCoordinator.state.value,
             canScheduleExactAlarms = exactAlarmAllowedFlow.value,
-            statusMessage = statusMessageFlow.value,
+            statusMessage = statusMessageFlow.value.second,
+            statusMessageEpoch = statusMessageFlow.value.first,
             isImporting = isImportingFlow.value,
             isExporting = isExportingFlow.value,
         ),
@@ -136,15 +140,16 @@ class SettingsViewModel(
 
     private fun publishStatus(message: String?) {
         synchronized(statusLock) {
-            statusEpoch++
-            statusMessageFlow.value = message
+            val nextEpoch = ++statusEpoch
+            statusMessageFlow.value = nextEpoch to message
         }
     }
 
     private fun clearStatusIfUnchanged(epochAtStart: Long) {
         synchronized(statusLock) {
             if (statusEpoch == epochAtStart) {
-                statusMessageFlow.value = null
+                val nextEpoch = ++statusEpoch
+                statusMessageFlow.value = nextEpoch to null
             }
         }
     }
@@ -189,18 +194,32 @@ class SettingsViewModel(
         viewModelScope.launch(ioDispatcher) {
             isImportingFlow.value = true
             try {
-                val collectionId = settingsRepository.getSyncConfig()
-                    .selectedCollectionUrls.firstOrNull() ?: "local"
-                when (val result = icsFileService.importFromUri(uri, collectionId)) {
-                    is IcsImportResult.Imported -> {
-                        val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
-                        reminderScheduler.syncSchedules(allTasks)
-                        publishStatus("Imported ${result.count} task(s) from .ics file.")
+                settingsRepository.withAccountScope {
+                    val config = settingsRepository.getSyncConfig()
+                    if (config.mode.isCompanionBridgeOnly()) {
+                        publishStatus("Import failed: disabled in DAVx⁵ companion bridge mode.")
+                        return@withAccountScope
                     }
-                    IcsImportResult.NoTasksFound ->
-                        publishStatus("No VTODO tasks found in the selected .ics file.")
-                    is IcsImportResult.Failed ->
-                        publishStatus("Import failed: ${result.message}")
+                    val collectionId = if (config.mode == SyncMode.LOCAL_ONLY) {
+                        "local"
+                    } else {
+                        config.selectedCollectionUrls.firstOrNull() ?: "local"
+                    }
+                    when (val result = icsFileService.importFromUri(uri, collectionId)) {
+                        is IcsImportResult.Imported -> {
+                            if (settingsRepository.getSyncConfig().mode.isCompanionBridgeOnly()) {
+                                reminderScheduler.syncSchedules(emptyList())
+                            } else {
+                                val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+                                reminderScheduler.syncSchedules(allTasks)
+                            }
+                            publishStatus("Imported ${result.count} task(s) from .ics file.")
+                        }
+                        IcsImportResult.NoTasksFound ->
+                            publishStatus("No VTODO tasks found in the selected .ics file.")
+                        is IcsImportResult.Failed ->
+                            publishStatus("Import failed: ${result.message}")
+                    }
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
@@ -233,5 +252,9 @@ class SettingsViewModel(
 
     fun clearStatusMessage() {
         publishStatus(null)
+    }
+
+    fun clearStatusMessage(epoch: Long) {
+        clearStatusIfUnchanged(epoch)
     }
 }

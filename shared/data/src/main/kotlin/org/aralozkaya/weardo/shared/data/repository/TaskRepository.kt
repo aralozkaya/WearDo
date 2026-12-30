@@ -62,6 +62,17 @@ enum class StageRecreationResult {
     DESTINATION_OCCUPIED,
 }
 
+enum class ConditionalDeleteResult {
+    DELETED,
+    NOT_FOUND,
+    ETAG_MISMATCH,
+}
+
+sealed interface ConditionalUpdateResult {
+    data class Updated(val task: TodoTask) : ConditionalUpdateResult
+    data object StaleOrDeleted : ConditionalUpdateResult
+}
+
 interface TaskRepository {
     fun observeTasks(filter: TaskFilter = TaskFilter()): Flow<List<TodoTask>>
     fun observeTask(id: String): Flow<TodoTask?>
@@ -78,8 +89,27 @@ interface TaskRepository {
     fun observeSubtasks(parentUid: String): Flow<List<TodoTask>>
     suspend fun getTask(id: String): TodoTask?
     suspend fun upsertLocalTask(task: TodoTask): TodoTask
+    suspend fun updateLocalTaskIfUnchanged(baseline: TodoTask, updated: TodoTask): ConditionalUpdateResult {
+        val current = getTask(baseline.id) ?: return ConditionalUpdateResult.StaleOrDeleted
+        if (current != baseline) return ConditionalUpdateResult.StaleOrDeleted
+        return ConditionalUpdateResult.Updated(upsertLocalTask(updated))
+    }
     suspend fun toggleComplete(id: String): TodoTask?
+    suspend fun completeIfOpen(id: String): TodoTask? {
+        val existing = getTask(id) ?: return null
+        if (PriorityStatusUtils.isDone(existing.status)) return null
+        return toggleComplete(id)
+    }
     suspend fun deleteLocalTask(id: String)
+    suspend fun deleteLocalTaskIfEtagMatches(id: String, expectedEtag: String?): ConditionalDeleteResult {
+        val existing = getTask(id) ?: return ConditionalDeleteResult.NOT_FOUND
+        val normalizedExpected = EtagUtils.normalizeEtag(expectedEtag)
+        if (normalizedExpected != null && EtagUtils.normalizeEtag(existing.etag) != normalizedExpected) {
+            return ConditionalDeleteResult.ETAG_MISMATCH
+        }
+        deleteLocalTask(id)
+        return ConditionalDeleteResult.DELETED
+    }
     suspend fun importTasks(tasks: List<TodoTask>, collectionId: String): Int
     suspend fun getPendingOperations(): List<PendingMutation>
     suspend fun markMutationSynced(
@@ -236,6 +266,28 @@ class RoomTaskRepository(
         }
     }
 
+    override suspend fun updateLocalTaskIfUnchanged(
+        baseline: TodoTask,
+        updated: TodoTask,
+    ): ConditionalUpdateResult = withContext(ioDispatcher) {
+        accountWrites.write {
+            database.withTransaction {
+                val existing = taskDao.getTaskById(baseline.id)
+                    ?: return@withTransaction ConditionalUpdateResult.StaleOrDeleted
+                val hasDeleteTombstone = existing.task.syncState == SyncState.PENDING_DELETE ||
+                    outboxDao.getForTask(baseline.id).any { it.operation == MutationOperation.DELETE }
+                if (hasDeleteTombstone) {
+                    return@withTransaction ConditionalUpdateResult.StaleOrDeleted
+                }
+                val current = existing.toDomain()
+                if (current != baseline) {
+                    return@withTransaction ConditionalUpdateResult.StaleOrDeleted
+                }
+                ConditionalUpdateResult.Updated(upsertLocalTaskInTransaction(updated))
+            }
+        }
+    }
+
     override suspend fun toggleComplete(id: String): TodoTask? = withContext(ioDispatcher) {
         accountWrites.write {
             database.withTransaction {
@@ -251,81 +303,132 @@ class RoomTaskRepository(
         }
     }
 
+    override suspend fun completeIfOpen(id: String): TodoTask? = withContext(ioDispatcher) {
+        accountWrites.write {
+            database.withTransaction {
+                val existing = taskDao.getTaskById(id) ?: return@withTransaction null
+                val hasDeleteTombstone = existing.task.syncState == SyncState.PENDING_DELETE ||
+                    outboxDao.getForTask(id).any { it.operation == MutationOperation.DELETE }
+                if (hasDeleteTombstone) {
+                    return@withTransaction null
+                }
+                val domain = existing.toDomain()
+                if (PriorityStatusUtils.isDone(domain.status)) {
+                    return@withTransaction null
+                }
+                val completed = PriorityStatusUtils.toggleCompletion(domain, clockNow())
+                upsertLocalTaskInTransaction(completed)
+            }
+        }
+    }
+
     override suspend fun deleteLocalTask(id: String) = withContext(ioDispatcher) {
         val now = clockNow()
         accountWrites.write {
             database.withTransaction {
                 val existing = taskDao.getTaskById(id) ?: return@withTransaction
-                val mutations = outboxDao.getForTask(id)
-                val isUnsyncedCreate = existing.task.syncState == SyncState.PENDING_CREATE ||
-                    (mutations.any { it.operation == MutationOperation.CREATE } && existing.task.etag == null)
-
-                val attempted = mutations.firstOrNull { it.operation == MutationOperation.CREATE && it.attemptedCreateHref != null }
-                val existingDelete = mutations.firstOrNull { it.operation == MutationOperation.DELETE }
-                val committedUpdate = mutations.firstOrNull {
-                    it.operation == MutationOperation.UPDATE && !it.remoteHref.isNullOrBlank()
-                }
-                if (isUnsyncedCreate && attempted == null && existingDelete == null) {
-                    outboxDao.deleteForTask(id)
-                    taskDao.deleteTaskById(id)
-                } else {
-                    val source = attempted ?: existingDelete ?: committedUpdate
-                    outboxDao.deleteForTask(id)
-                    val collection = source?.collectionId ?: existing.task.collectionId
-                    val href = when {
-                        attempted != null -> attempted.attemptedCreateHref?.takeIf { it.isNotBlank() } ?: existing.task.remoteHref
-                        existingDelete != null -> existingDelete.remoteHref ?: existing.task.remoteHref
-                        committedUpdate != null -> committedUpdate.remoteHref ?: existing.task.remoteHref
-                        else -> existing.task.remoteHref
-                    }
-                    val etag = when {
-                        attempted != null -> null
-                        existingDelete != null -> existingDelete.expectedEtag
-                        committedUpdate != null -> committedUpdate.expectedEtag ?: existing.task.etag
-                        else -> existing.task.etag
-                    }
-                    val colliding = if (source != null && collection != existing.task.collectionId) {
-                        taskDao.getTaskByCollectionUidAndRecurrenceId(
-                            collection,
-                            existing.task.uid,
-                            existing.task.recurrenceId,
-                        )?.takeIf { it.task.id != existing.task.id }
-                    } else {
-                        null
-                    }
-                    if (colliding != null) {
-                        val collidingHasPending = colliding.task.syncState != SyncState.SYNCED ||
-                            outboxDao.getForTask(colliding.task.id).isNotEmpty()
-                        val sameHref = href != null && colliding.task.remoteHref == href
-                        val nextState = if (collidingHasPending || sameHref) SyncState.CONFLICT else SyncState.PENDING_DELETE
-                        // Never evict a colliding row (synced or dirty) on an unacknowledged staged create or repeated delete.
-                        taskDao.updateSyncMetadata(
-                            id = id,
-                            syncState = nextState,
-                            etag = etag,
-                            remoteHref = href,
-                            updatedAt = now,
-                        )
-                    } else {
-                        updateTaskMetadataPreservingReminders(
-                            existing, collection, SyncState.PENDING_DELETE, etag, href, now,
-                        )
-                    }
-                    outboxDao.upsert(
-                        PendingMutationEntity(
-                            taskId = id,
-                            taskUid = existing.task.uid,
-                            collectionId = collection,
-                            operation = MutationOperation.DELETE,
-                            expectedEtag = etag,
-                            remoteHref = href,
-                            payloadJson = source?.payloadJson,
-                            createdAt = now,
-                            attemptedCreateHref = source?.attemptedCreateHref,
-                        ),
-                    )
-                }
+                deleteLocalTaskInTransaction(existing, now)
             }
+        }
+    }
+
+    override suspend fun deleteLocalTaskIfEtagMatches(
+        id: String,
+        expectedEtag: String?,
+    ): ConditionalDeleteResult = withContext(ioDispatcher) {
+        val now = clockNow()
+        accountWrites.write {
+            database.withTransaction {
+                val existing = taskDao.getTaskById(id)
+                    ?: return@withTransaction ConditionalDeleteResult.NOT_FOUND
+                val normalizedExpected = EtagUtils.normalizeEtag(expectedEtag)
+                if (normalizedExpected != null) {
+                    val existingDelete = outboxDao.getForTask(id)
+                        .firstOrNull { it.operation == MutationOperation.DELETE }
+                    val currentEtag = EtagUtils.normalizeEtag(existingDelete?.expectedEtag ?: existing.task.etag)
+                    if (currentEtag != normalizedExpected) {
+                        return@withTransaction ConditionalDeleteResult.ETAG_MISMATCH
+                    }
+                }
+                deleteLocalTaskInTransaction(existing, now)
+                ConditionalDeleteResult.DELETED
+            }
+        }
+    }
+
+    private suspend fun deleteLocalTaskInTransaction(
+        existing: org.aralozkaya.weardo.shared.data.db.TaskWithReminders,
+        now: Instant,
+    ) {
+        val id = existing.task.id
+        val mutations = outboxDao.getForTask(id)
+        val isUnsyncedCreate = existing.task.syncState == SyncState.PENDING_CREATE ||
+            (mutations.any { it.operation == MutationOperation.CREATE } && existing.task.etag == null)
+
+        val attempted = mutations.firstOrNull { it.operation == MutationOperation.CREATE && it.attemptedCreateHref != null }
+        val existingDelete = mutations.firstOrNull { it.operation == MutationOperation.DELETE }
+        val committedUpdate = mutations.firstOrNull {
+            it.operation == MutationOperation.UPDATE && !it.remoteHref.isNullOrBlank()
+        }
+        if (isUnsyncedCreate && attempted == null && existingDelete == null) {
+            outboxDao.deleteForTask(id)
+            taskDao.deleteTaskById(id)
+        } else {
+            val source = attempted ?: existingDelete ?: committedUpdate
+            outboxDao.deleteForTask(id)
+            val collection = source?.collectionId ?: existing.task.collectionId
+            val href = when {
+                attempted != null -> attempted.attemptedCreateHref?.takeIf { it.isNotBlank() } ?: existing.task.remoteHref
+                existingDelete != null -> existingDelete.remoteHref ?: existing.task.remoteHref
+                committedUpdate != null -> committedUpdate.remoteHref ?: existing.task.remoteHref
+                else -> existing.task.remoteHref
+            }
+            val etag = when {
+                attempted != null -> null
+                existingDelete != null -> existingDelete.expectedEtag
+                committedUpdate != null -> committedUpdate.expectedEtag ?: existing.task.etag
+                else -> existing.task.etag
+            }
+            val colliding = if (source != null && collection != existing.task.collectionId) {
+                taskDao.getTaskByCollectionUidAndRecurrenceId(
+                    collection,
+                    existing.task.uid,
+                    existing.task.recurrenceId,
+                )?.takeIf { it.task.id != existing.task.id }
+            } else {
+                null
+            }
+            if (colliding != null) {
+                val collidingHasPending = colliding.task.syncState != SyncState.SYNCED ||
+                    outboxDao.getForTask(colliding.task.id).isNotEmpty()
+                val sameHref = href != null && colliding.task.remoteHref == href
+                val nextState = if (collidingHasPending || sameHref) SyncState.CONFLICT else SyncState.PENDING_DELETE
+                // Never evict a colliding row (synced or dirty) on an unacknowledged staged create or repeated delete.
+                taskDao.updateSyncMetadata(
+                    id = id,
+                    syncState = nextState,
+                    etag = etag,
+                    remoteHref = href,
+                    updatedAt = now,
+                )
+            } else {
+                updateTaskMetadataPreservingReminders(
+                    existing, collection, SyncState.PENDING_DELETE, etag, href, now,
+                )
+            }
+            outboxDao.upsert(
+                PendingMutationEntity(
+                    taskId = id,
+                    taskUid = existing.task.uid,
+                    collectionId = collection,
+                    operation = MutationOperation.DELETE,
+                    expectedEtag = etag,
+                    remoteHref = href,
+                    payloadJson = source?.payloadJson,
+                    createdAt = now,
+                    attemptedCreateHref = source?.attemptedCreateHref,
+                ),
+            )
         }
     }
 

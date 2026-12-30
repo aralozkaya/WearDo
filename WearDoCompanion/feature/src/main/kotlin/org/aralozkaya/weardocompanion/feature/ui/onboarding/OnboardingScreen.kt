@@ -385,6 +385,7 @@ fun OnboardingScreen(
                                             OutlinedButton(
                                                 onClick = viewModel::refreshDmfsStatus,
                                                 enabled = !uiState.isCheckingDmfs,
+                                                modifier = Modifier.testTag(WearDoTestTags.BTN_RECHECK_DMFS),
                                             ) {
                                                 if (uiState.isCheckingDmfs) {
                                                     CircularProgressIndicator(

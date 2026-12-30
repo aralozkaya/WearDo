@@ -90,7 +90,8 @@ fun SettingsScreen(
         viewModel.refreshExactAlarmCapability()
     }
 
-    LaunchedEffect(uiState.statusMessage) {
+    LaunchedEffect(uiState.statusMessageEpoch) {
+        val epoch = uiState.statusMessageEpoch
         val msg = uiState.statusMessage ?: return@LaunchedEffect
         val isError = !msg.startsWith("Imported ") &&
             !msg.startsWith("Exported ") &&
@@ -103,7 +104,7 @@ fun SettingsScreen(
                 duration = if (isError) SnackbarDuration.Long else SnackbarDuration.Short,
             )
         } finally {
-            viewModel.clearStatusMessage()
+            viewModel.clearStatusMessage(epoch)
         }
     }
 
@@ -133,7 +134,10 @@ fun SettingsScreen(
                     )
                 },
                 navigationIcon = {
-                    IconButton(onClick = onNavigateBack) {
+                    IconButton(
+                        onClick = onNavigateBack,
+                        modifier = Modifier.testTag(WearDoTestTags.BTN_SETTINGS_BACK),
+                    ) {
                         Icon(CompanionIcons.ArrowBack, contentDescription = "Back")
                     }
                 },
@@ -279,6 +283,9 @@ fun SettingsScreen(
                                 selected = uiState.appSettings.sortOrder == order,
                                 onClick = { viewModel.setSortOrder(order) },
                                 label = { Text(label) },
+                                modifier = Modifier.testTag(
+                                    WearDoTestTags.settingsSortOption(order.name.lowercase()),
+                                ),
                             )
                         }
                     }
@@ -296,6 +303,7 @@ fun SettingsScreen(
                                 selected = uiState.appSettings.defaultPriority == prio,
                                 onClick = { viewModel.setDefaultPriority(prio) },
                                 label = { Text(label) },
+                                modifier = Modifier.testTag(WearDoTestTags.settingsPriorityOption(prio)),
                             )
                         }
                     }
@@ -313,6 +321,7 @@ fun SettingsScreen(
                                 selected = uiState.appSettings.defaultReminderMinutes == mins,
                                 onClick = { viewModel.setDefaultReminderMinutes(mins) },
                                 label = { Text(label) },
+                                modifier = Modifier.testTag(WearDoTestTags.settingsReminderOption(mins)),
                             )
                         }
                     }

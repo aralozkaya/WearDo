@@ -121,8 +121,11 @@ class PhoneReminderSchedulerAndReceiverTest {
             org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(true)
             container.reminderScheduler.scheduleTaskReminders(task)
             assertThat(shadowAlarm.scheduledAlarms).hasSize(1)
-            assertThat(shadowAlarm.scheduledAlarms.single().triggerAtMs)
+            val exactAlarm = shadowAlarm.scheduledAlarms.single()
+            assertThat(exactAlarm.triggerAtMs)
                 .isEqualTo(fixedNow.plusSeconds(2700).toEpochMilli())
+            assertThat(exactAlarm.windowLengthMs).isEqualTo(0L)
+            assertThat(exactAlarm.isAllowWhileIdle).isTrue()
             assertThat(
                 WorkManager.getInstance(context)
                     .getWorkInfosByTag(PhoneReminderScheduler.workTagForTask(task.id))
@@ -134,6 +137,9 @@ class PhoneReminderSchedulerAndReceiverTest {
             org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(false)
             container.reminderScheduler.scheduleTaskReminders(task)
             assertThat(shadowAlarm.scheduledAlarms).hasSize(1)
+            val inexactAlarm = shadowAlarm.scheduledAlarms.single()
+            assertThat(inexactAlarm.windowLengthMs).isNotEqualTo(0L)
+            assertThat(inexactAlarm.isAllowWhileIdle).isTrue()
             assertThat(
                 WorkManager.getInstance(context)
                     .getWorkInfosByTag(PhoneReminderScheduler.workTagForTask(task.id))
@@ -423,15 +429,17 @@ class PhoneReminderSchedulerAndReceiverTest {
         val alarmManager = context.getSystemService(AlarmManager::class.java)!!
         val shadowAlarm = shadowOf(alarmManager)
 
-        var scheduleGate = CompletableDeferred<Unit>()
+        var scheduleEntered = CompletableDeferred<Unit>()
+        var releaseSchedule = CompletableDeferred<Unit>()
+        var cancelDispatched = CompletableDeferred<Unit>()
         val gatedScheduler = PhoneReminderScheduler(
             context = context,
             ioDispatcher = Dispatchers.Default,
             nowProvider = {
-                val gate = scheduleGate
-                if (!gate.isCompleted) {
-                    gate.complete(Unit)
-                    Thread.sleep(40)
+                val entered = scheduleEntered
+                if (!entered.isCompleted) {
+                    entered.complete(Unit)
+                    runBlocking { releaseSchedule.await() }
                 }
                 fixedNow
             },
@@ -445,16 +453,23 @@ class PhoneReminderSchedulerAndReceiverTest {
             reminders = listOf(TaskReminder(id = "r1", offsetMinutes = -15, relation = ReminderRelation.END)),
         )
 
-        repeat(10) {
-            scheduleGate = CompletableDeferred()
-            val gate = scheduleGate
+        repeat(5) {
+            scheduleEntered = CompletableDeferred()
+            releaseSchedule = CompletableDeferred()
+            cancelDispatched = CompletableDeferred()
             val scheduleJob = async(Dispatchers.Default) {
                 gatedScheduler.scheduleTaskReminders(task)
             }
-            gate.await()
+            scheduleEntered.await()
             val cancelJob = async(Dispatchers.Default) {
+                cancelDispatched.complete(Unit)
                 gatedScheduler.cancelTaskReminders(task.id)
             }
+            cancelDispatched.await()
+            // Give the cancel coroutine a deterministic turn to block on scheduleMutex while schedule is paused.
+            kotlinx.coroutines.yield()
+            assertThat(cancelJob.isCompleted).isFalse()
+            releaseSchedule.complete(Unit)
             awaitAll(scheduleJob, cancelJob)
             assertThat(shadowAlarm.scheduledAlarms).isEmpty()
         }
@@ -501,12 +516,24 @@ class PhoneReminderSchedulerAndReceiverTest {
         scheduler.syncSchedules(emptyList())
         assertThat(shadowAlarm.scheduledAlarms).isEmpty()
 
-        // Expired snooze (now >= snoozeAt) is cleaned up on syncSchedules
+        // Overdue UNDELIVERED snooze (now >= snoozeAt, not yet delivered) is preserved across syncSchedules
         scheduler.scheduleSnooze(task, snoozeMinutes = 15)
         assertThat(shadowAlarm.scheduledAlarms.map { it.triggerAtMs }).containsExactly(expectedSnoozeMs)
         currentNow = fixedNow.plusSeconds(16 * 60L)
         scheduler.syncSchedules(listOf(task))
+        assertThat(shadowAlarm.scheduledAlarms.map { it.triggerAtMs })
+            .containsExactly(expectedSnoozeMs, expectedValarmMs)
+
+        // Once delivered, markReminderDelivered clears the overdue snooze
+        scheduler.markReminderDelivered(task.id, org.aralozkaya.weardo.shared.sync.ReminderTriggerCalculator.snoozeReminderId(task.id))
         assertThat(shadowAlarm.scheduledAlarms.map { it.triggerAtMs }).containsExactly(expectedValarmMs)
+
+        // Overdue UNDELIVERED regular reminder is preserved until delivered or removed
+        currentNow = fixedNow.plusSeconds(46 * 60L)
+        scheduler.syncSchedules(listOf(task))
+        assertThat(shadowAlarm.scheduledAlarms.map { it.triggerAtMs }).containsExactly(expectedValarmMs)
+        scheduler.markReminderDelivered(task.id, "r-orig")
+        assertThat(shadowAlarm.scheduledAlarms).isEmpty()
     }
 
     @Test
@@ -523,6 +550,7 @@ class PhoneReminderSchedulerAndReceiverTest {
                 ioDispatcher = Dispatchers.IO,
                 allowInsecureHttp = true,
             ),
+            credentialStoreOverride = org.aralozkaya.weardo.shared.data.repository.InMemoryCredentialStore(),
         )
         val server = serverRule.server
         val collectionUrl = server.url("/dav/calendars/alice/tasks/").toString()
@@ -638,5 +666,97 @@ END:VCALENDAR</C:calendar-data>
 
         hook.onSyncCompleted(SyncTrigger.PERIODIC, SyncOutcome.PartialConflict(conflictCount = 1, message = "1 conflict"))
         assertThat(syncSchedulesCount).isEqualTo(2)
+
+        // Direct CalDAV Failure still reconciles reminders because partial progress may have committed
+        container.settingsRepository.updateSyncConfig {
+            SyncConfig(mode = SyncMode.DIRECT_CALDAV, serverUrl = "https://cal.example.com/dav/")
+        }
+        hook.onSyncCompleted(SyncTrigger.PERIODIC, SyncOutcome.Failure("Partial failure", retryable = true))
+        assertThat(syncSchedulesCount).isEqualTo(3)
+    }
+
+    @Test
+    fun fallbackWorker_andBootReceiver_suppressRemindersInBridgeMode(): Unit = runBlocking {
+        val alarmManager = context.getSystemService(AlarmManager::class.java)!!
+        val shadowAlarm = shadowOf(alarmManager)
+        val notifManager = context.getSystemService(NotificationManager::class.java)!!
+
+        container.settingsRepository.updateSyncConfig { SyncConfig(mode = SyncMode.DAVX5_PROVIDER) }
+        val task = container.taskRepository.upsertLocalTask(
+            TodoTask(
+                id = "bridge-rem-1",
+                uid = "uid-bridge-rem-1",
+                collectionId = "local",
+                summary = "Should not notify",
+                due = fixedNow.plusSeconds(3600),
+                reminders = listOf(TaskReminder(id = "br-1", offsetMinutes = -15, relation = ReminderRelation.END)),
+            ),
+        )
+        BootCompletedReceiver().onReceive(context, Intent(Intent.ACTION_BOOT_COMPLETED))
+        container.awaitIdleReceivers()
+        assertThat(shadowAlarm.scheduledAlarms).isEmpty()
+
+        val worker = TestListenableWorkerBuilder<ReminderFallbackWorker>(context)
+            .setInputData(
+                workDataOf(
+                    ReminderAlarmReceiver.EXTRA_TASK_ID to task.id,
+                    ReminderAlarmReceiver.EXTRA_REMINDER_ID to "br-1",
+                    ReminderAlarmReceiver.EXTRA_IS_HIGH_PRIORITY to false,
+                ),
+            )
+            .build()
+        assertThat(worker.doWork()).isEqualTo(ListenableWorker.Result.success())
+        assertThat(shadowOf(notifManager).allNotifications).isEmpty()
+    }
+
+    @Test
+    fun completeIfOpen_repeatedOverlappingCompletes_neverReopensTask(): Unit = runBlocking {
+        val task = container.taskRepository.upsertLocalTask(
+            TodoTask(
+                id = "idem-complete-1",
+                uid = "uid-idem-complete-1",
+                collectionId = "local",
+                summary = "Complete me once",
+            ),
+        )
+        val results = (1..4).map {
+            async(Dispatchers.Default) { container.taskRepository.completeIfOpen(task.id) }
+        }.awaitAll()
+        assertThat(results.filterNotNull()).hasSize(1)
+        assertThat(container.taskRepository.getTask(task.id)?.status).isEqualTo(TaskStatus.COMPLETED)
+    }
+
+    @Test
+    fun defaultContainer_rejectsCredSaveWhenStoreUnavailable(): Unit = runBlocking {
+        val unavailable = org.aralozkaya.weardocompanion.feature.di.UnavailableCredentialStore(
+            SecurityException("AndroidKeyStore unavailable"),
+        )
+        val containerUnavailable = DefaultWearDoAppContainer(
+            context = context,
+            ioDispatcher = Dispatchers.IO,
+            mainDispatcher = Dispatchers.Main.immediate,
+            credentialStoreOverride = unavailable,
+        )
+        // Local-only mode still works
+        containerUnavailable.settingsRepository.updateSyncConfig { SyncConfig(mode = SyncMode.LOCAL_ONLY) }
+        assertThat(containerUnavailable.settingsRepository.getSyncConfig().mode).isEqualTo(SyncMode.LOCAL_ONLY)
+
+        // Saving account credentials must throw instead of silently persisting into volatile memory
+        val result = runCatching {
+            containerUnavailable.settingsRepository.updateSyncConfig {
+                SyncConfig(
+                    mode = SyncMode.DIRECT_CALDAV,
+                    serverUrl = "https://cal.example.com/dav/",
+                    username = "alice",
+                    password = "secret",
+                )
+            }
+        }
+        assertThat(result.isFailure).isTrue()
+        val thrown = result.exceptionOrNull()!!
+        assertThat(thrown).isInstanceOf(IllegalStateException::class.java)
+        assertThat(thrown.message).contains("Secure credential storage is unavailable")
+        val causalChain = generateSequence(thrown) { it.cause }.toList()
+        assertThat(causalChain.any { it is SecurityException }).isTrue()
     }
 }

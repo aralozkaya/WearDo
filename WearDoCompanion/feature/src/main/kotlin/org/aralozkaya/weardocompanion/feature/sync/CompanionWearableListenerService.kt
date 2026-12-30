@@ -23,10 +23,11 @@ class CompanionWearableListenerService : WearableListenerService() {
     private var lastJob: Job? = null
 
     override fun onDataChanged(dataEvents: DataEventBuffer) {
-        val updates = mutableListOf<Pair<String, String>>()
+        val updates = mutableListOf<Triple<String, String, String>>()
         for (event in dataEvents) {
             if (event.type != DataEvent.TYPE_CHANGED) continue
-            val path = event.dataItem.uri.path ?: continue
+            val uri = event.dataItem.uri
+            val path = uri.path ?: continue
             if (path != WearDataLayerContract.PATH_TASK_MUTATION &&
                 path != WearDataLayerContract.PATH_SYNC_REQUEST
             ) {
@@ -35,14 +36,15 @@ class CompanionWearableListenerService : WearableListenerService() {
             val json = runCatching {
                 DataMapItem.fromDataItem(event.dataItem).dataMap.getString(KEY_JSON)
             }.getOrNull() ?: continue
-            updates += path to json
+            val peerId = uri.host?.takeIf { it.isNotBlank() } ?: CompanionDataLayerSyncHandler.DEFAULT_PEER_ID
+            updates += Triple(path, json, peerId)
         }
         if (updates.isEmpty()) return
 
         val container = WearDoReminderRuntime.resolve(applicationContext) ?: return
         enqueueWork(container) {
-            for ((path, json) in updates) {
-                dispatch(container, path, json)
+            for ((path, json, peerId) in updates) {
+                dispatch(container, path, json, peerId)
             }
         }
     }
@@ -51,15 +53,25 @@ class CompanionWearableListenerService : WearableListenerService() {
         if (path != WearDataLayerContract.PATH_TASK_MUTATION) return Tasks.forResult(byteArrayOf())
         val container = WearDoReminderRuntime.resolve(applicationContext) ?: return Tasks.forResult(byteArrayOf())
         val result = TaskCompletionSource<ByteArray>()
+        val peerId = nodeId.ifBlank { CompanionDataLayerSyncHandler.DEFAULT_PEER_ID }
         // Keep RPCs in the same FIFO as creates and sync requests. Return a structured receipt only after Room commits.
         enqueueWork(container) {
-            val receipt = container.dataLayerSyncHandler.onTaskMutationReceivedWithReceipt(
-                request.toString(StandardCharsets.UTF_8),
-            )
-            val responseBytes = receipt?.let {
-                WearDataLayerCodec.encodeTaskMutationReceipt(it).toByteArray(StandardCharsets.UTF_8)
-            } ?: byteArrayOf()
-            result.trySetResult(responseBytes)
+            try {
+                val receipt = container.dataLayerSyncHandler.onTaskMutationReceivedWithReceipt(
+                    rawJson = request.toString(StandardCharsets.UTF_8),
+                    peerId = peerId,
+                )
+                val responseBytes = receipt?.let {
+                    WearDataLayerCodec.encodeTaskMutationReceipt(it).toByteArray(StandardCharsets.UTF_8)
+                } ?: byteArrayOf()
+                result.trySetResult(responseBytes)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                result.trySetException(
+                    t as? Exception ?: IllegalStateException("Relay mutation failed", t),
+                )
+            }
         }.invokeOnCompletion { failure ->
             if (failure != null) result.trySetException(IllegalStateException("Relay mutation failed", failure))
         }
@@ -75,10 +87,11 @@ class CompanionWearableListenerService : WearableListenerService() {
         }
         val payload = String(messageEvent.data, StandardCharsets.UTF_8)
         if (payload.isBlank()) return
+        val peerId = messageEvent.sourceNodeId.ifBlank { CompanionDataLayerSyncHandler.DEFAULT_PEER_ID }
 
         val container = WearDoReminderRuntime.resolve(applicationContext) ?: return
         enqueueWork(container) {
-            dispatch(container, path, payload)
+            dispatch(container, path, payload, peerId)
         }
     }
 
@@ -106,11 +119,12 @@ class CompanionWearableListenerService : WearableListenerService() {
         container: WearDoAppContainer,
         path: String,
         payload: String,
+        peerId: String,
     ) {
         try {
             when (path) {
                 WearDataLayerContract.PATH_TASK_MUTATION ->
-                    container.dataLayerSyncHandler.onTaskMutationReceived(payload)
+                    container.dataLayerSyncHandler.onTaskMutationReceived(payload, peerId)
                 WearDataLayerContract.PATH_SYNC_REQUEST ->
                     container.dataLayerSyncHandler.onSyncRequestReceived(payload)
             }
