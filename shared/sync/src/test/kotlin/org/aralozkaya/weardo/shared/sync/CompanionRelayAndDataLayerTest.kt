@@ -1820,6 +1820,227 @@ class CompanionRelayAndDataLayerTest {
             assertThat(taskRepository.getPendingOperations().single().operation).isEqualTo(MutationOperation.CREATE)
         }
 
+    @Test
+    fun companionRelay_deleteConflict_keepLocalRebasesEtagAndCompletesDelete() = runTest(testDispatcher) {
+        val remoteCollection = "https://dav.local/tasks/"
+        val dir = CalDavDirectory(remoteCollection, "Tasks", setOf("VTODO"), supportsVTodo = true)
+        val initial = TodoTask(
+            id = "relay-del-rebase-1",
+            uid = "uid-relay-del-rebase-1",
+            collectionId = remoteCollection,
+            summary = "Task to delete",
+            remoteHref = "https://dav.local/tasks/1.ics",
+            etag = "\"e1\"",
+        )
+        taskRepository.applyRemoteSyncResult(remoteCollection, listOf(initial))
+        taskRepository.deleteLocalTask(initial.id)
+
+        val companionTask = initial.copy(summary = "Renamed on phone", etag = "\"e2\"", syncState = SyncState.SYNCED)
+        var currentCompanionTask: TodoTask? = companionTask
+        val sentMutations = mutableListOf<WearTaskMutationPayload>()
+        val layer = object : WearDataLayerClient {
+            private var lastReqId: String? = null
+            override suspend fun isWatchAppInstalled(): Boolean = true
+            override suspend fun getConnectedNodes(): List<WearNodeInfo> =
+                listOf(WearNodeInfo("phone", "Phone", true))
+            override suspend fun pushSyncConfig(config: SyncConfig): Boolean = true
+            override suspend fun readLatestSyncConfig(): SyncConfig? = null
+            override suspend fun publishTasksSnapshot(snapshot: WearTasksSnapshotPayload): Boolean = true
+            override suspend fun readLatestTasksSnapshot(nodeId: String) = WearTasksSnapshotPayload(
+                tasks = listOfNotNull(currentCompanionTask),
+                directories = listOf(dir),
+                generatedAtEpochMs = System.currentTimeMillis(),
+                completeCollectionIds = setOf(remoteCollection),
+                requestId = lastReqId,
+            )
+            override suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int {
+                lastReqId = request.requestId
+                return 1
+            }
+            override suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int = 1
+            override suspend fun sendTaskMutationWithReceipt(
+                nodeId: String,
+                mutation: WearTaskMutationPayload,
+            ): WearTaskMutationReceipt {
+                sentMutations += mutation
+                val existing = currentCompanionTask
+                if (mutation.operation == MutationOperation.DELETE.name &&
+                    existing != null &&
+                    mutation.expectedEtag != existing.etag
+                ) {
+                    return WearTaskMutationReceipt(
+                        operation = mutation.operation,
+                        taskId = mutation.taskId,
+                        taskUid = mutation.taskUid,
+                        collectionId = mutation.collectionId,
+                        mutationSeqId = mutation.mutationSeqId,
+                        conflict = true,
+                        conflictReason = "ETag mismatch",
+                    )
+                }
+                currentCompanionTask = null
+                return WearTaskMutationReceipt(
+                    operation = mutation.operation,
+                    taskId = mutation.taskId,
+                    taskUid = mutation.taskUid,
+                    collectionId = mutation.collectionId,
+                    mutationSeqId = mutation.mutationSeqId,
+                    committedCollectionId = remoteCollection,
+                    committedRemoteHref = existing?.remoteHref,
+                    committedEtag = existing?.etag,
+                )
+            }
+        }
+        settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.COMPANION_RELAY) }
+        val coordinator = DefaultSyncCoordinator(
+            taskRepository, settingsRepository, CalDavClient(ioDispatcher = testDispatcher),
+            wearDataLayerClient = layer, ioDispatcher = testDispatcher,
+        )
+
+        val firstOutcome = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
+        assertThat(firstOutcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+        assertThat(taskRepository.getTask(initial.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+        val firstSeqId = sentMutations.single().mutationSeqId
+        assertThat(sentMutations.single().expectedEtag).isEqualTo("\"e1\"")
+
+        val resolveOutcome = coordinator.resolveConflictKeepLocal(initial.id)
+        assertThat(resolveOutcome).isInstanceOf(SyncOutcome.Success::class.java)
+        assertThat(sentMutations).hasSize(2)
+        assertThat(sentMutations[1].expectedEtag).isEqualTo("\"e2\"")
+        assertThat(sentMutations[1].mutationSeqId).isNotEqualTo(firstSeqId)
+        assertThat(taskRepository.getTask(initial.id)).isNull()
+        assertThat(taskRepository.getPendingOperations()).isEmpty()
+    }
+
+    @Test
+    fun companionRelay_deleteConflict_keepLocalPreservesStaleDeleteProtectionOnConcurrentEdit() =
+        runTest(testDispatcher) {
+            val remoteCollection = "https://dav.local/tasks/"
+            val dir = CalDavDirectory(remoteCollection, "Tasks", setOf("VTODO"), supportsVTodo = true)
+            val initial = TodoTask(
+                id = "relay-del-race-1",
+                uid = "uid-relay-del-race-1",
+                collectionId = remoteCollection,
+                summary = "Task to delete",
+                etag = "\"e1\"",
+            )
+            taskRepository.applyRemoteSyncResult(remoteCollection, listOf(initial))
+            taskRepository.deleteLocalTask(initial.id)
+
+            var currentCompanionTask = initial.copy(summary = "Edit 2", etag = "\"e2\"", syncState = SyncState.SYNCED)
+            var bumpAfterSnapshot = false
+            val sentMutations = mutableListOf<WearTaskMutationPayload>()
+            val layer = object : WearDataLayerClient {
+                private var lastReqId: String? = null
+                override suspend fun isWatchAppInstalled(): Boolean = true
+                override suspend fun getConnectedNodes(): List<WearNodeInfo> =
+                    listOf(WearNodeInfo("phone", "Phone", true))
+                override suspend fun pushSyncConfig(config: SyncConfig): Boolean = true
+                override suspend fun readLatestSyncConfig(): SyncConfig? = null
+                override suspend fun publishTasksSnapshot(snapshot: WearTasksSnapshotPayload): Boolean = true
+                override suspend fun readLatestTasksSnapshot(nodeId: String): WearTasksSnapshotPayload {
+                    val snap = WearTasksSnapshotPayload(
+                        tasks = listOf(currentCompanionTask),
+                        directories = listOf(dir),
+                        generatedAtEpochMs = System.currentTimeMillis(),
+                        completeCollectionIds = setOf(remoteCollection),
+                        requestId = lastReqId,
+                    )
+                    if (bumpAfterSnapshot) {
+                        currentCompanionTask = currentCompanionTask.copy(summary = "Edit 3", etag = "\"e3\"")
+                    }
+                    return snap
+                }
+                override suspend fun sendSyncRequest(nodeId: String, request: WearSyncRequestPayload): Int {
+                    lastReqId = request.requestId
+                    return 1
+                }
+                override suspend fun sendTaskMutation(nodeId: String, mutation: WearTaskMutationPayload): Int = 1
+                override suspend fun sendTaskMutationWithReceipt(
+                    nodeId: String,
+                    mutation: WearTaskMutationPayload,
+                ): WearTaskMutationReceipt {
+                    sentMutations += mutation
+                    return WearTaskMutationReceipt(
+                        operation = mutation.operation,
+                        taskId = mutation.taskId,
+                        taskUid = mutation.taskUid,
+                        collectionId = mutation.collectionId,
+                        mutationSeqId = mutation.mutationSeqId,
+                        conflict = mutation.expectedEtag != currentCompanionTask.etag,
+                        conflictReason = "ETag mismatch",
+                    )
+                }
+            }
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.COMPANION_RELAY) }
+            val coordinator = DefaultSyncCoordinator(
+                taskRepository, settingsRepository, CalDavClient(ioDispatcher = testDispatcher),
+                wearDataLayerClient = layer, ioDispatcher = testDispatcher,
+            )
+
+            assertThat(coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            bumpAfterSnapshot = true
+            val resolveOutcome = coordinator.resolveConflictKeepLocal(initial.id)
+            assertThat(resolveOutcome).isInstanceOf(SyncOutcome.PartialConflict::class.java)
+            assertThat(sentMutations.last().expectedEtag).isEqualTo("\"e2\"")
+            assertThat(taskRepository.getTask(initial.id)?.syncState).isEqualTo(SyncState.CONFLICT)
+        }
+
+    @Test
+    fun companionRelay_deleteConflict_keepLocalFinalizesWhenAlreadyRemoved_andAcceptServerAdoptsCompanion() =
+        runTest(testDispatcher) {
+            val remoteCollection = "https://dav.local/tasks/"
+            val dir = CalDavDirectory(remoteCollection, "Tasks", setOf("VTODO"), supportsVTodo = true)
+            val alreadyRemoved = TodoTask(
+                id = "relay-del-gone-1",
+                uid = "uid-relay-del-gone-1",
+                collectionId = remoteCollection,
+                summary = "Gone on phone",
+                etag = "\"e1\"",
+            )
+            val acceptTarget = TodoTask(
+                id = "relay-del-accept-1",
+                uid = "uid-relay-del-accept-1",
+                collectionId = remoteCollection,
+                summary = "Original",
+                etag = "\"e1\"",
+            )
+            taskRepository.applyRemoteSyncResult(remoteCollection, listOf(alreadyRemoved, acceptTarget))
+            taskRepository.deleteLocalTask(alreadyRemoved.id)
+            taskRepository.deleteLocalTask(acceptTarget.id)
+            taskRepository.markMutationConflict(alreadyRemoved.id, "Conflict 1")
+            taskRepository.markMutationConflict(acceptTarget.id, "Conflict 2")
+
+            val updatedOnCompanion = acceptTarget.copy(
+                summary = "Kept on phone",
+                etag = "\"e2\"",
+                syncState = SyncState.SYNCED,
+            )
+            val layer = FakeWearDataLayerClient(
+                nodes = listOf(WearNodeInfo("phone", "Phone", true)),
+                snapshot = WearTasksSnapshotPayload(
+                    tasks = listOf(updatedOnCompanion),
+                    directories = listOf(dir),
+                    generatedAtEpochMs = System.currentTimeMillis(),
+                    completeCollectionIds = setOf(remoteCollection),
+                ),
+            )
+            settingsRepository.updateSyncConfig { it.copy(mode = SyncMode.COMPANION_RELAY) }
+            val coordinator = DefaultSyncCoordinator(
+                taskRepository, settingsRepository, CalDavClient(ioDispatcher = testDispatcher),
+                wearDataLayerClient = layer, ioDispatcher = testDispatcher,
+            )
+
+            assertThat(coordinator.resolveConflictKeepLocal(alreadyRemoved.id)).isInstanceOf(SyncOutcome.Success::class.java)
+            assertThat(taskRepository.getTask(alreadyRemoved.id)).isNull()
+
+            assertThat(coordinator.resolveConflictAcceptServer(acceptTarget.id)).isInstanceOf(SyncOutcome.Success::class.java)
+            val adopted = taskRepository.getTask(acceptTarget.id)!!
+            assertThat(adopted.syncState).isEqualTo(SyncState.SYNCED)
+            assertThat(adopted.summary).isEqualTo("Kept on phone")
+            assertThat(adopted.etag).isEqualTo("\"e2\"")
+        }
+
     private class FakeWearDataLayerClient(
         var nodes: List<WearNodeInfo>,
         var snapshot: WearTasksSnapshotPayload?,

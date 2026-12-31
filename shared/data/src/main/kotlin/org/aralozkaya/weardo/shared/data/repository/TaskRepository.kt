@@ -199,6 +199,13 @@ interface TaskRepository {
         return toggleComplete(id)
     }
     suspend fun deleteLocalTask(id: String)
+    suspend fun rebasePendingDeleteForConflictResolution(
+        taskId: String,
+        expectedMutationSeqId: Long?,
+        newEtag: String?,
+        newCollectionId: String? = null,
+        newRemoteHref: String? = null,
+    ): Boolean = false
     suspend fun deleteLocalTaskIfEtagMatches(id: String, expectedEtag: String?): ConditionalDeleteResult {
         val existing = getTask(id) ?: return ConditionalDeleteResult.NOT_FOUND
         val normalizedExpected = EtagUtils.normalizeEtag(expectedEtag)
@@ -506,6 +513,81 @@ class RoomTaskRepository(
             database.withTransaction {
                 val existing = taskDao.getTaskById(id) ?: return@withTransaction
                 deleteLocalTaskInTransaction(existing, now)
+            }
+        }
+    }
+
+    override suspend fun rebasePendingDeleteForConflictResolution(
+        taskId: String,
+        expectedMutationSeqId: Long?,
+        newEtag: String?,
+        newCollectionId: String?,
+        newRemoteHref: String?,
+    ): Boolean = withContext(ioDispatcher) {
+        val now = clockNow()
+        accountWrites.write {
+            database.withTransaction {
+                val existing = taskDao.getTaskById(taskId) ?: return@withTransaction false
+                val mutations = outboxDao.getForTask(taskId)
+                val existingDelete = mutations.lastOrNull { it.operation == MutationOperation.DELETE }
+                if (expectedMutationSeqId != null && existingDelete?.seqId != expectedMutationSeqId) {
+                    return@withTransaction false
+                }
+                if (existing.task.syncState != SyncState.CONFLICT &&
+                    existing.task.syncState != SyncState.PENDING_DELETE &&
+                    existingDelete == null
+                ) {
+                    return@withTransaction false
+                }
+                val targetCollection = newCollectionId?.takeIf { it.isNotBlank() }
+                    ?: existingDelete?.collectionId?.takeIf { it.isNotBlank() }
+                    ?: existing.task.collectionId
+                val targetHref = newRemoteHref?.takeIf { it.isNotBlank() }
+                    ?: existingDelete?.remoteHref
+                    ?: existing.task.remoteHref
+                val normalizedEtag = EtagUtils.normalizeEtag(newEtag)
+                outboxDao.deleteForTask(taskId)
+                val colliding = if (targetCollection != existing.task.collectionId) {
+                    taskDao.getTaskByCollectionUidAndRecurrenceId(
+                        targetCollection,
+                        existing.task.uid,
+                        existing.task.recurrenceId,
+                    )?.takeIf { it.task.id != existing.task.id }
+                } else {
+                    null
+                }
+                if (colliding != null) {
+                    taskDao.updateSyncMetadata(
+                        id = taskId,
+                        syncState = SyncState.PENDING_DELETE,
+                        etag = normalizedEtag,
+                        remoteHref = targetHref,
+                        updatedAt = now,
+                    )
+                } else {
+                    updateTaskMetadataPreservingReminders(
+                        existing,
+                        targetCollection,
+                        SyncState.PENDING_DELETE,
+                        normalizedEtag,
+                        targetHref,
+                        now,
+                    )
+                }
+                outboxDao.upsert(
+                    PendingMutationEntity(
+                        taskId = taskId,
+                        taskUid = existing.task.uid,
+                        collectionId = targetCollection,
+                        operation = MutationOperation.DELETE,
+                        expectedEtag = normalizedEtag,
+                        remoteHref = targetHref,
+                        payloadJson = existingDelete?.payloadJson,
+                        createdAt = now,
+                        attemptedCreateHref = existingDelete?.attemptedCreateHref,
+                    ),
+                )
+                true
             }
         }
     }

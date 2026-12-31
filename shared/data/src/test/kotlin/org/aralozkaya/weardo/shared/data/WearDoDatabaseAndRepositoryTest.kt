@@ -183,6 +183,31 @@ class WearDoDatabaseAndRepositoryTest {
     }
 
     @Test
+    fun relayReceiptCache_backwardClockJumpDoesNotEvictNewestReceipt() = runTest(testDispatcher) {
+        val capacity = 500
+        val receiptJson = """{"deleted":true}"""
+        val base = now.plusSeconds(1000L)
+        database.withTransaction {
+            repeat(capacity) { index ->
+                database.processedRelayMutationDao().upsert(
+                    ProcessedRelayMutationEntity(
+                        mutationKey = "key-$index",
+                        receiptJson = receiptJson,
+                        recordedAtEpochMs = base.plusSeconds(index.toLong()).toEpochMilli(),
+                    ),
+                )
+            }
+        }
+        now = now.minusSeconds(500L)
+
+        repository.recordProcessedRelayReceiptJson("newest-backward", receiptJson)
+
+        assertThat(repository.getProcessedRelayReceiptJson("key-0")).isNull()
+        assertThat(repository.getProcessedRelayReceiptJson("key-1")).isEqualTo(receiptJson)
+        assertThat(repository.getProcessedRelayReceiptJson("newest-backward")).isEqualTo(receiptJson)
+    }
+
+    @Test
     fun conditionalUpdate_acceptsBaselineWithSubMillisecondDueAndCoalescesPendingCreate() = runTest(testDispatcher) {
         val preciseDue = Instant.parse("2026-12-04T10:00:00.123456789Z")
         val persistedDue = Instant.parse("2026-12-04T10:00:00.123Z")

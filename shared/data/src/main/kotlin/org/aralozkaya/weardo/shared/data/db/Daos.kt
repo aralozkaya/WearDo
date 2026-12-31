@@ -197,8 +197,8 @@ interface ProcessedRelayMutationDao {
     suspend fun upsert(entity: ProcessedRelayMutationEntity)
 
     @Query(
-        "DELETE FROM processed_relay_mutations WHERE mutationKey NOT IN " +
-            "(SELECT mutationKey FROM processed_relay_mutations ORDER BY recordedAtEpochMs DESC LIMIT :keepLimit)",
+        "DELETE FROM processed_relay_mutations WHERE id NOT IN " +
+            "(SELECT id FROM processed_relay_mutations ORDER BY id DESC LIMIT :keepLimit)",
     )
     suspend fun pruneOldest(keepLimit: Int)
 }

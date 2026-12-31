@@ -28,6 +28,9 @@ object ReminderTriggerCalculator {
     fun isSnoozeReminderId(reminderId: String): Boolean =
         reminderId.startsWith(SNOOZE_REMINDER_PREFIX)
 
+    fun isSnoozeReminderIdForTask(taskId: String, reminderId: String): Boolean =
+        reminderId == snoozeReminderId(taskId)
+
     fun isActiveFutureSnooze(
         task: TodoTask,
         snoozeTriggerEpochMs: Long?,

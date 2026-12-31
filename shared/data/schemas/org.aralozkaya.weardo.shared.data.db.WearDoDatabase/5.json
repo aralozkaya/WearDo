@@ -2,7 +2,7 @@
   "formatVersion": 1,
   "database": {
     "version": 5,
-    "identityHash": "c4bcefb789165ab792ef4eb21688201f",
+    "identityHash": "13ddfe6dd36c04a0e74436d528df74a0",
     "entities": [
       {
         "tableName": "tasks",
@@ -508,8 +508,14 @@
       },
       {
         "tableName": "processed_relay_mutations",
-        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`mutationKey` TEXT NOT NULL, `receiptJson` TEXT NOT NULL, `recordedAtEpochMs` INTEGER NOT NULL, PRIMARY KEY(`mutationKey`))",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `mutationKey` TEXT NOT NULL, `receiptJson` TEXT NOT NULL, `recordedAtEpochMs` INTEGER NOT NULL)",
         "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
           {
             "fieldPath": "mutationKey",
             "columnName": "mutationKey",
@@ -530,27 +536,27 @@
           }
         ],
         "primaryKey": {
-          "autoGenerate": false,
+          "autoGenerate": true,
           "columnNames": [
-            "mutationKey"
+            "id"
           ]
         },
         "indices": [
           {
-            "name": "index_processed_relay_mutations_recordedAtEpochMs",
-            "unique": false,
+            "name": "index_processed_relay_mutations_mutationKey",
+            "unique": true,
             "columnNames": [
-              "recordedAtEpochMs"
+              "mutationKey"
             ],
             "orders": [],
-            "createSql": "CREATE INDEX IF NOT EXISTS `index_processed_relay_mutations_recordedAtEpochMs` ON `${TABLE_NAME}` (`recordedAtEpochMs`)"
+            "createSql": "CREATE UNIQUE INDEX IF NOT EXISTS `index_processed_relay_mutations_mutationKey` ON `${TABLE_NAME}` (`mutationKey`)"
           }
         ]
       }
     ],
     "setupQueries": [
       "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
-      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, 'c4bcefb789165ab792ef4eb21688201f')"
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '13ddfe6dd36c04a0e74436d528df74a0')"
     ]
   }
 }

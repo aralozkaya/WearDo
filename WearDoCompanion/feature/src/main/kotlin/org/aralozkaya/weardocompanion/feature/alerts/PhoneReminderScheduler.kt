@@ -36,6 +36,7 @@ interface ReminderScheduler {
         reminderId: String,
         triggerEpochMs: Long? = null,
         cancelWork: Boolean = true,
+        isSnooze: Boolean? = null,
     ): Boolean = true
     fun canScheduleExactAlarms(): Boolean
     fun buildExactAlarmSettingsIntent(): Intent
@@ -92,10 +93,12 @@ class PhoneReminderScheduler(
         reminderId: String,
         triggerEpochMs: Long?,
         cancelWork: Boolean,
+        isSnooze: Boolean?,
     ): Boolean = withContext(ioDispatcher) {
         scheduleMutex.withLock {
             if (reminderId.isBlank()) return@withLock true
-            if (ReminderTriggerCalculator.isSnoozeReminderId(reminderId)) {
+            val resolvedIsSnooze = isSnooze ?: ReminderTriggerCalculator.isSnoozeReminderIdForTask(taskId, reminderId)
+            if (resolvedIsSnooze) {
                 val tracked = readSnoozeTriggerEpochMs(taskId)
                 if (triggerEpochMs != null && tracked != triggerEpochMs) {
                     return@withLock false
@@ -107,10 +110,10 @@ class PhoneReminderScheduler(
                     return@withLock false
                 }
                 removeTrackedRegularReminder(taskId, reminderId)
-                cancelAlarmPendingIntent(appContext, taskId, reminderId, alarmManagerProvider())
+                cancelAlarmPendingIntent(appContext, taskId, reminderId, alarmManagerProvider(), isSnooze = false)
                 if (cancelWork) {
                     runCatching {
-                        WorkManager.getInstance(appContext).cancelUniqueWork(uniqueWorkName(taskId, reminderId))
+                        WorkManager.getInstance(appContext).cancelUniqueWork(uniqueWorkName(taskId, reminderId, isSnooze = false))
                     }
                 }
             }
@@ -138,6 +141,7 @@ class PhoneReminderScheduler(
                     triggerAt = snoozeAt,
                     now = now,
                     isHighPriority = isHighPriority,
+                    isSnooze = true,
                 )
             }
         }
@@ -211,16 +215,18 @@ class PhoneReminderScheduler(
                     triggerAt = Instant.ofEpochMilli(snoozeTriggerEpochMs),
                     now = now,
                     isHighPriority = ReminderTriggerCalculator.isHighPriority(task),
+                    isSnooze = true,
                 )
             } else {
                 // Keep overdue snooze pending until delivery is resolved.
-                if (!hasPendingAlarmOrWork(task.id, snoozeReminderId)) {
+                if (!hasPendingAlarmOrWork(task.id, snoozeReminderId, isSnooze = true)) {
                     scheduleAlarmOrFallback(
                         taskId = task.id,
                         reminderId = snoozeReminderId,
                         triggerAt = Instant.ofEpochMilli(snoozeTriggerEpochMs),
                         now = now,
                         isHighPriority = ReminderTriggerCalculator.isHighPriority(task),
+                        isSnooze = true,
                     )
                 }
             }
@@ -239,15 +245,16 @@ class PhoneReminderScheduler(
                 triggerAt = trigger.triggerAt,
                 now = now,
                 isHighPriority = trigger.isHighPriority,
+                isSnooze = false,
             )
         }
         pruneTrackedTaskIfEmpty(task.id)
     }
 
-    private fun hasPendingAlarmOrWork(taskId: String, reminderId: String): Boolean {
-        if (hasPendingAlarmIntent(appContext, taskId, reminderId)) return true
+    private fun hasPendingAlarmOrWork(taskId: String, reminderId: String, isSnooze: Boolean = false): Boolean {
+        if (hasPendingAlarmIntent(appContext, taskId, reminderId, isSnooze = isSnooze)) return true
         val workInfos = runCatching {
-            WorkManager.getInstance(appContext).getWorkInfosForUniqueWork(uniqueWorkName(taskId, reminderId)).get()
+            WorkManager.getInstance(appContext).getWorkInfosForUniqueWork(uniqueWorkName(taskId, reminderId, isSnooze = isSnooze)).get()
         }.getOrNull() ?: return false
         return workInfos.any { it.state == WorkInfo.State.ENQUEUED || it.state == WorkInfo.State.RUNNING }
     }
@@ -258,9 +265,10 @@ class PhoneReminderScheduler(
         triggerAt: Instant,
         now: Instant,
         isHighPriority: Boolean,
+        isSnooze: Boolean = false,
     ) {
         val triggerMillis = triggerAt.toEpochMilli()
-        val requestCode = requestCodeFor(taskId, reminderId)
+        val requestCode = requestCodeFor(taskId, reminderId, isSnooze = isSnooze)
         val pendingIntent = buildAlarmPendingIntent(
             context = appContext,
             taskId = taskId,
@@ -268,6 +276,7 @@ class PhoneReminderScheduler(
             isHighPriority = isHighPriority,
             requestCode = requestCode,
             triggerEpochMs = triggerMillis,
+            isSnooze = isSnooze,
         )
 
         val alarmManager = alarmManagerProvider()
@@ -305,6 +314,7 @@ class PhoneReminderScheduler(
             isHighPriority = isHighPriority,
             triggerEpochMs = triggerMillis,
             delayMillis = delayMillis,
+            isSnooze = isSnooze,
         )
     }
 
@@ -349,10 +359,10 @@ class PhoneReminderScheduler(
                 .commit()
         }
         val snoozeReminderId = ReminderTriggerCalculator.snoozeReminderId(taskId)
-        cancelAlarmPendingIntent(appContext, taskId, snoozeReminderId, alarmManagerProvider())
+        cancelAlarmPendingIntent(appContext, taskId, snoozeReminderId, alarmManagerProvider(), isSnooze = true)
         if (cancelWork) {
             runCatching {
-                WorkManager.getInstance(appContext).cancelUniqueWork(uniqueWorkName(taskId, snoozeReminderId))
+                WorkManager.getInstance(appContext).cancelUniqueWork(uniqueWorkName(taskId, snoozeReminderId, isSnooze = true))
             }
         }
     }
@@ -453,6 +463,7 @@ class PhoneReminderScheduler(
         isHighPriority: Boolean,
         triggerEpochMs: Long,
         delayMillis: Long,
+        isSnooze: Boolean = false,
     ) {
         runCatching {
             val request = OneTimeWorkRequestBuilder<ReminderFallbackWorker>()
@@ -463,13 +474,14 @@ class PhoneReminderScheduler(
                         ReminderAlarmReceiver.EXTRA_REMINDER_ID to reminderId,
                         ReminderAlarmReceiver.EXTRA_IS_HIGH_PRIORITY to isHighPriority,
                         ReminderAlarmReceiver.EXTRA_TRIGGER_EPOCH_MS to triggerEpochMs,
+                        ReminderAlarmReceiver.EXTRA_IS_SNOOZE to isSnooze,
                     ),
                 )
                 .addTag(workTagForTask(taskId))
                 .build()
 
             WorkManager.getInstance(appContext).enqueueUniqueWork(
-                uniqueWorkName(taskId, reminderId),
+                uniqueWorkName(taskId, reminderId, isSnooze = isSnooze),
                 ExistingWorkPolicy.REPLACE,
                 request,
             )
@@ -490,20 +502,25 @@ class PhoneReminderScheduler(
             context: Context,
             taskId: String,
             reminderId: String,
+            isSnooze: Boolean = false,
         ): Boolean {
             val intent = Intent(context, ReminderAlarmReceiver::class.java).apply {
-                data = alarmDataUri(taskId, reminderId)
+                data = alarmDataUri(taskId, reminderId, isSnooze = isSnooze)
             }
             return PendingIntent.getBroadcast(
                 context,
-                requestCodeFor(taskId, reminderId),
+                requestCodeFor(taskId, reminderId, isSnooze = isSnooze),
                 intent,
                 PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
             ) != null
         }
 
-        fun alarmDataUri(taskId: String, reminderId: String): Uri =
-            Uri.parse("weardo://reminder/${Uri.encode(taskId)}/${Uri.encode(reminderId)}")
+        fun alarmDataUri(taskId: String, reminderId: String, isSnooze: Boolean = false): Uri =
+            if (isSnooze) {
+                Uri.parse("weardo://reminder/${Uri.encode(taskId)}/snooze/${Uri.encode(reminderId)}")
+            } else {
+                Uri.parse("weardo://reminder/${Uri.encode(taskId)}/${Uri.encode(reminderId)}")
+            }
 
         internal fun stablePositiveHash(input: String): Int {
             val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
@@ -514,26 +531,35 @@ class PhoneReminderScheduler(
             return raw.coerceAtLeast(1)
         }
 
-        fun requestCodeFor(taskId: String, reminderId: String): Int =
-            stablePositiveHash("$taskId\u0000$reminderId")
+        fun requestCodeFor(taskId: String, reminderId: String, isSnooze: Boolean = false): Int =
+            if (isSnooze) {
+                stablePositiveHash("snooze\u0000$taskId\u0000$reminderId")
+            } else {
+                stablePositiveHash("$taskId\u0000$reminderId")
+            }
 
         fun workTagForTask(taskId: String): String = "weardo_reminder_task_$taskId"
 
-        fun uniqueWorkName(taskId: String, reminderId: String): String =
-            "weardo_reminder_${taskId}_$reminderId"
+        fun uniqueWorkName(taskId: String, reminderId: String, isSnooze: Boolean = false): String =
+            if (isSnooze) {
+                "weardo_reminder_snooze_${taskId}_$reminderId"
+            } else {
+                "weardo_reminder_${taskId}_$reminderId"
+            }
 
         fun cancelAlarmPendingIntent(
             context: Context,
             taskId: String,
             reminderId: String,
             alarmManager: AlarmManager? = context.applicationContext.getSystemService(AlarmManager::class.java),
+            isSnooze: Boolean = false,
         ) {
             val intent = Intent(context, ReminderAlarmReceiver::class.java).apply {
-                data = alarmDataUri(taskId, reminderId)
+                data = alarmDataUri(taskId, reminderId, isSnooze = isSnooze)
             }
             val existing = PendingIntent.getBroadcast(
                 context,
-                requestCodeFor(taskId, reminderId),
+                requestCodeFor(taskId, reminderId, isSnooze = isSnooze),
                 intent,
                 PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE,
             )
@@ -548,21 +574,28 @@ class PhoneReminderScheduler(
             taskId: String,
             reminderId: String,
             isHighPriority: Boolean,
-            requestCode: Int = requestCodeFor(taskId, reminderId),
+            requestCode: Int = -1,
             triggerEpochMs: Long? = null,
+            isSnooze: Boolean = false,
         ): PendingIntent {
+            val resolvedRequestCode = if (requestCode >= 0) {
+                requestCode
+            } else {
+                requestCodeFor(taskId, reminderId, isSnooze = isSnooze)
+            }
             val intent = Intent(context, ReminderAlarmReceiver::class.java).apply {
-                data = alarmDataUri(taskId, reminderId)
+                data = alarmDataUri(taskId, reminderId, isSnooze = isSnooze)
                 putExtra(ReminderAlarmReceiver.EXTRA_TASK_ID, taskId)
                 putExtra(ReminderAlarmReceiver.EXTRA_REMINDER_ID, reminderId)
                 putExtra(ReminderAlarmReceiver.EXTRA_IS_HIGH_PRIORITY, isHighPriority)
+                putExtra(ReminderAlarmReceiver.EXTRA_IS_SNOOZE, isSnooze)
                 if (triggerEpochMs != null) {
                     putExtra(ReminderAlarmReceiver.EXTRA_TRIGGER_EPOCH_MS, triggerEpochMs)
                 }
             }
             return PendingIntent.getBroadcast(
                 context,
-                requestCode,
+                resolvedRequestCode,
                 intent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
@@ -579,6 +612,12 @@ class ReminderFallbackWorker(
         val reminderId = inputData.getString(ReminderAlarmReceiver.EXTRA_REMINDER_ID).orEmpty()
         val isHighPriority = inputData.getBoolean(ReminderAlarmReceiver.EXTRA_IS_HIGH_PRIORITY, false)
         val triggerEpochMs = inputData.getLong(ReminderAlarmReceiver.EXTRA_TRIGGER_EPOCH_MS, -1L).takeIf { it > 0L }
+        val explicitIsSnooze = if (inputData.keyValueMap.containsKey(ReminderAlarmReceiver.EXTRA_IS_SNOOZE)) {
+            inputData.getBoolean(ReminderAlarmReceiver.EXTRA_IS_SNOOZE, false)
+        } else {
+            null
+        }
+        val isSnooze = explicitIsSnooze ?: ReminderTriggerCalculator.isSnoozeReminderIdForTask(taskId, reminderId)
         val container = WearDoReminderRuntime.resolve(applicationContext)
         val task = if (container != null) {
             val accepted = container.reminderScheduler.markReminderDelivered(
@@ -586,6 +625,7 @@ class ReminderFallbackWorker(
                 reminderId = reminderId,
                 triggerEpochMs = triggerEpochMs,
                 cancelWork = false,
+                isSnooze = isSnooze,
             )
             if (!accepted) {
                 return Result.success()
@@ -597,7 +637,6 @@ class ReminderFallbackWorker(
             if (resolved == null || !ReminderTriggerCalculator.isTaskEligibleForReminders(resolved)) {
                 return Result.success()
             }
-            val isSnooze = reminderId.startsWith(PhoneReminderScheduler.SNOOZE_REMINDER_PREFIX)
             if (reminderId.isNotEmpty() && !isSnooze && resolved.reminders.none { it.id == reminderId }) {
                 return Result.success()
             }
@@ -606,7 +645,7 @@ class ReminderFallbackWorker(
             null
         }
         if (reminderId.isNotEmpty()) {
-            PhoneReminderScheduler.cancelAlarmPendingIntent(applicationContext, taskId, reminderId)
+            PhoneReminderScheduler.cancelAlarmPendingIntent(applicationContext, taskId, reminderId, isSnooze = isSnooze)
         }
         ReminderNotificationPoster.postReminderNotification(
             context = applicationContext,
@@ -615,6 +654,7 @@ class ReminderFallbackWorker(
             taskDescription = task?.description,
             reminderId = reminderId,
             isHighPriority = task?.let(ReminderTriggerCalculator::isHighPriority) ?: isHighPriority,
+            isSnooze = isSnooze,
         )
         return Result.success()
     }

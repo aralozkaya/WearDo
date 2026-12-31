@@ -864,6 +864,103 @@ class DefaultSyncCoordinator(
                     } catch (ex: Exception) {
                         failureFromException(ex, "Failed resolving conflict in DAVx5 provider.", retryable = true)
                     }
+                } else if (config.mode == SyncMode.COMPANION_RELAY) {
+                    if (isDeleteConflict) {
+                        val dataLayer = wearDataLayerClient ?: return@withSyncAccount SyncOutcome.Failure(
+                            reason = "Wear Data Layer client is unavailable.",
+                            retryable = false,
+                        )
+                        val peer = dataLayer.getConnectedNodes().singleOrNull()
+                            ?: return@withSyncAccount SyncOutcome.Failure(
+                                reason = "Relay sync requires exactly one connected companion.",
+                                retryable = true,
+                            )
+                        val snapshot = dataLayer.requestSnapshot(peer.id, SyncTrigger.MANUAL_PULL_TO_REFRESH)
+                            ?: return@withSyncAccount SyncOutcome.Failure(
+                                reason = "No tasks snapshot received from companion relay.",
+                                retryable = true,
+                            )
+                        val targetCollectionId = pendingDelete?.collectionId
+                            ?.takeUnless { it.isBlank() || it == "local" }
+                            ?: task.collectionId.ifBlank { "local" }
+                        val remoteMatch = if (targetCollectionId != "local") {
+                            val collectionMatches = snapshot.tasks.filter {
+                                it.collectionId == targetCollectionId &&
+                                    it.uid == task.uid &&
+                                    it.recurrenceId.orEmpty() == task.recurrenceId.orEmpty()
+                            }
+                            if (collectionMatches.size > 1) {
+                                return@withSyncAccount SyncOutcome.Failure(
+                                    reason = "Multiple relay tasks matched this conflict in collection $targetCollectionId.",
+                                    retryable = false,
+                                )
+                            }
+                            collectionMatches.singleOrNull()
+                        } else {
+                            val nonLocalMatches = snapshot.tasks.filter {
+                                it.collectionId.isNotBlank() &&
+                                    it.collectionId != "local" &&
+                                    it.uid == task.uid &&
+                                    it.recurrenceId.orEmpty() == task.recurrenceId.orEmpty()
+                            }
+                            val localMatches = snapshot.tasks.filter {
+                                it.collectionId.ifBlank { "local" } == "local" &&
+                                    it.uid == task.uid &&
+                                    it.recurrenceId.orEmpty() == task.recurrenceId.orEmpty()
+                            }
+                            val candidates = nonLocalMatches + localMatches
+                            if (candidates.size > 1) {
+                                return@withSyncAccount SyncOutcome.Failure(
+                                    reason = "Task matched multiple collections in relay snapshot; cannot resolve deletion unambiguously.",
+                                    retryable = false,
+                                )
+                            }
+                            candidates.singleOrNull()
+                        }
+                        if (remoteMatch == null) {
+                            val collectionComplete = targetCollectionId in snapshot.completeCollectionIds ||
+                                (targetCollectionId == "local" && snapshot.fullDavx5Inventory)
+                            if (!collectionComplete) {
+                                if (snapshot.fullDavx5Inventory &&
+                                    targetCollectionId.startsWith(ContentResolverDmfsTasksBridge.COLLECTION_PREFIX)
+                                ) {
+                                    return@withSyncAccount SyncOutcome.Failure(
+                                        reason = "The companion no longer lists the task collection. Accept the server version to clear this conflict.",
+                                        retryable = false,
+                                    )
+                                }
+                                return@withSyncAccount SyncOutcome.Failure(
+                                    reason = "Waiting for a complete companion snapshot.",
+                                    retryable = true,
+                                )
+                            }
+                            taskRepository.markMutationSynced(
+                                taskId = task.id,
+                                newEtag = null,
+                                expectedMutationSeqId = pendingDelete?.seqId,
+                                expectedOperation = pendingDelete?.operation ?: MutationOperation.DELETE,
+                            )
+                            syncNowInternal(SyncTrigger.LOCAL_MUTATION)
+                        } else {
+                            val rebased = taskRepository.rebasePendingDeleteForConflictResolution(
+                                taskId = task.id,
+                                expectedMutationSeqId = pendingDelete?.seqId,
+                                newEtag = remoteMatch.etag,
+                                newCollectionId = remoteMatch.collectionId.takeIf { it.isNotBlank() } ?: targetCollectionId,
+                                newRemoteHref = remoteMatch.remoteHref,
+                            )
+                            if (!rebased) {
+                                return@withSyncAccount SyncOutcome.Failure(
+                                    reason = "Task was modified locally while fetching relay snapshot. Please retry.",
+                                    retryable = true,
+                                )
+                            }
+                            syncNowInternal(SyncTrigger.LOCAL_MUTATION)
+                        }
+                    } else {
+                        taskRepository.upsertLocalTask(task)
+                        syncNowInternal(SyncTrigger.LOCAL_MUTATION)
+                    }
                 } else {
                     if (isDeleteConflict) {
                         if (task.syncState != SyncState.PENDING_DELETE) {

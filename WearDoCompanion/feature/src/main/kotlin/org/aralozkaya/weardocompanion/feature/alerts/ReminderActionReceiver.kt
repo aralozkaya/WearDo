@@ -35,12 +35,28 @@ class ReminderActionReceiver : BroadcastReceiver() {
                     }
                     ACTION_SNOOZE_TASK -> {
                         val originalReminderId = intent.getStringExtra(ReminderAlarmReceiver.EXTRA_REMINDER_ID).orEmpty()
+                        val originalIsSnooze = if (intent.hasExtra(ReminderAlarmReceiver.EXTRA_IS_SNOOZE)) {
+                            intent.getBooleanExtra(ReminderAlarmReceiver.EXTRA_IS_SNOOZE, false)
+                        } else {
+                            ReminderTriggerCalculator.isSnoozeReminderIdForTask(taskId, originalReminderId)
+                        }
                         if (originalReminderId.isNotEmpty()) {
                             runCatching {
                                 WorkManager.getInstance(context)
-                                    .cancelUniqueWork(PhoneReminderScheduler.uniqueWorkName(taskId, originalReminderId))
+                                    .cancelUniqueWork(
+                                        PhoneReminderScheduler.uniqueWorkName(
+                                            taskId,
+                                            originalReminderId,
+                                            isSnooze = originalIsSnooze,
+                                        ),
+                                    )
                             }
-                            PhoneReminderScheduler.cancelAlarmPendingIntent(context, taskId, originalReminderId)
+                            PhoneReminderScheduler.cancelAlarmPendingIntent(
+                                context,
+                                taskId,
+                                originalReminderId,
+                                isSnooze = originalIsSnooze,
+                            )
                         }
                         val task = container.taskRepository.getTask(taskId)
                         if (task != null && ReminderTriggerCalculator.isTaskEligibleForReminders(task)) {

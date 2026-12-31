@@ -812,7 +812,18 @@ END:VCALENDAR</C:calendar-data>
             assertThat(shadowAlarm.scheduledAlarms.map { it.triggerAtMs }).containsExactly(newTriggerMs)
             assertThat(shadowOf(notifManager).allNotifications).isEmpty()
 
-            // Matching fallback worker posts cleanly and clears tracking
+            // Register matching unique work so cancelWork = false vs true is observable
+            val wm = WorkManager.getInstance(context)
+            val workName = PhoneReminderScheduler.uniqueWorkName(task.id, "r-move")
+            val registeredReq = OneTimeWorkRequestBuilder<ReminderFallbackWorker>()
+                .setInitialDelay(10, java.util.concurrent.TimeUnit.MINUTES)
+                .addTag(PhoneReminderScheduler.workTagForTask(task.id))
+                .build()
+            wm.enqueueUniqueWork(workName, androidx.work.ExistingWorkPolicy.REPLACE, registeredReq).result.get()
+            assertThat(wm.getWorkInfosForUniqueWork(workName).get().single().state)
+                .isEqualTo(WorkInfo.State.ENQUEUED)
+
+            // Matching fallback worker posts cleanly, clears alarm tracking, and leaves unique work uncancelled
             val currentWorker = TestListenableWorkerBuilder<ReminderFallbackWorker>(context)
                 .setInputData(
                     workDataOf(
@@ -824,6 +835,118 @@ END:VCALENDAR</C:calendar-data>
                 .build()
             assertThat(currentWorker.doWork()).isEqualTo(ListenableWorker.Result.success())
             assertThat(shadowOf(notifManager).allNotifications).hasSize(1)
+            assertThat(shadowAlarm.scheduledAlarms).isEmpty()
+            assertThat(wm.getWorkInfosForUniqueWork(workName).get().single().state)
+                .isEqualTo(WorkInfo.State.ENQUEUED)
+        }
+
+    @Test
+    fun importedSnoozePrefixedUidReminder_deliversOnAlarmAndFallback_andPreservesSnoozeValidation(): Unit =
+        runBlocking {
+            org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(true)
+            val alarmManager = context.getSystemService(AlarmManager::class.java)!!
+            val shadowAlarm = shadowOf(alarmManager)
+            val notifManager = context.getSystemService(NotificationManager::class.java)!!
+            val shadowNotif = shadowOf(notifManager)
+
+            val futureDue = fixedNow.plusSeconds(7200)
+            val dueIcs = futureDue.toString()
+                .replace("-", "")
+                .replace(":", "")
+                .replace(Regex("\\.\\d+Z$"), "Z")
+
+            val alarmIcs = """
+                BEGIN:VCALENDAR
+                VERSION:2.0
+                PRODID:-//Test//EN
+                BEGIN:VTODO
+                UID:snooze_demo
+                DTSTAMP:20261203T100000Z
+                DUE:$dueIcs
+                SUMMARY:Imported snooze-prefixed alarm
+                STATUS:NEEDS-ACTION
+                BEGIN:VALARM
+                ACTION:DISPLAY
+                DESCRIPTION:Alarm check
+                TRIGGER:-PT15M
+                END:VALARM
+                END:VTODO
+                END:VCALENDAR
+            """.trimIndent()
+            val parsed = org.aralozkaya.weardo.shared.caldav.IcsCodec.parseTasks(alarmIcs)
+            assertThat(parsed).hasSize(1)
+            assertThat(parsed.single().reminders.single().id).isEqualTo("snooze_demo-alarm-0")
+
+            container.taskRepository.importTasks(parsed, "local")
+            val importedTask = container.taskRepository.getTask(parsed.single().id)!!
+            container.reminderScheduler.syncSchedules(listOf(importedTask))
+            assertThat(shadowAlarm.scheduledAlarms).hasSize(1)
+            val scheduledIntent = shadowOf(shadowAlarm.scheduledAlarms.single().operation).savedIntent
+            assertThat(scheduledIntent.getStringExtra(ReminderAlarmReceiver.EXTRA_REMINDER_ID))
+                .isEqualTo("snooze_demo-alarm-0")
+            assertThat(scheduledIntent.getBooleanExtra(ReminderAlarmReceiver.EXTRA_IS_SNOOZE, true))
+                .isFalse()
+
+            // AlarmManager delivery posts notification for regular reminder even though ID starts with "snooze_"
+            ReminderAlarmReceiver().onReceive(context, scheduledIntent)
+            container.awaitIdleReceivers()
+            assertThat(shadowNotif.allNotifications).hasSize(1)
+            assertThat(shadowAlarm.scheduledAlarms).isEmpty()
+
+            // Fallback WorkManager delivery for another snooze-prefixed imported UID also posts cleanly
+            notifManager.cancelAll()
+            val workIcs = alarmIcs.replace("UID:snooze_demo", "UID:snooze_demo_work")
+            val parsedWork = org.aralozkaya.weardo.shared.caldav.IcsCodec.parseTasks(workIcs)
+            container.taskRepository.importTasks(parsedWork, "local")
+            val importedWorkTask = container.taskRepository.getTask(parsedWork.single().id)!!
+            val fallbackScheduler = PhoneReminderScheduler(
+                context = context,
+                ioDispatcher = Dispatchers.IO,
+                nowProvider = { fixedNow },
+                alarmManagerProvider = { null },
+            )
+            fallbackScheduler.syncSchedules(listOf(importedWorkTask))
+            val workName = PhoneReminderScheduler.uniqueWorkName(
+                importedWorkTask.id,
+                importedWorkTask.reminders.single().id,
+                isSnooze = false,
+            )
+            val enqueuedInfo = WorkManager.getInstance(context).getWorkInfosForUniqueWork(workName).get().single()
+            assertThat(enqueuedInfo.state).isEqualTo(WorkInfo.State.ENQUEUED)
+
+            val expectedTriggerMs = fixedNow.plusSeconds(7200 - 900).toEpochMilli()
+            val fallbackWorker = TestListenableWorkerBuilder<ReminderFallbackWorker>(context)
+                .setInputData(
+                    workDataOf(
+                        ReminderAlarmReceiver.EXTRA_TASK_ID to importedWorkTask.id,
+                        ReminderAlarmReceiver.EXTRA_REMINDER_ID to importedWorkTask.reminders.single().id,
+                        ReminderAlarmReceiver.EXTRA_TRIGGER_EPOCH_MS to expectedTriggerMs,
+                        ReminderAlarmReceiver.EXTRA_IS_SNOOZE to false,
+                    ),
+                )
+                .build()
+            assertThat(fallbackWorker.doWork()).isEqualTo(ListenableWorker.Result.success())
+            assertThat(shadowNotif.allNotifications).hasSize(1)
+
+            // Real snooze scheduling still validates its snooze timestamp
+            notifManager.cancelAll()
+            container.reminderScheduler.scheduleSnooze(importedTask, snoozeMinutes = 15)
+            val snoozeIntent = shadowOf(shadowAlarm.scheduledAlarms.single().operation).savedIntent
+            assertThat(snoozeIntent.getBooleanExtra(ReminderAlarmReceiver.EXTRA_IS_SNOOZE, false)).isTrue()
+            val snoozeTriggerMs = snoozeIntent.getLongExtra(ReminderAlarmReceiver.EXTRA_TRIGGER_EPOCH_MS, -1L)
+            assertThat(snoozeTriggerMs).isGreaterThan(0L)
+
+            val staleSnoozeIntent = Intent(snoozeIntent).apply {
+                putExtra(ReminderAlarmReceiver.EXTRA_TRIGGER_EPOCH_MS, snoozeTriggerMs - 60_000L)
+            }
+            ReminderAlarmReceiver().onReceive(context, staleSnoozeIntent)
+            container.awaitIdleReceivers()
+            assertThat(shadowNotif.allNotifications).isEmpty()
+            assertThat(shadowAlarm.scheduledAlarms).hasSize(1)
+
+            ReminderAlarmReceiver().onReceive(context, snoozeIntent)
+            container.awaitIdleReceivers()
+            assertThat(shadowNotif.allNotifications).hasSize(1)
             assertThat(shadowAlarm.scheduledAlarms).isEmpty()
         }
 }

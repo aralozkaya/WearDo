@@ -27,6 +27,7 @@ object ReminderNotificationPoster {
         taskDescription: String?,
         reminderId: String,
         isHighPriority: Boolean,
+        isSnooze: Boolean = false,
     ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
@@ -72,6 +73,7 @@ object ReminderNotificationPoster {
             data = PhoneReminderScheduler.alarmDataUri(taskId, "snooze:$reminderId")
             putExtra(ReminderAlarmReceiver.EXTRA_TASK_ID, taskId)
             putExtra(ReminderAlarmReceiver.EXTRA_REMINDER_ID, reminderId)
+            putExtra(ReminderAlarmReceiver.EXTRA_IS_SNOOZE, isSnooze)
             putExtra(ReminderActionReceiver.EXTRA_NOTIFICATION_ID, notificationId)
         }
         val snoozePendingIntent = PendingIntent.getBroadcast(
@@ -111,13 +113,19 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
         val reminderId = intent.getStringExtra(EXTRA_REMINDER_ID).orEmpty()
         val fallbackHighPriority = intent.getBooleanExtra(EXTRA_IS_HIGH_PRIORITY, false)
         val triggerEpochMs = intent.getLongExtra(EXTRA_TRIGGER_EPOCH_MS, -1L).takeIf { it > 0L }
+        val explicitIsSnooze = if (intent.hasExtra(EXTRA_IS_SNOOZE)) {
+            intent.getBooleanExtra(EXTRA_IS_SNOOZE, false)
+        } else {
+            null
+        }
+        val isSnooze = explicitIsSnooze ?: ReminderTriggerCalculator.isSnoozeReminderIdForTask(taskId, reminderId)
 
         val container = WearDoReminderRuntime.resolve(context)
         if (container == null) {
             if (reminderId.isNotEmpty()) {
                 runCatching {
                     WorkManager.getInstance(context)
-                        .cancelUniqueWork(PhoneReminderScheduler.uniqueWorkName(taskId, reminderId))
+                        .cancelUniqueWork(PhoneReminderScheduler.uniqueWorkName(taskId, reminderId, isSnooze = isSnooze))
                 }
             }
             ReminderNotificationPoster.postReminderNotification(
@@ -127,6 +135,7 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
                 taskDescription = null,
                 reminderId = reminderId,
                 isHighPriority = fallbackHighPriority,
+                isSnooze = isSnooze,
             )
             return
         }
@@ -139,6 +148,7 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
                     reminderId = reminderId,
                     triggerEpochMs = triggerEpochMs,
                     cancelWork = true,
+                    isSnooze = isSnooze,
                 )
                 if (!accepted) {
                     return@launch
@@ -150,7 +160,6 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
                 if (task == null || !ReminderTriggerCalculator.isTaskEligibleForReminders(task)) {
                     return@launch
                 }
-                val isSnooze = reminderId.startsWith(PhoneReminderScheduler.SNOOZE_REMINDER_PREFIX)
                 if (reminderId.isNotEmpty() && !isSnooze && task.reminders.none { it.id == reminderId }) {
                     return@launch
                 }
@@ -161,6 +170,7 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
                     taskDescription = task.description,
                     reminderId = reminderId,
                     isHighPriority = ReminderTriggerCalculator.isHighPriority(task),
+                    isSnooze = isSnooze,
                 )
             } finally {
                 pendingResult?.finish()
@@ -173,5 +183,6 @@ class ReminderAlarmReceiver : BroadcastReceiver() {
         const val EXTRA_REMINDER_ID = "extra_reminder_id"
         const val EXTRA_IS_HIGH_PRIORITY = "extra_is_high_priority"
         const val EXTRA_TRIGGER_EPOCH_MS = "extra_trigger_epoch_ms"
+        const val EXTRA_IS_SNOOZE = "extra_is_snooze"
     }
 }

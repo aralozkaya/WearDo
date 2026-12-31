@@ -4,6 +4,11 @@ import android.Manifest
 import android.app.AlarmManager
 import android.content.Context
 import android.content.pm.PackageManager
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.Configuration
 import androidx.work.ListenableWorker
@@ -16,12 +21,14 @@ import mockwebserver3.MockResponse
 import mockwebserver3.junit4.MockWebServerRule
 import org.aralozkaya.weardo.shared.model.SyncConfig
 import org.aralozkaya.weardo.shared.model.SyncMode
+import org.aralozkaya.weardo.shared.model.TodoTask
 import org.aralozkaya.weardo.shared.sync.SyncTrigger
 import org.aralozkaya.weardo.shared.sync.WearDoSyncRuntime
 import org.aralozkaya.weardo.shared.sync.WearDoSyncWorker
 import org.aralozkaya.weardo.shared.sync.WearSyncWorkConstants
 import org.aralozkaya.weardocompanion.feature.alerts.ReminderAlarmReceiver
 import org.aralozkaya.weardocompanion.feature.di.WearDoContainerProvider
+import org.aralozkaya.weardocompanion.feature.ui.WearDoTestTags
 import org.junit.After
 import org.junit.Rule
 import org.junit.Test
@@ -38,6 +45,9 @@ class MobileManifestAndShellTest {
 
     @get:Rule
     val serverRule = MockWebServerRule()
+
+    @get:Rule
+    val composeRule = createEmptyComposeRule()
 
     @After
     fun tearDown() {
@@ -208,29 +218,81 @@ END:VCALENDAR</C:calendar-data>
 
     @Test
     fun mainActivity_preservesConsumedReminderStateAcrossRecreation() {
-        val launchIntent = android.content.Intent(
-            ApplicationProvider.getApplicationContext<WearDoCompanionApplication>(),
-            MainActivity::class.java,
-        ).apply {
+        val app = ApplicationProvider.getApplicationContext<WearDoCompanionApplication>()
+        runBlocking {
+            app.wearDoContainer.settingsRepository.updateAppSettings {
+                it.copy(onboardingCompleted = true)
+            }
+            app.wearDoContainer.settingsRepository.updateSyncConfig {
+                SyncConfig(mode = SyncMode.LOCAL_ONLY)
+            }
+            app.wearDoContainer.taskRepository.upsertLocalTask(
+                TodoTask(
+                    id = "task-rotate-1",
+                    uid = "uid-task-rotate-1",
+                    collectionId = "local",
+                    summary = "Rotate reminder task",
+                ),
+            )
+        }
+
+        val launchIntent = android.content.Intent(app, MainActivity::class.java).apply {
             putExtra(ReminderAlarmReceiver.EXTRA_TASK_ID, "task-rotate-1")
         }
-        val controller = org.robolectric.Robolectric.buildActivity(MainActivity::class.java, launchIntent)
-            .create()
-            .start()
-            .resume()
+        val controller = Robolectric.buildActivity(MainActivity::class.java, launchIntent).setup()
         val outState = android.os.Bundle()
-        controller.saveInstanceState(outState)
-        assertThat(outState.getLong("state_pending_task_request_id")).isEqualTo(1L)
+        try {
+            composeRule.waitUntil(5_000L) {
+                composeRule.onAllNodesWithTag(WearDoTestTags.EDITOR_SCREEN)
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+            composeRule.onNodeWithTag(WearDoTestTags.EDITOR_SCREEN).assertIsDisplayed()
 
-        // Recreate with saved state and same intent -> must restore saved request id instead of incrementing again
-        val recreated = org.robolectric.Robolectric.buildActivity(MainActivity::class.java, launchIntent)
+            composeRule.onNodeWithTag(WearDoTestTags.BTN_EDITOR_BACK).performClick()
+            composeRule.waitUntil(5_000L) {
+                composeRule.onAllNodesWithTag(WearDoTestTags.TASK_LIST_SCREEN)
+                    .fetchSemanticsNodes()
+                    .isNotEmpty() &&
+                    composeRule.onAllNodesWithTag(WearDoTestTags.EDITOR_SCREEN)
+                        .fetchSemanticsNodes()
+                        .isEmpty()
+            }
+
+            controller.saveInstanceState(outState)
+            assertThat(outState.getString("state_pending_task_id")).isNull()
+            assertThat(outState.getLong("state_pending_task_request_id")).isEqualTo(1L)
+        } finally {
+            controller.pause().stop().destroy()
+        }
+
+        val recreatedController = Robolectric.buildActivity(MainActivity::class.java, launchIntent)
             .create(outState)
-            .get()
-        val outState2 = android.os.Bundle()
-        org.robolectric.Robolectric.buildActivity(MainActivity::class.java, launchIntent)
-            .create(outState)
-            .saveInstanceState(outState2)
-        assertThat(outState2.getLong("state_pending_task_request_id")).isEqualTo(1L)
-        assertThat(recreated).isNotNull()
+            .start()
+            .restoreInstanceState(outState)
+            .resume()
+            .visible()
+        try {
+            composeRule.waitUntil(5_000L) {
+                composeRule.onAllNodesWithTag(WearDoTestTags.TASK_LIST_SCREEN)
+                    .fetchSemanticsNodes()
+                    .isNotEmpty() &&
+                    composeRule.onAllNodesWithTag(WearDoTestTags.taskItem("task-rotate-1"))
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+            }
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag(WearDoTestTags.TASK_LIST_SCREEN).assertIsDisplayed()
+            assertThat(
+                composeRule.onAllNodesWithTag(WearDoTestTags.EDITOR_SCREEN).fetchSemanticsNodes(),
+            ).isEmpty()
+
+            val outState2 = android.os.Bundle()
+            recreatedController.saveInstanceState(outState2)
+            assertThat(outState2.getString("state_pending_task_id")).isNull()
+            assertThat(outState2.getLong("state_pending_task_request_id")).isEqualTo(1L)
+        } finally {
+            recreatedController.pause().stop().destroy()
+        }
     }
 }
