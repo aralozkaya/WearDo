@@ -75,7 +75,8 @@ class WearDoDatabaseAndRepositoryTest {
             repository.upsertLocalTaskWithRelayReceipt(task, "create-1") { throw failure }
         }.exceptionOrNull()
 
-        assertThat(thrown).isSameInstanceAs(failure)
+        assertThat(thrown).isInstanceOf(IllegalStateException::class.java)
+        assertThat(thrown?.message).isEqualTo("Receipt could not be built")
         assertThat(repository.getTask(task.id)).isNull()
         assertThat(repository.getPendingOperations()).isEmpty()
         assertThat(repository.getProcessedRelayReceiptJson("create-1")).isNull()
@@ -91,7 +92,8 @@ class WearDoDatabaseAndRepositoryTest {
             repository.deleteLocalTaskIfEtagMatchesWithRelayReceipt(task.id, null, "delete-1") { throw failure }
         }.exceptionOrNull()
 
-        assertThat(thrown).isSameInstanceAs(failure)
+        assertThat(thrown).isInstanceOf(IllegalStateException::class.java)
+        assertThat(thrown?.message).isEqualTo("Receipt could not be built")
         assertThat(repository.getTask(task.id)).isEqualTo(task)
         assertThat(repository.getPendingOperations()).containsExactly(originalOutbox)
         assertThat(repository.getProcessedRelayReceiptJson("delete-1")).isNull()
