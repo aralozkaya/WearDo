@@ -159,11 +159,9 @@ class F9CompanionIcsImportExportTest {
     fun t1_f9_04_mixedVeventAndVtodoImportsStrictlyVtodos(): Unit = runBlocking {
         val uri = safProvider.putDocument("mixed.ics", VTodoFixtureFactory.loadIcsFixture("mixed_vevent_vtodo.ics"))
         val result = host.container.icsFileService.importFromUri(uri, "local")
-        assertThat(result).isInstanceOf(IcsImportResult.Imported::class.java)
-        val count = (result as IcsImportResult.Imported).count
+        assertThat(result).isEqualTo(IcsImportResult.Imported(2))
         val imported = host.container.taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
-        assertThat(imported).hasSize(count)
-        assertThat(imported.none { it.summary.contains("Meeting", ignoreCase = true) && it.uid.startsWith("vevent") }).isTrue()
+        assertThat(imported.map { it.uid }).containsExactly("fixture-todo-1", "fixture-todo-2")
     }
 
     @Test

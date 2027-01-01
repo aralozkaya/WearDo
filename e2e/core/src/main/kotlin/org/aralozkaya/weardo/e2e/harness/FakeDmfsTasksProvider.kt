@@ -278,7 +278,8 @@ class FakeDmfsTasksProvider : ContentProvider() {
         if (selection.isNullOrBlank()) return true
         if (" IN (VALUES " in selection) {
             val args = requireNotNull(selectionArgs)
-            val name = row[DmfsTasksContract.Properties.DATA1] ?: row[DmfsTasksContract.Properties.DATA0]
+            val data1 = row[DmfsTasksContract.Properties.DATA1]
+            val name = data1?.takeIf { it != "" } ?: row[DmfsTasksContract.Properties.DATA0]
             return row[DmfsTasksContract.Properties.TASK_ID]?.toString() == args[0] &&
                 row[DmfsTasksContract.Properties.MIMETYPE] == args[1] &&
                 args.drop(2).chunked(2).any { (id, value) ->

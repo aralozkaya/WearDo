@@ -29,6 +29,10 @@ android {
             isIncludeAndroidResources = true
             all { test ->
                 test.systemProperty("weardo.repoRoot", repoRootPath)
+                test.systemProperty("weardo.liveCaldavTest", System.getProperty("weardo.liveCaldavTest") ?: "false")
+                System.getProperty("weardo.liveCaldavEnvFile")?.let {
+                    test.systemProperty("weardo.liveCaldavEnvFile", it)
+                }
                 test.jvmArgs(
                     "--add-opens=java.base/java.lang=ALL-UNNAMED",
                     "--add-opens=java.base/java.util=ALL-UNNAMED",

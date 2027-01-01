@@ -533,9 +533,12 @@ class F7SyncEngineAndDataLayerTest {
         val resolveOutcome = coordinator.resolveConflictKeepLocal("t3-08-task")
         assertThat(resolveOutcome).isInstanceOf(SyncOutcome.Success::class.java)
         val after = storage.taskRepository.getTask("t3-08-task")!!
+        val serverEtag = server.getResource(collectionPath, "t3-08-task.ics")?.etag
         assertThat(after.syncState).isEqualTo(SyncState.SYNCED)
-        assertThat(after.etag).isNotEqualTo("v1")
-        assertThat(after.etag).isNotEqualTo("v2")
+        assertThat(serverEtag).isNotNull()
+        assertThat(after.etag).isEqualTo(serverEtag)
+        assertThat(after.etag).isNotEqualTo("\"v1\"")
+        assertThat(after.etag).isNotEqualTo("\"v2\"")
     }
 
     @Test

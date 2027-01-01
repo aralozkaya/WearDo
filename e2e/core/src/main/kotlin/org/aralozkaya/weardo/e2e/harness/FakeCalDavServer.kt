@@ -42,6 +42,7 @@ class FakeCalDavServer(
     )
 
     private val etagCounter = AtomicInteger(1)
+    private val collectionRevisionCounter = AtomicInteger(1)
     private val collections = ConcurrentHashMap<String, CollectionConfig>()
     private val resourcesByCollection = ConcurrentHashMap<String, ConcurrentHashMap<String, ServerResource>>()
     private val forcedResponses = ArrayDeque<ForcedResponse>()
@@ -605,7 +606,7 @@ class FakeCalDavServer(
 
     private fun bumpCollectionTokens(dir: String) {
         val cfg = collections[dir] ?: return
-        val n = etagCounter.get()
+        val n = collectionRevisionCounter.getAndIncrement()
         cfg.ctag = "ctag-$n"
         cfg.syncToken = "http://weardo.test/ns/sync/$n"
     }

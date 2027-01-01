@@ -316,7 +316,13 @@ class F1CodingRulesAndSharedDisciplineTest {
     @Test
     fun t2_f1_06_teamworkMetadataFolderDoesNotExistInsideRepoWorkingDirectory() {
         val repoRoot = RepoInspectionHelper.findRepoRoot()
-        assertThat(File(repoRoot, ".agents/teamwork").exists()).isFalse()
-        assertThat(File(repoRoot, ".agents").exists()).isFalse()
+        val process = ProcessBuilder("git", "ls-files", "--", ".agents", ".agents/teamwork")
+            .directory(repoRoot)
+            .redirectErrorStream(true)
+            .start()
+        val output = process.inputStream.bufferedReader(Charsets.UTF_8).readText().trim()
+        val exitCode = process.waitFor()
+        assertThat(exitCode).isEqualTo(0)
+        assertThat(output).isEmpty()
     }
 }

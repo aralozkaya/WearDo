@@ -167,6 +167,11 @@ class WearDoCompanionUiTest {
         }
 
         composeRule.onNodeWithTag(WearDoTestTags.TASK_LIST_SCREEN).assertIsDisplayed()
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            container.fakeWatchInstallClient.capabilityCheckCount.get() >= 1 &&
+                container.fakeWatchInstallClient.pingCheckCount.get() >= 1 &&
+                container.watchInstallCoordinator.state.value !is org.aralozkaya.weardocompanion.feature.watchinstall.WatchInstallState.Checking
+        }
         composeRule.waitForIdle()
         composeRule.onNodeWithTag(WearDoTestTags.WATCH_INSTALL_CARD).assertDoesNotExist()
         assertThat(container.fakeWatchInstallClient.launchedPackages).isEmpty()

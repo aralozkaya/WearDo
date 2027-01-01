@@ -468,7 +468,17 @@ class F12WatchComposeUiTest {
         composeRule.onAllNodesWithText("null", substring = true, ignoreCase = true).assertCountEquals(0)
         composeRule.onAllNodesWithText("Description").assertCountEquals(0)
         composeRule.onAllNodesWithText("Recurrence").assertCountEquals(0)
-        composeRule.onAllNodesWithText("Parent UID").assertCountEquals(0)
+        composeRule.onAllNodesWithText("Parent").assertCountEquals(0)
+        // Walk the lazy detail list to ensure no offscreen section renders empty fields
+        val listNode = composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_TASK_DETAIL_LIST)
+        repeat(4) {
+            listNode.performTouchInput { swipeUp() }
+            composeRule.waitForIdle()
+            composeRule.onAllNodesWithText("null", substring = true, ignoreCase = true).assertCountEquals(0)
+            composeRule.onAllNodesWithText("Description").assertCountEquals(0)
+            composeRule.onAllNodesWithText("Recurrence").assertCountEquals(0)
+            composeRule.onAllNodesWithText("Parent").assertCountEquals(0)
+        }
     }
 
     @Test

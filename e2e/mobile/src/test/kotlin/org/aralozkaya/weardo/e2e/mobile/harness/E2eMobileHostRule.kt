@@ -40,6 +40,7 @@ import org.aralozkaya.weardocompanion.feature.watchinstall.WatchNode
 import org.junit.rules.ExternalResource
 import org.robolectric.Robolectric
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Isolated `:e2e:mobile` test host rule provisioning a real [WearDoAppContainer] wired to:
@@ -56,6 +57,9 @@ class E2eMobileHostRule(
 
     @Volatile
     var nowInstant: Instant = VTodoFixtureFactory.DEFAULT_NOW
+
+    val watchInstallCapabilityChecks = AtomicInteger(0)
+    val watchInstallPingChecks = AtomicInteger(0)
 
     @Volatile
     var alarmManagerOverride: (() -> AlarmManager?)? = null
@@ -136,8 +140,15 @@ class E2eMobileHostRule(
                     )
                 }
 
-            override suspend fun getNodesWithCapability(capability: String): Set<String> =
-                dataLayer.nodesWithCapability(capability).map { it.id }.toSet()
+            override suspend fun getNodesWithCapability(capability: String): Set<String> {
+                watchInstallCapabilityChecks.incrementAndGet()
+                return dataLayer.nodesWithCapability(capability).map { it.id }.toSet()
+            }
+
+            override suspend fun respondsToPing(nodeId: String): Boolean {
+                watchInstallPingChecks.incrementAndGet()
+                return false
+            }
 
             override suspend fun launchWatchPlayStore(nodeId: String, packageName: String) {
                 dataLayer.startRemoteActivity(

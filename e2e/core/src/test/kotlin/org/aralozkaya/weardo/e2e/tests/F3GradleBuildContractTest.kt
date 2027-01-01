@@ -296,12 +296,15 @@ class F3GradleBuildContractTest {
     fun t2_f3_06_localPropertiesOrEnvResolvesAndroidSdkUnderJbr25() {
         val repoRoot = RepoInspectionHelper.findRepoRoot()
         val localPropsFile = File(repoRoot, "local.properties")
-        val sdkDirPath = if (localPropsFile.isFile) {
+        val propSdkDir = if (localPropsFile.isFile) {
             val props = Properties().apply { localPropsFile.inputStream().use(::load) }
-            props.getProperty("sdk.dir")
+            props.getProperty("sdk.dir")?.takeIf { it.isNotBlank() }
         } else {
-            System.getenv("ANDROID_HOME") ?: System.getenv("ANDROID_SDK_ROOT")
+            null
         }
+        val sdkDirPath = propSdkDir
+            ?: System.getenv("ANDROID_HOME")?.takeIf { it.isNotBlank() }
+            ?: System.getenv("ANDROID_SDK_ROOT")?.takeIf { it.isNotBlank() }
 
         assertThat(sdkDirPath).isNotNull()
         assertThat(File(sdkDirPath!!).isDirectory).isTrue()

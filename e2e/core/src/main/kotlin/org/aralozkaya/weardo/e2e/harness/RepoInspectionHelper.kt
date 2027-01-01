@@ -60,6 +60,7 @@ object RepoInspectionHelper {
             name: String,
             version: String?,
             requireVersionMatch: Boolean = true,
+            unresolvedVersionRef: Boolean = false,
         ): Boolean {
             if (this.group != group) return false
             val nameOk = if (exactName != null) {
@@ -68,8 +69,11 @@ object RepoInspectionHelper {
                 name.startsWith(namePrefix)
             }
             if (!nameOk) return false
-            if (requireVersionMatch && version != null && this.version != version) {
-                return false
+            if (requireVersionMatch) {
+                if (unresolvedVersionRef) return false
+                if (version != null && this.version != version) {
+                    return false
+                }
             }
             return true
         }
@@ -79,8 +83,13 @@ object RepoInspectionHelper {
         val id: String,
         val version: String?,
     ) {
-        fun matches(pluginId: String, version: String?): Boolean {
+        fun matches(
+            pluginId: String,
+            version: String?,
+            unresolvedVersionRef: Boolean = false,
+        ): Boolean {
             if (this.id != pluginId) return false
+            if (unresolvedVersionRef) return false
             if (version != null && this.version != version) return false
             return true
         }
@@ -293,7 +302,8 @@ object RepoInspectionHelper {
                 accumulator.clear()
                 val eqIdx = full.indexOf('=')
                 if (eqIdx > 0) {
-                    val key = full.substring(0, eqIdx).trim()
+                    val rawKey = full.substring(0, eqIdx).trim()
+                    val key = unquoteTomlString(rawKey) ?: rawKey
                     val value = full.substring(eqIdx + 1).trim()
                     entries += TomlEntry(currentSection, key, value)
                 }
@@ -369,7 +379,8 @@ object RepoInspectionHelper {
         for (segment in splitTopLevelTomlSegments(body)) {
             val eqIdx = segment.indexOf('=')
             if (eqIdx <= 0) continue
-            val key = segment.substring(0, eqIdx).trim()
+            val rawKey = segment.substring(0, eqIdx).trim()
+            val key = unquoteTomlString(rawKey) ?: rawKey
             val valuePart = segment.substring(eqIdx + 1).trim()
             if (valuePart.startsWith("{")) {
                 val nested = parseInlineTomlTable(valuePart)
@@ -581,37 +592,66 @@ object RepoInspectionHelper {
 
         for (lib in catalog.libraries) {
             val resolvedVersion = lib.resolvedVersion(catalog.versions)
+            val unresolvedRef = lib.inlineVersion == null && lib.versionRef != null && resolvedVersion == null
             val directlyMatched = matchers.any {
-                it.matches(lib.group, lib.name, resolvedVersion, requireVersionMatch = true)
+                it.matches(
+                    lib.group,
+                    lib.name,
+                    resolvedVersion,
+                    requireVersionMatch = true,
+                    unresolvedVersionRef = unresolvedRef,
+                )
             }
             val bomComposeMatched = hasComposeBom &&
+                !unresolvedRef &&
                 resolvedVersion == null &&
                 lib.group in COMPOSE_BOM_MANAGED_GROUPS
             if (!directlyMatched && !bomComposeMatched) {
-                missing += "${lib.group}:${lib.name}:${resolvedVersion ?: "BOM"}"
+                missing += "${lib.group}:${lib.name}:${resolvedVersion ?: if (unresolvedRef) "unresolved(${lib.versionRef})" else "BOM"}"
             }
         }
 
         for (plugin in catalog.plugins) {
             val resolvedVersion = plugin.resolvedVersion(catalog.versions)
-            val directPluginMatch = pluginMatchers.any { it.matches(plugin.id, resolvedVersion) }
+            val unresolvedRef = plugin.inlineVersion == null && plugin.versionRef != null && resolvedVersion == null
+            val directPluginMatch = pluginMatchers.any {
+                it.matches(plugin.id, resolvedVersion, unresolvedVersionRef = unresolvedRef)
+            }
             val mappedCoordinateMatch = when {
                 plugin.id in ANDROID_PLUGIN_IDS -> matchers.any {
-                    it.matches("com.android.tools.build", "gradle", resolvedVersion, requireVersionMatch = true)
+                    it.matches(
+                        "com.android.tools.build",
+                        "gradle",
+                        resolvedVersion,
+                        requireVersionMatch = true,
+                        unresolvedVersionRef = unresolvedRef,
+                    )
                 }
                 plugin.id.startsWith("org.jetbrains.kotlin.") -> {
                     val suffix = plugin.id.removePrefix("org.jetbrains.kotlin.")
                     matchers.any {
-                        it.matches("org.jetbrains.kotlin", suffix, resolvedVersion, requireVersionMatch = true)
+                        it.matches(
+                            "org.jetbrains.kotlin",
+                            suffix,
+                            resolvedVersion,
+                            requireVersionMatch = true,
+                            unresolvedVersionRef = unresolvedRef,
+                        )
                     }
                 }
                 plugin.id == "com.google.devtools.ksp" -> matchers.any {
-                    it.matches("com.google.devtools.ksp", "symbol-processing-gradle-plugin", resolvedVersion, requireVersionMatch = true)
+                    it.matches(
+                        "com.google.devtools.ksp",
+                        "symbol-processing-gradle-plugin",
+                        resolvedVersion,
+                        requireVersionMatch = true,
+                        unresolvedVersionRef = unresolvedRef,
+                    )
                 }
                 else -> false
             }
             if (!directPluginMatch && !mappedCoordinateMatch) {
-                missing += "plugin:${plugin.id}:${resolvedVersion ?: "unspecified"}"
+                missing += "plugin:${plugin.id}:${resolvedVersion ?: if (unresolvedRef) "unresolved(${plugin.versionRef})" else "unspecified"}"
             }
         }
         return missing

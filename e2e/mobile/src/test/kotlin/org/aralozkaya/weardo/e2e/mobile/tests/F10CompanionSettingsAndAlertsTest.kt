@@ -343,7 +343,8 @@ class F10CompanionSettingsAndAlertsTest {
             .fetchSemanticsNodes()
         return nodes.any { node ->
             val texts = node.config.getOrNull(SemanticsProperties.Text).orEmpty().joinToString(" ") { it.text }.lowercase()
-            val keywords = listOf("permission", "allow", "enable", "grant", "denied")
+            if ("is granted" in texts) return@any false
+            val keywords = listOf("denied", "allow", "enable", "not granted", "disabled", "required")
             keywords.any { it in texts }
         }
     }

@@ -114,6 +114,11 @@ class F11WatchInstallAndPackagingTest {
         composeRule.setContent {
             WearDoCompanionApp(container = host.container, autoCheckWatchInstallOnStart = true)
         }
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            host.watchInstallCapabilityChecks.get() >= 1 &&
+                host.watchInstallPingChecks.get() >= 1 &&
+                host.container.watchInstallCoordinator.state.value !is WatchInstallState.Checking
+        }
         composeRule.waitForIdle()
         assertThat(host.dataLayer.remoteInstallAttempts).isEmpty()
         assertThat(composeRule.onAllNodesWithTag(WearDoTestTags.WATCH_INSTALL_NOTICE).fetchSemanticsNodes()).isEmpty()

@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -266,23 +267,25 @@ class TaskListViewModel(
     private val _activeAction = MutableStateFlow<TaskAction?>(null)
     val activeAction: StateFlow<TaskAction?> = _activeAction
 
-    fun applyAction(ids: Set<String>, action: TaskAction): kotlinx.coroutines.Job? {
+    fun applyAction(ids: Set<String>, action: TaskAction): kotlinx.coroutines.Deferred<Boolean>? {
         if (ids.isEmpty() || !_activeAction.compareAndSet(null, action)) return null
-        return viewModelScope.launch(ioDispatcher) {
+        return viewModelScope.async(ioDispatcher) {
             try {
                 mutationMutex.withLock {
                     settingsRepository.withAccountScope {
                         val config = settingsRepository.getSyncConfig()
-                        if (config.mode.isCompanionBridgeOnly()) return@withAccountScope
+                        if (config.mode.isCompanionBridgeOnly()) return@withAccountScope false
                         taskRepository.applyTaskAction(ids, action)
                         scheduleRemindersAsync()
                         if (config.mode != SyncMode.LOCAL_ONLY) syncNow(SyncTrigger.LOCAL_MUTATION)
+                        true
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 emitThrowableError(e, "Failed updating selected tasks.")
+                false
             } finally {
                 _activeAction.value = null
             }
@@ -349,11 +352,13 @@ class TaskListViewModel(
     private fun scheduleRemindersAsync() {
         viewModelScope.launch(ioDispatcher) {
             try {
-                if (settingsRepository.getSyncConfig().mode.isCompanionBridgeOnly()) {
-                    reminderScheduler.syncSchedules(emptyList())
-                } else {
-                    val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
-                    reminderScheduler.syncSchedules(allTasks)
+                mutationMutex.withLock {
+                    if (settingsRepository.getSyncConfig().mode.isCompanionBridgeOnly()) {
+                        reminderScheduler.syncSchedules(emptyList())
+                    } else {
+                        val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+                        reminderScheduler.syncSchedules(allTasks)
+                    }
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
@@ -366,6 +371,11 @@ class TaskListViewModel(
         val activeToken = synchronized(syncLock) {
             if (syncActive) {
                 if (trigger == SyncTrigger.MANUAL_PULL_TO_REFRESH) {
+                    pendingManualSyncTrigger = trigger
+                } else if (
+                    trigger == SyncTrigger.LOCAL_MUTATION &&
+                    pendingManualSyncTrigger != SyncTrigger.MANUAL_PULL_TO_REFRESH
+                ) {
                     pendingManualSyncTrigger = trigger
                 }
                 return

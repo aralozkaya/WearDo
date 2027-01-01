@@ -52,6 +52,34 @@ kotlin {
 
 tasks.withType<Test>().configureEach {
     dependsOn(":mobile:processDebugManifest", ":wear:processDebugManifest")
+    val repoDir = rootProject.layout.projectDirectory
+    inputs.files(
+        repoDir.file("AGENTS.md"),
+        repoDir.file("settings.gradle.kts"),
+        repoDir.file("build.gradle.kts"),
+        repoDir.file("gradle.properties"),
+        repoDir.file("gradle/libs.versions.toml"),
+        repoDir.file("gradle/gradle-daemon-jvm.properties"),
+        repoDir.file("gradle/wrapper/gradle-wrapper.properties"),
+        repoDir.file("docs/THIRD_PARTY_NOTICES.md"),
+        repoDir.file("WearDoCompanion/app/build/intermediates/merged_manifests/debug/processDebugManifest/AndroidManifest.xml"),
+        repoDir.file("WearDoWatch/app/build/intermediates/merged_manifests/debug/processDebugManifest/AndroidManifest.xml"),
+    ).withPropertyName("weardoComplianceFiles").withPathSensitivity(PathSensitivity.RELATIVE)
+    inputs.files(
+        repoDir.asFileTree.matching {
+            include(
+                "shared/**/build.gradle.kts",
+                "shared/**/src/**",
+                "WearDoCompanion/**/build.gradle.kts",
+                "WearDoCompanion/**/src/**",
+                "WearDoWatch/**/build.gradle.kts",
+                "WearDoWatch/**/src/**",
+                "e2e/**/build.gradle.kts",
+                "e2e/**/src/**",
+            )
+            exclude("**/build/**", "**/.gradle/**")
+        },
+    ).withPropertyName("weardoRepoSources").withPathSensitivity(PathSensitivity.RELATIVE)
 }
 
 dependencies {

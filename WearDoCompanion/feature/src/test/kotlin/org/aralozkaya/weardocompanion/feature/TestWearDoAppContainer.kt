@@ -74,9 +74,18 @@ class FakeWatchInstallClient : WatchInstallClient {
     var installedNodeIds: Set<String> = emptySet()
     var throwOnLaunch: Throwable? = null
     val launchedPackages = mutableListOf<Pair<String, String>>()
+    val capabilityCheckCount = java.util.concurrent.atomic.AtomicInteger(0)
+    val pingCheckCount = java.util.concurrent.atomic.AtomicInteger(0)
 
     override suspend fun getConnectedWatchNodes(): List<WatchNode> = connectedNodes
-    override suspend fun getNodesWithCapability(capability: String): Set<String> = installedNodeIds
+    override suspend fun getNodesWithCapability(capability: String): Set<String> {
+        capabilityCheckCount.incrementAndGet()
+        return installedNodeIds
+    }
+    override suspend fun respondsToPing(nodeId: String): Boolean {
+        pingCheckCount.incrementAndGet()
+        return false
+    }
     override suspend fun launchWatchPlayStore(nodeId: String, packageName: String) {
         throwOnLaunch?.let { throw it }
         launchedPackages += nodeId to packageName

@@ -158,8 +158,8 @@ class LiveCalDavRoundTripTest {
         }
         val phoneFirstSync = phoneCoordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
         assertWithMessage("Phone first-time sync must succeed")
-            .that(phoneFirstSync)
-            .isInstanceOf(SyncOutcome.Success::class.java)
+            .that(phoneFirstSync is SyncOutcome.Success)
+            .isTrue()
         val phoneSuccess = phoneFirstSync as SyncOutcome.Success
         assertThat(phoneSuccess.syncedCollections).isAtLeast(1)
         assertThat(phoneSuccess.pushedMutations).isEqualTo(0)
@@ -185,8 +185,8 @@ class LiveCalDavRoundTripTest {
         dataLayer.addNode("watch-1", "Pixel Watch", watchAppInstalled = true)
         val watchFirstSync = watchCoordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
         assertWithMessage("Watch first-time sync must succeed")
-            .that(watchFirstSync)
-            .isInstanceOf(SyncOutcome.Success::class.java)
+            .that(watchFirstSync is SyncOutcome.Success)
+            .isTrue()
         assertWithMessage("Watch direct CalDAV sync must not emit outbound Data Layer relay")
             .that(dataLayer.sentPayloads)
             .isEmpty()
@@ -205,7 +205,7 @@ class LiveCalDavRoundTripTest {
             dataLayer.reset()
             dataLayer.addNode("watch-1", "Pixel Watch", watchAppInstalled = true)
             val pushOutcome = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
-            assertWithMessage("$actorName push sync for $uid").that(pushOutcome).isInstanceOf(SyncOutcome.Success::class.java)
+            assertWithMessage("$actorName push sync for $uid").that(pushOutcome is SyncOutcome.Success).isTrue()
             assertThat(dataLayer.sentPayloads).isEmpty()
 
             val serverTask = calDavClient.fetchTasks(targetCollectionUrl, creds).tasks
@@ -214,7 +214,7 @@ class LiveCalDavRoundTripTest {
             assertThat(serverTask!!.etag).isNotNull()
 
             val pullOutcome = peerCoordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
-            assertWithMessage("Peer pull sync for $uid").that(pullOutcome).isInstanceOf(SyncOutcome.Success::class.java)
+            assertWithMessage("Peer pull sync for $uid").that(pullOutcome is SyncOutcome.Success).isTrue()
             val peerTask = peerStorage.taskRepository.getTask(uid)
             assertWithMessage("Peer DB row for $uid").that(peerTask).isNotNull()
             assertThat(peerTask!!.syncState).isEqualTo(SyncState.SYNCED)
@@ -228,15 +228,15 @@ class LiveCalDavRoundTripTest {
         ) {
             storage.taskRepository.deleteLocalTask(uid)
             val delOutcome = coordinator.syncNow(SyncTrigger.LOCAL_MUTATION)
-            assertWithMessage("Delete sync for $uid").that(delOutcome).isInstanceOf(SyncOutcome.Success::class.java)
+            assertWithMessage("Delete sync for $uid").that(delOutcome is SyncOutcome.Success).isTrue()
             assertThat(storage.taskRepository.getPendingOperations()).isEmpty()
             val remaining = calDavClient.fetchTasks(targetCollectionUrl, creds).tasks.any { it.uid == uid }
             assertWithMessage("Deleted task $uid must be absent from live server").that(remaining).isFalse()
 
             val peerCoordinator = if (coordinator === phoneCoordinator) watchCoordinator else phoneCoordinator
             val peerStorage = if (coordinator === phoneCoordinator) watchStorage else phoneStorage
-            assertThat(peerCoordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH))
-                .isInstanceOf(SyncOutcome.Success::class.java)
+            val peerDeleteSync = peerCoordinator.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
+            assertWithMessage("Peer delete pull sync for $uid").that(peerDeleteSync is SyncOutcome.Success).isTrue()
             assertThat(peerStorage.taskRepository.getTask(uid)).isNull()
             createdUids.remove(uid)
         }
@@ -265,6 +265,7 @@ class LiveCalDavRoundTripTest {
             deleteAndVerifyAbsent(coordinator, storage, uid)
         }
 
+        var primaryFailure: Throwable? = null
         try {
             // 1. summary (Phone)
             runFieldRoundTrip(
@@ -616,28 +617,63 @@ class LiveCalDavRoundTripTest {
 
                 deleteAndVerifyAbsent(phoneCoordinator, phoneStorage, uid)
             }
+        } catch (t: Throwable) {
+            primaryFailure = t
+            throw t
         } finally {
             // Step 3: Guaranteed cleanup of any temporary test tasks on live server
-            runCatching {
-                val remoteTasks = calDavClient.fetchTasks(targetCollectionUrl, creds).tasks
-                val leftovers = remoteTasks.filter {
+            val cleanupErrors = mutableListOf<String>()
+            val fetchResult = runCatching {
+                calDavClient.fetchTasks(targetCollectionUrl, creds).tasks
+            }
+            if (fetchResult.isFailure) {
+                val err = fetchResult.exceptionOrNull()
+                cleanupErrors += "Cleanup fetch failed (${err?.javaClass?.simpleName ?: "unknown"})"
+            } else {
+                val leftovers = fetchResult.getOrThrow().filter {
                     it.uid.startsWith(tmpPrefix) || it.uid in createdUids
                 }
                 for (leftover in leftovers) {
-                    val targetUrl = leftover.remoteHref?.takeIf { it.isNotBlank() }?.let { href ->
-                        targetCollectionUrl.toHttpUrl().resolve(href)?.toString()
-                    } ?: calDavClient.resolveTaskUrl(targetCollectionUrl.toHttpUrl(), leftover).toString()
-                    runCatching {
+                    val deleteResult = runCatching {
+                        val targetUrl = leftover.remoteHref?.takeIf { it.isNotBlank() }?.let { href ->
+                            targetCollectionUrl.toHttpUrl().resolve(href)?.toString()
+                        } ?: calDavClient.resolveTaskUrl(targetCollectionUrl.toHttpUrl(), leftover).toString()
                         calDavClient.deleteTask(targetUrl, leftover.etag, creds)
+                    }
+                    if (deleteResult.isFailure) {
+                        val err = deleteResult.exceptionOrNull()
+                        cleanupErrors += "Cleanup DELETE failed (${err?.javaClass?.simpleName ?: "unknown"})"
                     }
                 }
             }
-        }
 
-        // Post-cleanup verification: zero temporary tasks remain & exact baseline UID set restored
-        val finalUids = calDavClient.fetchTasks(targetCollectionUrl, creds).tasks.map { it.uid }.toSet()
-        assertThat(finalUids.none { it.startsWith(tmpPrefix) }).isTrue()
-        assertThat(finalUids).isEqualTo(baselineUids)
+            // Post-cleanup verification: zero temporary tasks remain & exact baseline UID set restored
+            val verifyResult = runCatching {
+                calDavClient.fetchTasks(targetCollectionUrl, creds).tasks.map { it.uid }.toSet()
+            }
+            val finalUids = verifyResult.getOrNull()
+            if (verifyResult.isFailure) {
+                val err = verifyResult.exceptionOrNull()
+                cleanupErrors += "Post-cleanup verify fetch failed (${err?.javaClass?.simpleName ?: "unknown"})"
+            } else if (finalUids != null) {
+                val tempCount = finalUids.count { it.startsWith(tmpPrefix) }
+                if (tempCount > 0) {
+                    cleanupErrors += "Post-cleanup found $tempCount leftover temporary task(s)"
+                }
+                if (finalUids != baselineUids) {
+                    cleanupErrors += "Final UIDs must match baseline (baseline=${baselineUids.size}, final=${finalUids.size})"
+                }
+            }
+
+            if (cleanupErrors.isNotEmpty()) {
+                val cleanupException = AssertionError(cleanupErrors.joinToString("; "))
+                if (primaryFailure != null) {
+                    primaryFailure.addSuppressed(cleanupException)
+                } else {
+                    throw cleanupException
+                }
+            }
+        }
         println("LIVE_E2E_ROUNDTRIP_PASSED collections=${discoveredDirs.size} baselineCount=${baselineUids.size} fieldsVerified=11")
     }
 }

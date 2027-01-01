@@ -72,6 +72,7 @@ jobs:
           :mobile:lintDebug
           :mobile:assembleDebug
           :mobile:assembleRelease
+          :e2e:mobile:testDebugUnitTest
           --no-daemon --stacktrace
 
       - name: Upload companion test & lint reports
@@ -86,6 +87,8 @@ jobs:
             WearDoCompanion/*/build/reports/tests/**
             WearDoCompanion/app/build/reports/lint-results-*.html
             WearDoCompanion/app/build/reports/lint-results-*.txt
+            e2e/mobile/build/test-results/**/*.xml
+            e2e/mobile/build/reports/tests/**
 
   wear-check:
     name: Watch Build, Lint & Tests

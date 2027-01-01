@@ -117,6 +117,10 @@ class T3WearPairwiseTest {
             Thread.sleep(5)
         }
         shadowOf(Looper.getMainLooper()).idle()
+        if (!future.isDone) {
+            future.cancel(true)
+            throw AssertionError("Timed out waiting for tile/resource future after 5000ms")
+        }
         return future.get()
     }
 
@@ -226,6 +230,9 @@ class T3WearPairwiseTest {
             WearDoWatchApp(container = host.container)
         }
 
+        // Make save-time upload fail so the task remains PENDING_CREATE until pull-to-refresh
+        server.enqueueStatus(code = 503, methodFilter = "PUT")
+
         // Add "Pack Bag" offline via Watch UI
         scrollToRevealAddButton()
         composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_ADD_EDGE_BUTTON).performClick()
@@ -235,17 +242,20 @@ class T3WearPairwiseTest {
         composeRule.waitUntil(5_000) {
             composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_TASK_LIST_SCREEN).fetchSemanticsNodes().isNotEmpty()
         }
+        val savedOffline = runBlocking {
+            host.container.taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first().single()
+        }
+        assertThat(savedOffline.syncState).isNotEqualTo(SyncState.SYNCED)
+        assertThat(savedOffline.etag).isNull()
         composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_TASK_LIST)
             .performScrollToNode(hasTestTag(WearDoWatchTestTags.WATCH_FILTER_BUTTON))
         composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_TASK_LIST)
-            .performScrollToNode(hasTestTag(WearDoWatchTestTags.taskCard(
-                runBlocking {
-                    host.container.taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first().single().id
-                },
-            )))
+            .performScrollToNode(hasTestTag(WearDoWatchTestTags.taskCard(savedOffline.id)))
         composeRule.onNodeWithText("Pack Bag").assertIsDisplayed()
         composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_TASK_LIST)
             .performScrollToNode(hasTestTag(WearDoWatchTestTags.WATCH_FILTER_BUTTON))
+
+        val putsBeforeRefresh = server.recordedRequests.count { it.method == "PUT" }
 
         // Pull-to-refresh uploads PUT and saves ETag
         composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_PULL_TO_REFRESH).performTouchInput { swipeDown() }
@@ -256,7 +266,7 @@ class T3WearPairwiseTest {
                 t?.syncState == SyncState.SYNCED && !t.etag.isNullOrBlank()
             }
         }
-        assertThat(server.recordedRequests.any { it.method == "PUT" }).isTrue()
+        assertThat(server.recordedRequests.count { it.method == "PUT" }).isGreaterThan(putsBeforeRefresh)
     }
 
     @Test
@@ -574,7 +584,10 @@ class T3WearPairwiseTest {
             summary = "Pay Rent",
             priority = 1,
             due = host.nowInstant.plusSeconds(3600),
-            reminders = listOf(TaskReminder(id = "r-rent", offsetMinutes = -15, relation = ReminderRelation.END)),
+            reminders = listOf(
+                TaskReminder(id = "r-rent-early", offsetMinutes = -30, relation = ReminderRelation.END),
+                TaskReminder(id = "r-rent-late", offsetMinutes = -5, relation = ReminderRelation.END),
+            ),
         )
         runBlocking {
             host.container.taskRepository.upsertLocalTask(task)
@@ -582,14 +595,17 @@ class T3WearPairwiseTest {
         }
 
         val alarmManager = app.getSystemService(AlarmManager::class.java)!!
-        assertThat(shadowOf(alarmManager).scheduledAlarms).isNotEmpty()
-        val alarmIntent = shadowOf(shadowOf(alarmManager).scheduledAlarms.first().operation).savedIntent
+        assertThat(shadowOf(alarmManager).scheduledAlarms).hasSize(2)
+        val firstAlarm = shadowOf(alarmManager).scheduledAlarms.minBy { it.triggerAtTime }
+        val alarmIntent = shadowOf(firstAlarm.operation).savedIntent
         WatchReminderAlarmReceiver().onReceive(app, alarmIntent)
         host.awaitIdleReceivers()
 
         val notifManager = app.getSystemService(NotificationManager::class.java)!!
         assertThat(shadowOf(notifManager).getNotification(WatchReminderNotificationPoster.notificationIdForTask("pay-rent")))
             .isNotNull()
+        // The second, later reminder must still be scheduled before tile completion cancels it.
+        assertThat(shadowOf(alarmManager).scheduledAlarms).hasSize(1)
 
         val fullClient = TestTileClient(FullPageTaskListTileService(), directExecutor)
         val initialTile = awaitFuture(fullClient.requestTile(tileRequest()))

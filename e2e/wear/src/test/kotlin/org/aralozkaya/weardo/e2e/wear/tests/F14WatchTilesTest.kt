@@ -61,6 +61,10 @@ class F14WatchTilesTest {
             Thread.sleep(5)
         }
         shadowOf(Looper.getMainLooper()).idle()
+        if (!future.isDone) {
+            future.cancel(true)
+            throw AssertionError("Timed out waiting for tile/resource future after 5000ms")
+        }
         return future.get()
     }
 

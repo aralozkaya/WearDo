@@ -261,11 +261,12 @@ fun TaskListScreen(
     LaunchedEffect(visibleIds) { selection = selection.intersect(visibleIds) }
     BackHandler(enabled = selecting) { if (busy == null) selection = emptySet() }
     fun applySelection(ids: Set<String>, action: TaskAction) {
-        val job = viewModel.applyAction(ids, action) ?: return
+        val result = viewModel.applyAction(ids, action) ?: return
         scope.launch {
-            job.join()
-            selection = emptySet()
-            deleteIds = emptySet()
+            if (result.await()) {
+                selection = emptySet()
+                deleteIds = emptySet()
+            }
         }
     }
     fun toggleSelection(id: String) {
