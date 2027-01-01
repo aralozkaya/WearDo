@@ -412,28 +412,122 @@ class WatchReminderSchedulerAndReceiverTest {
         scheduler.syncSchedules(emptyList())
         assertThat(shadowAlarm.scheduledAlarms).isEmpty()
 
-        // Overdue undelivered snooze (now >= snoozeAt) is preserved across syncSchedules until delivered
+        // Overdue undelivered snooze (now >= snoozeAt) enqueues KEEP recovery work without losing regular VALARM
+        container.taskRepository.upsertLocalTask(task)
         scheduler.scheduleSnooze(task, snoozeMinutes = 15)
         assertThat(shadowAlarm.scheduledAlarms.map { it.triggerAtMs }).containsExactly(expectedSnoozeMs)
         currentNow = fixedNow.plusSeconds(16 * 60L)
+        val snoozeId = org.aralozkaya.weardo.shared.sync.ReminderTriggerCalculator.snoozeReminderId(task.id)
+        val snoozeWorkName = WatchReminderScheduler.uniqueWorkName(task.id, snoozeId, isSnooze = true)
         scheduler.syncSchedules(listOf(task))
-        assertThat(shadowAlarm.scheduledAlarms.map { it.triggerAtMs })
-            .containsExactly(expectedSnoozeMs, expectedValarmMs)
+        val snoozeWorkInfos = WorkManager.getInstance(context)
+            .getWorkInfosForUniqueWork(snoozeWorkName)
+            .get()
+        assertThat(snoozeWorkInfos).isNotEmpty()
+        assertThat(shadowAlarm.scheduledAlarms.map { it.triggerAtMs }).contains(expectedValarmMs)
 
-        // Marking snooze delivered removes only the snooze alarm and leaves regular VALARM intact
+        // Wait for the overdue snooze recovery worker to finish claiming delivery and cancelling the snooze alarm.
+        kotlinx.coroutines.withTimeout(5_000) {
+            while (!WorkManager.getInstance(context)
+                    .getWorkInfosForUniqueWork(snoozeWorkName)
+                    .get()
+                    .any { it.state.isFinished }
+            ) {
+                kotlinx.coroutines.delay(15)
+            }
+        }
+        // Subsequent delivery claim for the same snooze trigger must be rejected as already claimed.
         assertThat(
             scheduler.markReminderDelivered(
                 taskId = task.id,
-                reminderId = org.aralozkaya.weardo.shared.sync.ReminderTriggerCalculator.snoozeReminderId(task.id),
+                reminderId = snoozeId,
                 triggerEpochMs = expectedSnoozeMs,
                 isSnooze = true,
             ),
-        ).isTrue()
+        ).isFalse()
         assertThat(shadowAlarm.scheduledAlarms.map { it.triggerAtMs }).containsExactly(expectedValarmMs)
     }
 
     @Test
-    fun syncSchedules_preservesOverdueUndeliveredRegularReminder_andSuppressesStaleAlarmAfterDueMoves(): Unit = runBlocking {
+    fun syncSchedules_recoversOverdueRegularAndSnoozeReminders_evenWhenPendingIntentTokenRetained(): Unit = runBlocking {
+        shadowOf(context).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(true)
+        val alarmManager = context.getSystemService(AlarmManager::class.java)!!
+        val shadowAlarm = shadowOf(alarmManager)
+
+        var currentNow = fixedNow
+        val scheduler = WatchReminderScheduler(
+            context = context,
+            ioDispatcher = Dispatchers.IO,
+            nowProvider = { currentNow },
+        )
+        val task = TodoTask(
+            id = "token-retained-1",
+            uid = "uid-token-retained-1",
+            collectionId = "local",
+            summary = "Revoked Exact Alarm Task",
+            due = fixedNow.plusSeconds(3600),
+            reminders = listOf(TaskReminder(id = "r-1", offsetMinutes = -15, relation = ReminderRelation.END)),
+            updatedAt = fixedNow,
+        )
+        container.taskRepository.upsertLocalTask(task)
+        scheduler.scheduleTaskReminders(task)
+        scheduler.scheduleSnooze(task, snoozeMinutes = 5)
+        val regTriggerMs = fixedNow.plusSeconds(2700).toEpochMilli()
+        val snoozeId = org.aralozkaya.weardo.shared.sync.ReminderTriggerCalculator.snoozeReminderId(task.id)
+        val snoozeTriggerMs = fixedNow.plusSeconds(300).toEpochMilli()
+        assertThat(shadowAlarm.scheduledAlarms).hasSize(2)
+
+        // Simulate platform dropping alarms on exact-alarm revocation while retaining PendingIntent tokens.
+        shadowAlarm.scheduledAlarms.clear()
+        assertThat(WatchReminderScheduler.hasPendingAlarmIntent(context, task.id, "r-1", isSnooze = false)).isTrue()
+        assertThat(WatchReminderScheduler.hasPendingAlarmIntent(context, task.id, snoozeId, isSnooze = true)).isTrue()
+
+        // Advance past both triggers and resync: recovery WorkManager jobs must be enqueued despite tokens existing.
+        currentNow = fixedNow.plusSeconds(2800)
+        scheduler.syncSchedules(listOf(task))
+
+        val regWorkName = WatchReminderScheduler.uniqueWorkName(task.id, "r-1", isSnooze = false)
+        val snoozeWorkName = WatchReminderScheduler.uniqueWorkName(task.id, snoozeId, isSnooze = true)
+        val wm = WorkManager.getInstance(context)
+        val regInfos = wm.getWorkInfosForUniqueWork(regWorkName).get()
+        val snoozeInfos = wm.getWorkInfosForUniqueWork(snoozeWorkName).get()
+        assertThat(regInfos).isNotEmpty()
+        assertThat(snoozeInfos).isNotEmpty()
+
+        // Wait for recovery work to deliver notification (uses real test WorkManager executor).
+        val nm = context.getSystemService(NotificationManager::class.java)
+        kotlinx.coroutines.withTimeout(5_000) {
+            while (shadowOf(nm).allNotifications.isEmpty()) {
+                kotlinx.coroutines.delay(15)
+            }
+        }
+        assertThat(shadowOf(nm).allNotifications).hasSize(1)
+
+        // Firing duplicate alarm intents with the same trigger epochs must NOT re-post after delivery claim.
+        val countBefore = shadowOf(nm).allNotifications.size
+        nm.cancelAll()
+        val dupRegIntent = Intent(context, WatchReminderAlarmReceiver::class.java).apply {
+            putExtra(WatchReminderAlarmReceiver.EXTRA_TASK_ID, task.id)
+            putExtra(WatchReminderAlarmReceiver.EXTRA_REMINDER_ID, "r-1")
+            putExtra(WatchReminderAlarmReceiver.EXTRA_TRIGGER_EPOCH_MS, regTriggerMs)
+            putExtra(WatchReminderAlarmReceiver.EXTRA_IS_SNOOZE, false)
+        }
+        val dupSnoozeIntent = Intent(context, WatchReminderAlarmReceiver::class.java).apply {
+            putExtra(WatchReminderAlarmReceiver.EXTRA_TASK_ID, task.id)
+            putExtra(WatchReminderAlarmReceiver.EXTRA_REMINDER_ID, snoozeId)
+            putExtra(WatchReminderAlarmReceiver.EXTRA_TRIGGER_EPOCH_MS, snoozeTriggerMs)
+            putExtra(WatchReminderAlarmReceiver.EXTRA_IS_SNOOZE, true)
+        }
+        WatchReminderAlarmReceiver().onReceive(context, dupRegIntent)
+        WatchReminderAlarmReceiver().onReceive(context, dupSnoozeIntent)
+        container.awaitIdleReceivers()
+        assertThat(countBefore).isEqualTo(1)
+        assertThat(shadowOf(nm).allNotifications).isEmpty()
+    }
+
+    @Test
+    fun syncSchedules_preservesOverdueUndeliveredRegularReminder_andSuppressesStaleAlarmAndWorkerAfterDueMoves(): Unit = runBlocking {
         shadowOf(context).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
         org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(true)
         val alarmManager = context.getSystemService(AlarmManager::class.java)!!
@@ -459,12 +553,7 @@ class WatchReminderSchedulerAndReceiverTest {
         val originalTriggerMs = fixedNow.plusSeconds(2700).toEpochMilli()
         assertThat(shadowAlarm.scheduledAlarms.map { it.triggerAtMs }).containsExactly(originalTriggerMs)
 
-        // Advance clock past the trigger before delivery -> resync must retain the undelivered alarm
-        currentNow = fixedNow.plusSeconds(2800)
-        scheduler.syncSchedules(listOf(task))
-        assertThat(shadowAlarm.scheduledAlarms.map { it.triggerAtMs }).containsExactly(originalTriggerMs)
-
-        // Move task due time forward while keeping reminder ID "r-1"; delivering stale trigger must NOT post
+        // Move task due time forward while keeping reminder ID "r-1"; delivering stale trigger must NOT post.
         val movedTask = task.copy(due = fixedNow.plusSeconds(7200))
         container.taskRepository.upsertLocalTask(movedTask)
         val staleIntent = Intent(context, WatchReminderAlarmReceiver::class.java).apply {
@@ -476,6 +565,21 @@ class WatchReminderSchedulerAndReceiverTest {
         WatchReminderAlarmReceiver().onReceive(context, staleIntent)
         container.awaitIdleReceivers()
         val nm = context.getSystemService(NotificationManager::class.java)
+        assertThat(shadowOf(nm).allNotifications).isEmpty()
+
+        // Same stale-trigger suppression holds in WatchReminderFallbackWorker.
+        val worker = androidx.work.testing.TestListenableWorkerBuilder<org.aralozkaya.weardo.feature.alerts.WatchReminderFallbackWorker>(context)
+            .setInputData(
+                androidx.work.workDataOf(
+                    WatchReminderAlarmReceiver.EXTRA_TASK_ID to movedTask.id,
+                    WatchReminderAlarmReceiver.EXTRA_REMINDER_ID to "r-1",
+                    WatchReminderAlarmReceiver.EXTRA_TRIGGER_EPOCH_MS to originalTriggerMs,
+                    WatchReminderAlarmReceiver.EXTRA_IS_SNOOZE to false,
+                ),
+            )
+            .build()
+        val result = worker.doWork()
+        assertThat(result).isEqualTo(androidx.work.ListenableWorker.Result.success())
         assertThat(shadowOf(nm).allNotifications).isEmpty()
     }
 }

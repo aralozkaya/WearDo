@@ -15,6 +15,7 @@ import org.aralozkaya.weardo.feature.alerts.WatchReminderScheduler
 import org.aralozkaya.weardo.feature.alerts.WatchReminderSchedulerContract
 import org.aralozkaya.weardo.feature.complications.WatchComplicationUpdateRequester
 import org.aralozkaya.weardo.feature.di.InMemoryWatchSyncStatusTracker
+import org.aralozkaya.weardo.feature.di.WatchWidgetConfigUpdateQueue
 import org.aralozkaya.weardo.feature.di.WearDoWatchContainer
 import org.aralozkaya.weardo.feature.di.createWatchPostSyncHook
 import org.aralozkaya.weardo.feature.sync.WatchDataLayerSyncHandler
@@ -157,6 +158,8 @@ class TestWearDoWatchContainer(
 
     private val dataStoreJob = SupervisorJob()
     private val dataStoreScope = CoroutineScope(dataStoreJob + Dispatchers.IO)
+    private val widgetConfigJob = SupervisorJob()
+    private val widgetConfigScope = CoroutineScope(widgetConfigJob + ioDispatcher)
     private val receiverJob = SupervisorJob()
     override val receiverScope: CoroutineScope = CoroutineScope(receiverJob + ioDispatcher)
 
@@ -217,6 +220,11 @@ class TestWearDoWatchContainer(
         workScheduler = workScheduler,
     )
 
+    override val widgetConfigUpdateQueue: WatchWidgetConfigUpdateQueue = WatchWidgetConfigUpdateQueue(
+        scope = widgetConfigScope,
+        ioDispatcher = ioDispatcher,
+    )
+
     fun awaitIdleReceivers() {
         runBlocking {
             while (true) {
@@ -230,6 +238,7 @@ class TestWearDoWatchContainer(
     fun close() {
         runBlocking {
             receiverJob.cancelAndJoin()
+            widgetConfigJob.cancelAndJoin()
             dataStoreJob.cancelAndJoin()
         }
         database.close()

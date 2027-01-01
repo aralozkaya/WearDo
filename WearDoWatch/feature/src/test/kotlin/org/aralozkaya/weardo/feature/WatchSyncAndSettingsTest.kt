@@ -3015,6 +3015,7 @@ END:VCALENDAR</C:calendar-data>
         }
 
         // Successful detail completion invokes notification-removal callback.
+        val notificationCancelled = CompletableDeferred<String>()
         val okDetailVm = createTrackedViewModel {
             WatchTaskDetailViewModel(
                 taskRepository = container.taskRepository,
@@ -3023,7 +3024,10 @@ END:VCALENDAR</C:calendar-data>
                 reminderScheduler = recordingScheduler,
                 widgetRefresher = container.recordingWidgetRefresher,
                 ioDispatcher = Dispatchers.IO,
-                onTaskCompleted = { dismissedNotifications += it },
+                onTaskCompleted = {
+                    dismissedNotifications += it
+                    notificationCancelled.complete(it)
+                },
             )
         }
         val okJob = launch { okDetailVm.uiState.collect { } }
@@ -3032,6 +3036,7 @@ END:VCALENDAR</C:calendar-data>
             withTimeout(5_000) { okDetailVm.uiState.first { it.task?.id == task.id } }
             okDetailVm.toggleComplete()
             withTimeout(5_000) { okDetailVm.uiState.first { it.task?.status == TaskStatus.COMPLETED } }
+            withTimeout(5_000) { notificationCancelled.await() }
             assertThat(dismissedNotifications).containsExactly(task.id)
         } finally {
             okJob.cancel()
@@ -3149,7 +3154,9 @@ END:VCALENDAR</C:calendar-data>
         vm.schedulePeriodicSync(30)
         vm.cancelPeriodicSync()
         withTimeout(5_000) {
-            while (synchronized(scheduledEvents) { scheduledEvents.size < 2 }) {
+            while (synchronized(scheduledEvents) { scheduledEvents.size < 2 } ||
+                container.syncStatusTracker.isPeriodicScheduled()
+            ) {
                 kotlinx.coroutines.delay(10)
             }
         }
@@ -3191,5 +3198,107 @@ END:VCALENDAR</C:calendar-data>
         } finally {
             collectJob.cancel()
         }
+    }
+
+    @Test
+    fun detailViewModel_surfacesPartialConflictWithTracker_andReleasesLockBeforeSlowSync(): Unit = runBlocking {
+        container.settingsRepository.updateSyncConfig {
+            SyncConfig(mode = SyncMode.DIRECT_CALDAV, serverUrl = "https://cal.example.com/dav")
+        }
+        val parent = container.taskRepository.upsertLocalTask(
+            TodoTask(id = "det-p1", uid = "uid-det-p1", collectionId = "local", summary = "Parent"),
+        )
+        val subA = container.taskRepository.upsertLocalTask(
+            TodoTask(id = "det-sA", uid = "uid-det-sA", collectionId = "local", summary = "Sub A", parentUid = parent.uid),
+        )
+        val subB = container.taskRepository.upsertLocalTask(
+            TodoTask(id = "det-sB", uid = "uid-det-sB", collectionId = "local", summary = "Sub B", parentUid = parent.uid),
+        )
+        val firstSyncStarted = CompletableDeferred<Unit>()
+        val releaseFirstSync = CompletableDeferred<Unit>()
+        val conflictCoordinator = object : SyncCoordinator {
+            private var callCount = 0
+            override suspend fun syncNow(trigger: SyncTrigger): SyncOutcome {
+                if (callCount++ == 0) {
+                    firstSyncStarted.complete(Unit)
+                    releaseFirstSync.await()
+                    return SyncOutcome.PartialConflict(1, "Conflict on server")
+                }
+                return SyncOutcome.Success(0, 0, 0)
+            }
+            override fun schedulePeriodicSync(intervalMinutes: Int) = Unit
+            override fun cancelPeriodicSync() = Unit
+        }
+        val detailVm = createTrackedViewModel {
+            WatchTaskDetailViewModel(
+                taskRepository = container.taskRepository,
+                settingsRepository = container.settingsRepository,
+                syncCoordinator = conflictCoordinator,
+                reminderScheduler = container.reminderScheduler,
+                widgetRefresher = container.recordingWidgetRefresher,
+                ioDispatcher = Dispatchers.IO,
+                syncStatusTracker = container.syncStatusTracker,
+            )
+        }
+        val collectJob = launch { detailVm.uiState.collect { } }
+        try {
+            detailVm.load(parent.id)
+            withTimeout(5_000) { detailVm.uiState.first { it.task?.id == parent.id } }
+            detailVm.toggleComplete(subA.id)
+            withTimeout(5_000) { firstSyncStarted.await() }
+            // Subtask B must complete locally without waiting for Subtask A's slow sync.
+            detailVm.toggleComplete(subB.id)
+            withTimeout(5_000) {
+                while (container.taskRepository.getTask(subB.id)?.status != TaskStatus.COMPLETED) {
+                    kotlinx.coroutines.delay(10)
+                }
+            }
+            releaseFirstSync.complete(Unit)
+            // PartialConflict must stay visible in detail uiState even though tracker.recordSyncResult clears lastErrorMessage.
+            val conflictState = withTimeout(5_000) {
+                detailVm.uiState.first { it.errorMessage == "Conflict on server" }
+            }
+            assertThat(conflictState.errorMessage).isEqualTo("Conflict on server")
+        } finally {
+            releaseFirstSync.complete(Unit)
+            collectJob.cancel()
+        }
+    }
+
+    @Test
+    fun editorViewModel_summaryOnlyEdit_preservesDateOnlyUntilBesideDateOnlyDtStart(): Unit = runBlocking {
+        val existing = container.taskRepository.upsertLocalTask(
+            TodoTask(
+                id = "date-only-rrule-1",
+                uid = "uid-date-only-rrule-1",
+                collectionId = "dmfs:1",
+                summary = "Daily Standup",
+                dtStart = Instant.parse("2027-01-01T00:00:00Z"),
+                recurrenceRule = "FREQ=DAILY;UNTIL=20270131",
+                temporalMetadata = mapOf("DTSTART_VALUE" to "DATE"),
+                syncState = SyncState.SYNCED,
+            ),
+        )
+        val editorVm = createTrackedViewModel {
+            WatchTaskEditorViewModel(
+                taskRepository = container.taskRepository,
+                settingsRepository = container.settingsRepository,
+                syncCoordinator = RecordingSyncCoordinator(),
+                reminderScheduler = container.reminderScheduler,
+                widgetRefresher = container.recordingWidgetRefresher,
+                ioDispatcher = Dispatchers.IO,
+                syncStatusTracker = container.syncStatusTracker,
+            )
+        }
+        editorVm.load(taskId = existing.id, initialParentUid = null)
+        withTimeout(5_000) { editorVm.uiState.first { it.isLoaded } }
+        editorVm.updateSummary("Daily Standup Renamed")
+        editorVm.saveTask()
+        withTimeout(5_000) { editorVm.uiState.first { it.savedSuccessfully } }
+
+        val reloaded = container.taskRepository.getTask(existing.id)!!
+        assertThat(reloaded.summary).isEqualTo("Daily Standup Renamed")
+        assertThat(reloaded.recurrenceRule).isEqualTo("FREQ=DAILY;UNTIL=20270131")
+        assertThat(reloaded.temporalMetadata).containsEntry("DTSTART_VALUE", "DATE")
     }
 }

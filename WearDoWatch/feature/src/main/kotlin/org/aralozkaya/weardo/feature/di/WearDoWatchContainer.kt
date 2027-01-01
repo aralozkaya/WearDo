@@ -8,11 +8,15 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.preferencesDataStore
 import androidx.room.Room
 import androidx.wear.tiles.TileService
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -217,6 +221,43 @@ class PlatformWatchWidgetRefresher(
     }
 }
 
+class WatchWidgetConfigUpdateQueue(
+    scope: CoroutineScope,
+    ioDispatcher: CoroutineDispatcher,
+) {
+    private class QueuedUpdate(
+        val block: suspend () -> Unit,
+        val result: CompletableDeferred<Throwable?>,
+    )
+
+    private val channel = Channel<QueuedUpdate>(Channel.UNLIMITED)
+
+    init {
+        scope.launch(ioDispatcher) {
+            for (item in channel) {
+                try {
+                    item.block()
+                    item.result.complete(null)
+                } catch (ce: CancellationException) {
+                    item.result.cancel(ce)
+                    throw ce
+                } catch (t: Throwable) {
+                    item.result.complete(t)
+                }
+            }
+        }
+    }
+
+    fun enqueue(block: suspend () -> Unit): Deferred<Throwable?> {
+        val result = CompletableDeferred<Throwable?>()
+        val sendResult = channel.trySend(QueuedUpdate(block, result))
+        if (!sendResult.isSuccess) {
+            result.complete(IllegalStateException("Widget configuration queue is unavailable."))
+        }
+        return result
+    }
+}
+
 interface WearDoWatchContainer {
     val taskRepository: TaskRepository
     val settingsRepository: SettingsRepository
@@ -229,6 +270,8 @@ interface WearDoWatchContainer {
     val widgetRefresher: WatchWidgetRefresher
     val syncStatusTracker: InMemoryWatchSyncStatusTracker
     val dataLayerSyncHandler: WatchDataLayerSyncHandler
+    val widgetConfigUpdateQueue: WatchWidgetConfigUpdateQueue
+        get() = error("widgetConfigUpdateQueue not provided")
     val ioDispatcher: CoroutineDispatcher
     val mainDispatcher: CoroutineDispatcher
     val receiverScope: CoroutineScope
@@ -396,6 +439,13 @@ class DefaultWearDoWatchContainer(
             runWithSyncLock = { block -> syncCoordinator.withSyncLock { block() } },
             wearDataLayerClient = wearDataLayerClient,
             workScheduler = workScheduler,
+        )
+    }
+
+    override val widgetConfigUpdateQueue: WatchWidgetConfigUpdateQueue by lazy {
+        WatchWidgetConfigUpdateQueue(
+            scope = receiverScope,
+            ioDispatcher = ioDispatcher,
         )
     }
 

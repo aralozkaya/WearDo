@@ -337,8 +337,81 @@ class WearManifestAndShellTest {
                 composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_ERROR_DIALOG)
                     .fetchSemanticsNodes().isEmpty()
             }
+            controller2.pause().stop().destroy()
         } finally {
             releaseWrite.complete(Unit)
+            testField.set(app, originalDelegate)
+        }
+    }
+
+    @Test
+    fun widgetConfigActivity_sharesWriteOrderingAcrossActivityInstances() {
+        val app = ApplicationProvider.getApplicationContext<WearDoWatchApplication>()
+        val originalContainer = app.wearDoWatchContainer
+        val firstWriteStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val releaseFirstWrite = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val writeCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val delegateSettings = originalContainer.settingsRepository
+        val controlledSettings = object : org.aralozkaya.weardo.shared.data.repository.SettingsRepository by delegateSettings {
+            override suspend fun updateAppSettings(
+                transform: (org.aralozkaya.weardo.shared.model.AppSettings) -> org.aralozkaya.weardo.shared.model.AppSettings,
+            ) {
+                if (writeCount.incrementAndGet() == 1) {
+                    firstWriteStarted.complete(Unit)
+                    releaseFirstWrite.await()
+                }
+                delegateSettings.updateAppSettings(transform)
+            }
+        }
+        val overrideContainer = object : org.aralozkaya.weardo.feature.di.WearDoWatchContainer by originalContainer {
+            override val settingsRepository = controlledSettings
+        }
+        val testField = WearDoWatchApplication::class.java.getDeclaredField("wearDoWatchContainer\$delegate")
+        testField.isAccessible = true
+        val originalDelegate = testField.get(app)
+        testField.set(app, lazyOf(overrideContainer))
+        try {
+            val launchIntent = Intent(app, WidgetConfigActivity::class.java).apply {
+                putExtra(WatchTileActions.EXTRA_TILE_LAYOUT, TileLayoutOption.SIMPLE_TASK_LIST.name)
+            }
+            // Activity 1 enqueues blocked write A1 and queued write A2, then is destroyed.
+            val controller1 = Robolectric.buildActivity(WidgetConfigActivity::class.java, launchIntent).setup()
+            composeRule.waitUntil(timeoutMillis = 5_000) {
+                composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_WIDGET_CONFIG_SCREEN)
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNode(hasScrollToNodeAction())
+                .performScrollToNode(hasTestTag(WearDoWatchTestTags.widgetFilterOption("all")))
+            composeRule.onNodeWithTag(WearDoWatchTestTags.widgetFilterOption("all")).performClick()
+            runBlocking { kotlinx.coroutines.withTimeout(5_000) { firstWriteStarted.await() } }
+
+            composeRule.onNode(hasScrollToNodeAction())
+                .performScrollToNode(hasTestTag(WearDoWatchTestTags.widgetFilterOption("due_today")))
+            composeRule.onNodeWithTag(WearDoWatchTestTags.widgetFilterOption("due_today")).performClick()
+            controller1.pause().stop().destroy()
+
+            // Activity 2 opens and selects B ("high_priority") while A1 is still blocked.
+            val controller2 = Robolectric.buildActivity(WidgetConfigActivity::class.java, launchIntent).setup()
+            composeRule.waitUntil(timeoutMillis = 5_000) {
+                composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_WIDGET_CONFIG_SCREEN)
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNode(hasScrollToNodeAction())
+                .performScrollToNode(hasTestTag(WearDoWatchTestTags.widgetFilterOption("high_priority")))
+            composeRule.onNodeWithTag(WearDoWatchTestTags.widgetFilterOption("high_priority")).performClick()
+
+            // Release A1: shared FIFO queue executes A1 -> A2 -> B, so B must win.
+            releaseFirstWrite.complete(Unit)
+            composeRule.waitUntil(timeoutMillis = 5_000) {
+                writeCount.get() >= 3 &&
+                    runBlocking { delegateSettings.getAppSettings().simpleListTileFilter } ==
+                    WidgetTaskFilter.HIGH_PRIORITY
+            }
+            assertThat(runBlocking { delegateSettings.getAppSettings().simpleListTileFilter })
+                .isEqualTo(WidgetTaskFilter.HIGH_PRIORITY)
+            controller2.pause().stop().destroy()
+        } finally {
+            releaseFirstWrite.complete(Unit)
             testField.set(app, originalDelegate)
         }
     }

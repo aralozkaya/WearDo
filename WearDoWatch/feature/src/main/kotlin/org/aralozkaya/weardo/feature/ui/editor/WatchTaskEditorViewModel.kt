@@ -59,6 +59,7 @@ data class WatchTaskEditorUiState(
     val recurrenceByMonthDay: List<Int> = emptyList(),
     val recurrenceByMonth: List<Int> = emptyList(),
     val recurrenceExtraParts: Map<String, String> = emptyMap(),
+    val recurrenceModified: Boolean = false,
     val exDates: List<Instant> = emptyList(),
     val rDates: List<Instant> = emptyList(),
     val parentUid: String? = null,
@@ -418,6 +419,7 @@ class WatchTaskEditorViewModel(
                     recurrenceByMonthDay = emptyList(),
                     recurrenceByMonth = emptyList(),
                     recurrenceExtraParts = emptyMap(),
+                    recurrenceModified = true,
                 )
             } else {
                 val transitioned = RecurrenceRuleCodec.transitionFrequency(
@@ -439,6 +441,7 @@ class WatchTaskEditorViewModel(
                     recurrenceByMonthDay = transitioned.byMonthDay,
                     recurrenceByMonth = transitioned.byMonth,
                     recurrenceExtraParts = transitioned.extraParts,
+                    recurrenceModified = true,
                 )
             }
         }
@@ -492,21 +495,25 @@ class WatchTaskEditorViewModel(
             inFlightSave = true
             _uiState.update { it.copy(isSaving = true, validationErrors = emptyList()) }
             try {
-                val rruleString = state.recurrenceFrequency?.let { freq ->
-                    RecurrenceRuleCodec.format(
-                        RecurrenceRule(
-                            frequency = freq,
-                            interval = state.recurrenceInterval.coerceAtLeast(1),
-                            count = state.recurrenceCount,
-                            until = state.recurrenceUntil,
-                            byDay = state.recurrenceByDay,
-                            byMonthDay = state.recurrenceByMonthDay,
-                            byMonth = state.recurrenceByMonth,
-                            extraParts = state.recurrenceExtraParts,
-                        ),
-                    )
-                }
                 val baseline = state.baselineTask
+                val rruleString = if (!state.recurrenceModified && baseline != null) {
+                    baseline.recurrenceRule
+                } else {
+                    state.recurrenceFrequency?.let { freq ->
+                        RecurrenceRuleCodec.format(
+                            RecurrenceRule(
+                                frequency = freq,
+                                interval = state.recurrenceInterval.coerceAtLeast(1),
+                                count = state.recurrenceCount,
+                                until = state.recurrenceUntil,
+                                byDay = state.recurrenceByDay,
+                                byMonthDay = state.recurrenceByMonthDay,
+                                byMonth = state.recurrenceByMonth,
+                                extraParts = state.recurrenceExtraParts,
+                            ),
+                        )
+                    }
+                }
                 val built = (baseline ?: TodoTask(
                     id = state.taskId,
                     uid = state.taskUid,

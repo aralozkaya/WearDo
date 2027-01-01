@@ -172,12 +172,10 @@ class WatchTaskDetailViewModel(
                         outcome.message,
                         "Sync conflict detected.",
                     )
-                    if (syncStatusTracker != null) {
-                        if (syncStatusTracker.status.value.updateSeq == preSeq) {
-                            syncStatusTracker.recordSyncResult(msg)
-                        }
-                    } else {
-                        errorMessageFlow.value = msg
+                    // Keep conflict visible on detail even though tracker.recordSyncResult clears lastErrorMessage.
+                    errorMessageFlow.value = msg
+                    if (syncStatusTracker != null && syncStatusTracker.status.value.updateSeq == preSeq) {
+                        syncStatusTracker.recordSyncResult(msg)
                     }
                 }
                 is SyncOutcome.Success -> {
@@ -208,13 +206,13 @@ class WatchTaskDetailViewModel(
         }
         viewModelScope.launch(ioDispatcher) {
             try {
-                mutationMutex.withLock {
+                val didUpdate = mutationMutex.withLock {
                     val shouldAbort = synchronized(stateLock) {
                         val activeId = taskIdFlow.value
                         deletedFlow.value || (inFlightDelete && (targetTaskId == null || resolvedId == activeId))
                     }
-                    if (shouldAbort) return@withLock
-                    val updated = taskRepository.toggleComplete(resolvedId) ?: return@withLock
+                    if (shouldAbort) return@withLock false
+                    val updated = taskRepository.toggleComplete(resolvedId) ?: return@withLock false
                     errorMessageFlow.value = null
                     if (PriorityStatusUtils.isDone(updated.status)) {
                         reminderScheduler.cancelTaskReminders(updated.id)
@@ -223,6 +221,9 @@ class WatchTaskDetailViewModel(
                         reminderScheduler.scheduleTaskReminders(updated)
                     }
                     widgetRefresher.refreshAll()
+                    true
+                }
+                if (didUpdate) {
                     runMutationSync()
                 }
             } catch (t: Throwable) {
@@ -251,15 +252,18 @@ class WatchTaskDetailViewModel(
         try {
             val job = viewModelScope.launch(ioDispatcher) {
                 try {
-                    mutationMutex.withLock {
+                    val didDelete = mutationMutex.withLock {
                         val shouldAbort = synchronized(stateLock) {
                             activeDeleteToken != deleteToken || deletedFlow.value
                         }
-                        if (shouldAbort) return@withLock
+                        if (shouldAbort) return@withLock false
                         taskRepository.deleteLocalTask(id)
                         reminderScheduler.cancelTaskReminders(id)
                         onTaskCompleted(id)
                         widgetRefresher.refreshAll()
+                        true
+                    }
+                    if (didDelete) {
                         runMutationSync()
                         synchronized(stateLock) {
                             if (activeDeleteToken == deleteToken && taskIdFlow.value == id) {
