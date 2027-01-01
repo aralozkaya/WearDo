@@ -162,6 +162,9 @@ class SharedModelTest {
         assertThat(toggled.completedAt).isEqualTo(now)
         assertThat(toggled.percentComplete).isEqualTo(100)
 
+        val reopened = PriorityStatusUtils.toggleCompletion(t1.copy(status = TaskStatus.CANCELLED), now)
+        assertThat(reopened.status).isEqualTo(TaskStatus.NEEDS_ACTION)
+
         val untoggled = PriorityStatusUtils.toggleCompletion(toggled, now)
         assertThat(untoggled.status).isEqualTo(TaskStatus.NEEDS_ACTION)
         assertThat(untoggled.completedAt).isNull()

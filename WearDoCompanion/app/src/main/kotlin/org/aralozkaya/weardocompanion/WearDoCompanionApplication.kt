@@ -21,6 +21,7 @@ class WearDoCompanionApplication : Application(), WearDoContainerProvider {
     override fun onCreate() {
         super.onCreate()
         NotificationChannels.ensureChannels(this)
+        org.aralozkaya.weardocompanion.feature.widgets.PhoneWidgets.observeIfInstalled(this, wearDoContainer)
         WearDoSyncRuntime.coordinatorProvider = { context ->
             val app = context.applicationContext as? WearDoContainerProvider
             app?.wearDoContainer?.syncCoordinator ?: wearDoContainer.syncCoordinator

@@ -143,7 +143,7 @@ class WearDoCompanionUiTest {
     }
 
     @Test
-    fun endToEndCompanionUi_showsWatchInstallBanner_createsTask_updatesSettings_andSwitchesSetupMode() {
+    fun endToEndCompanionUi_checksWatchSilently_createsTask_updatesSettings_andSwitchesSetupMode() {
         container.fakeWatchInstallClient.connectedNodes = listOf(
             WatchNode("watch-1", "Pixel Watch", true),
         )
@@ -167,11 +167,9 @@ class WearDoCompanionUiTest {
         }
 
         composeRule.onNodeWithTag(WearDoTestTags.TASK_LIST_SCREEN).assertIsDisplayed()
-        composeRule.waitUntil(timeoutMillis = 5_000) {
-            composeRule.onAllNodesWithTag(WearDoTestTags.WATCH_INSTALL_CARD).fetchSemanticsNodes().isNotEmpty()
-        }
-        composeRule.onNodeWithTag(WearDoTestTags.WATCH_INSTALL_CARD).assertIsDisplayed()
-        composeRule.onNodeWithTag(WearDoTestTags.WATCH_INSTALL_NOTICE).assertIsDisplayed()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag(WearDoTestTags.WATCH_INSTALL_CARD).assertDoesNotExist()
+        assertThat(container.fakeWatchInstallClient.launchedPackages).isEmpty()
 
         composeRule.onNodeWithTag(WearDoTestTags.TASK_LIST_LAZY_COLUMN)
             .performScrollToNode(hasTestTag(WearDoTestTags.taskItem("seed-1")))

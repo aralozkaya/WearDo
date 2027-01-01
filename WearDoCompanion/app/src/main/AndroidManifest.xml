@@ -33,6 +33,26 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.WearDoCompanion">
 
+        <receiver
+            android:name="org.aralozkaya.weardocompanion.feature.widgets.OpenTasksWidget"
+            android:exported="false"
+            android:label="@string/widget_open_tasks">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_open_tasks" />
+        </receiver>
+
+        <receiver
+            android:name="org.aralozkaya.weardocompanion.feature.widgets.TodayWidget"
+            android:exported="false"
+            android:label="@string/widget_today">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_today" />
+        </receiver>
+
         <activity
             android:name=".MainActivity"
             android:exported="true"

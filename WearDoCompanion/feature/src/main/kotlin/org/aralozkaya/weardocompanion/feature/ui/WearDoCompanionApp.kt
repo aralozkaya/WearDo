@@ -67,6 +67,8 @@ fun WearDoCompanionApp(
     initialTaskId: String? = null,
     initialTaskRequestId: Long = 0L,
     onInitialTaskConsumed: () -> Unit = {},
+    createTask: Boolean = false,
+    launchSequence: Int = 0,
     autoCheckWatchInstallOnStart: Boolean = true,
     showOnboardingIfNeeded: Boolean = false,
     nowProvider: () -> Instant = { Instant.now() },
@@ -145,15 +147,26 @@ fun WearDoCompanionApp(
             )
 
             var lastConsumedTaskId by rememberSaveable { mutableStateOf<String?>(null) }
+            var lastConsumedCreateTask by rememberSaveable { mutableStateOf(false) }
             var lastConsumedRequestId by rememberSaveable { mutableLongStateOf(-1L) }
-            LaunchedEffect(initialTaskId, initialTaskRequestId, loadedSyncConfig?.mode) {
+            var lastConsumedLaunchSequence by rememberSaveable { mutableStateOf(-1) }
+            LaunchedEffect(initialTaskId, createTask, initialTaskRequestId, launchSequence, loadedSyncConfig?.mode) {
                 val resolvedMode = loadedSyncConfig?.mode ?: return@LaunchedEffect
-                val targetTaskId = initialTaskId?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
-                if (lastConsumedTaskId == targetTaskId && lastConsumedRequestId == initialTaskRequestId) {
+                val targetTaskId = initialTaskId?.takeIf { it.isNotBlank() }
+                if (targetTaskId == null && !createTask) {
+                    return@LaunchedEffect
+                }
+                if (lastConsumedTaskId == targetTaskId &&
+                    lastConsumedCreateTask == createTask &&
+                    lastConsumedRequestId == initialTaskRequestId &&
+                    lastConsumedLaunchSequence == launchSequence
+                ) {
                     return@LaunchedEffect
                 }
                 lastConsumedTaskId = targetTaskId
+                lastConsumedCreateTask = createTask
                 lastConsumedRequestId = initialTaskRequestId
+                lastConsumedLaunchSequence = launchSequence
                 if (!resolvedMode.isCompanionBridgeOnly()) {
                     navController.navigate(WearDoRoutes.editorRoute(taskId = targetTaskId)) {
                         launchSingleTop = true
