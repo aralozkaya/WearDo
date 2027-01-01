@@ -1247,11 +1247,13 @@ END:VCALENDAR</C:calendar-data>
                 assertThat(editor.uiState.value.isEditingExisting).isFalse()
                 assertThat(editor.uiState.value.validationErrors).isEmpty()
 
-                // Attempt 2: transient IOException -> surfaces error with isLoaded=true, must NOT wedge loadedKey
+                // Attempt 2: transient IOException -> surfaces error in non-saveable loadFailed state, must NOT wedge loadedKey
                 editor.load(taskId = existing.id, initialParentUid = null)
                 val afterFailure = withTimeout(5_000) {
-                    editor.uiState.first { it.isLoaded && it.validationErrors.contains("Watch transient load error") }
+                    editor.uiState.first { it.loadFailed && it.validationErrors.contains("Watch transient load error") }
                 }
+                assertThat(afterFailure.isLoaded).isFalse()
+                assertThat(afterFailure.canSave).isFalse()
                 assertThat(afterFailure.isEditingExisting).isFalse()
                 assertThat(afterFailure.taskId).isEmpty()
 
@@ -1474,7 +1476,8 @@ END:VCALENDAR</C:calendar-data>
                 withTimeout(5_000) { deleteStarted.await() }
                 assertThat(editor.uiState.value.isSaving).isTrue()
                 assertThat(deleteCount.get()).isEqualTo(1)
-                assertThat(cancelCount.get()).isEqualTo(1)
+                // Reminders must NOT be cancelled until local deletion commits.
+                assertThat(cancelCount.get()).isEqualTo(0)
 
                 // Concurrent saveTask() bursts while deleteTask() is in flight must execute 0 upserts
                 val saveCallers = (1..4).map {
@@ -1491,6 +1494,7 @@ END:VCALENDAR</C:calendar-data>
                 }
                 assertThat(afterDelete.deletedSuccessfully).isTrue()
                 assertThat(deleteCount.get()).isEqualTo(1)
+                assertThat(cancelCount.get()).isEqualTo(1)
                 assertThat(upsertCount.get()).isEqualTo(0)
                 assertThat(container.recordingWidgetRefresher.refreshCount).isEqualTo(1)
 
@@ -1632,7 +1636,8 @@ END:VCALENDAR</C:calendar-data>
 
                 withTimeout(5_000) { deleteStarted.await() }
                 assertThat(deleteCount.get()).isEqualTo(1)
-                assertThat(cancelCount.get()).isEqualTo(1)
+                // Reminders must NOT be cancelled until local deletion commits.
+                assertThat(cancelCount.get()).isEqualTo(0)
 
                 // Concurrent toggleComplete() while deleteTask() is in flight must be ignored
                 val toggleCallers = (1..4).map {
@@ -1658,6 +1663,7 @@ END:VCALENDAR</C:calendar-data>
                     }
                 }
                 assertThat(deleteCount.get()).isEqualTo(1)
+                assertThat(cancelCount.get()).isEqualTo(1)
                 assertThat(toggleCount.get()).isEqualTo(0)
                 assertThat(scheduleCount.get()).isEqualTo(0)
                 assertThat(container.taskRepository.getTask(t1.id)).isNull()
@@ -2738,6 +2744,452 @@ END:VCALENDAR</C:calendar-data>
             assertThat(container.recordingComplicationRequester.requestCount).isEqualTo(2)
         } finally {
             scope.cancel()
+        }
+    }
+
+    @Test
+    fun syncHandler_rejectedStaleSnapshot_doesNotClearSyncErrorOrReportSuccess(): Unit = runBlocking {
+        val snap = WearTasksSnapshotPayload(
+            tasks = listOf(
+                TodoTask(id = "stale-1", uid = "uid-stale-1", collectionId = "dmfs:1", summary = "Initial"),
+            ),
+            generatedAtEpochMs = 1_000L,
+        )
+        assertThat(container.dataLayerSyncHandler.onTasksSnapshotReceived(WearDataLayerCodec.encodeTasksSnapshot(snap)))
+            .isEqualTo(1)
+        container.syncStatusTracker.recordSyncError("Previous sync error")
+        val seqBefore = container.syncStatusTracker.status.value.updateSeq
+
+        val stale = snap.copy(generatedAtEpochMs = 900L)
+        assertThat(container.dataLayerSyncHandler.onTasksSnapshotReceived(WearDataLayerCodec.encodeTasksSnapshot(stale)))
+            .isEqualTo(0)
+        assertThat(container.syncStatusTracker.status.value.lastErrorMessage).isEqualTo("Previous sync error")
+        assertThat(container.syncStatusTracker.status.value.updateSeq).isEqualTo(seqBefore)
+    }
+
+    @Test
+    fun syncHandler_concurrentLocalEditDuringSnapshotApply_remainsPendingAndIsNotOverwritten(): Unit = runBlocking {
+        val initial = container.taskRepository.upsertLocalTask(
+            TodoTask(id = "race-local-1", uid = "uid-race-local-1", collectionId = "local", summary = "A"),
+        )
+        val pauseAfterInitialRead = CompletableDeferred<Unit>()
+        val resumeApply = CompletableDeferred<Unit>()
+        val interceptedRepo = object : TaskRepository by container.taskRepository {
+            private var pausedOnce = false
+            override suspend fun reconcileLocalTaskWithSnapshotMatch(
+                taskId: String,
+                targetCollectionId: String,
+                remoteEtag: String?,
+                remoteHref: String?,
+                isReflected: (TodoTask) -> Boolean,
+            ) {
+                if (!pausedOnce) {
+                    pausedOnce = true
+                    pauseAfterInitialRead.complete(Unit)
+                    resumeApply.await()
+                }
+                container.taskRepository.reconcileLocalTaskWithSnapshotMatch(
+                    taskId = taskId,
+                    targetCollectionId = targetCollectionId,
+                    remoteEtag = remoteEtag,
+                    remoteHref = remoteHref,
+                    isReflected = isReflected,
+                )
+            }
+        }
+        val handler = WatchDataLayerSyncHandler(
+            taskRepository = interceptedRepo,
+            settingsRepository = container.settingsRepository,
+            syncCoordinator = container.syncCoordinator,
+            reminderScheduler = container.reminderScheduler,
+            widgetRefresher = container.recordingWidgetRefresher,
+            syncStatusTracker = container.syncStatusTracker,
+        )
+        val snapshotJson = WearDataLayerCodec.encodeTasksSnapshot(
+            WearTasksSnapshotPayload(
+                tasks = listOf(
+                    TodoTask(
+                        id = "remote-1",
+                        uid = initial.uid,
+                        collectionId = "dmfs:1",
+                        summary = "A",
+                        etag = "\"e1\"",
+                        remoteHref = "dmfs:1/a",
+                        syncState = SyncState.SYNCED,
+                    ),
+                ),
+                generatedAtEpochMs = 2_000L,
+            ),
+        )
+        val applyJob = async(Dispatchers.IO) { handler.onTasksSnapshotReceived(snapshotJson) }
+        withTimeout(5_000) { pauseAfterInitialRead.await() }
+        // User edits summary to "B" after the handler read "A" but before reconciliation runs.
+        container.taskRepository.upsertLocalTask(initial.copy(summary = "B"))
+        resumeApply.complete(Unit)
+        withTimeout(5_000) { applyJob.await() }
+
+        val after = container.taskRepository.getTask(initial.id)
+        assertThat(after?.summary).isEqualTo("B")
+        assertThat(after?.syncState).isEqualTo(SyncState.PENDING_UPDATE)
+        assertThat(container.taskRepository.getPendingOperations().any { it.taskId == initial.id }).isTrue()
+    }
+
+    @Test
+    fun syncHandler_unsolicitedSnapshotMissingSyncedTask_triggersValidatedPullWithoutDeletingUnvalidated(): Unit = runBlocking {
+        container.settingsRepository.updateSyncConfig {
+            SyncConfig(mode = SyncMode.COMPANION_RELAY, relayFallbackEnabled = true)
+        }
+        container.taskRepository.applyRemoteSyncResult(
+            collectionId = "dmfs:1",
+            remoteTasks = listOf(
+                TodoTask(id = "r-del-1", uid = "uid-r-del-1", collectionId = "dmfs:1", summary = "Deleted on Phone", syncState = SyncState.SYNCED),
+            ),
+            deleteMissingSyncedTasks = true,
+        )
+        val recordingCoordinator = RecordingSyncCoordinator()
+        container.fakeWearDataLayerClient.connectedNodes = listOf(WearNodeInfo("phone-1", "Phone", true))
+        val handler = WatchDataLayerSyncHandler(
+            taskRepository = container.taskRepository,
+            settingsRepository = container.settingsRepository,
+            syncCoordinator = recordingCoordinator,
+            reminderScheduler = container.reminderScheduler,
+            widgetRefresher = container.recordingWidgetRefresher,
+            syncStatusTracker = container.syncStatusTracker,
+            wearDataLayerClient = container.fakeWearDataLayerClient,
+            workScheduler = container.recordingWorkScheduler,
+        )
+        val emptySnapshot = WearTasksSnapshotPayload(
+            tasks = emptyList(),
+            generatedAtEpochMs = 5_000L,
+        )
+        handler.onTasksSnapshotReceived(WearDataLayerCodec.encodeTasksSnapshot(emptySnapshot))
+        // Unvalidated snapshot stays non-destructive, but triggers a validated COMPANION_RELAY pull.
+        assertThat(container.taskRepository.getTask("r-del-1")).isNotNull()
+        assertThat(recordingCoordinator.syncTriggers).containsExactly(SyncTrigger.COMPANION_RELAY)
+    }
+
+    @Test
+    fun syncHandler_freshWatchRedactedDirectCalDav_fallsBackToRelayOrLocalOnly(): Unit = runBlocking {
+        val redactedWithRelay = WearSyncConfigPayload(
+            mode = SyncMode.DIRECT_CALDAV,
+            serverUrl = "https://cloud.example.com/dav",
+            username = "alice",
+            password = "",
+            relayFallbackEnabled = true,
+            pushedAtEpochMs = 1_000L,
+        )
+        val resolvedRelay = container.dataLayerSyncHandler.onSyncConfigReceived(
+            WearDataLayerCodec.encodeSyncConfig(redactedWithRelay),
+        )
+        assertThat(resolvedRelay?.mode).isEqualTo(SyncMode.COMPANION_RELAY)
+
+        val redactedNoRelay = redactedWithRelay.copy(
+            relayFallbackEnabled = false,
+            periodicSyncEnabled = true,
+            pushedAtEpochMs = 2_000L,
+        )
+        val resolvedLocal = container.dataLayerSyncHandler.onSyncConfigReceived(
+            WearDataLayerCodec.encodeSyncConfig(redactedNoRelay),
+        )
+        assertThat(resolvedLocal?.mode).isEqualTo(SyncMode.LOCAL_ONLY)
+        assertThat(resolvedLocal?.periodicSyncEnabled).isFalse()
+    }
+
+    @Test
+    fun editorViewModel_preservesRecurrenceIdentityTemporalMetadataExtraPartsAndBlocksSaveUntilLoaded(): Unit = runBlocking {
+        val existing = container.taskRepository.upsertLocalTask(
+            TodoTask(
+                id = "rec-ed-1",
+                uid = "uid-rec-ed-1",
+                collectionId = "dmfs:1",
+                summary = "First Monday",
+                recurrenceId = "20261207T090000Z",
+                recurrenceRule = "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=1",
+                temporalMetadata = mapOf("DTSTART_VALUE" to "DATE"),
+                syncState = SyncState.SYNCED,
+            ),
+        )
+        val editorVm = createTrackedViewModel {
+            WatchTaskEditorViewModel(
+                taskRepository = container.taskRepository,
+                settingsRepository = container.settingsRepository,
+                syncCoordinator = RecordingSyncCoordinator(),
+                reminderScheduler = container.reminderScheduler,
+                widgetRefresher = container.recordingWidgetRefresher,
+                ioDispatcher = Dispatchers.IO,
+                syncStatusTracker = container.syncStatusTracker,
+            )
+        }
+        // Save before load completes must be ignored.
+        editorVm.saveTask()
+        assertThat(editorVm.uiState.value.isSaving).isFalse()
+
+        editorVm.load(taskId = existing.id, initialParentUid = null)
+        withTimeout(5_000) { editorVm.uiState.first { it.isLoaded } }
+
+        // Applying the same frequency must preserve BYDAY and BYSETPOS.
+        editorVm.updateRecurrenceFrequency(RecurrenceFrequency.MONTHLY)
+        editorVm.updateSummary("First Monday Edited")
+        editorVm.addReminder(offsetMinutes = 0)
+        editorVm.saveTask()
+        withTimeout(5_000) { editorVm.uiState.first { it.savedSuccessfully } }
+
+        val reloaded = container.taskRepository.getTask(existing.id)!!
+        assertThat(reloaded.summary).isEqualTo("First Monday Edited")
+        assertThat(reloaded.recurrenceId).isEqualTo("20261207T090000Z")
+        assertThat(reloaded.temporalMetadata).containsEntry("DTSTART_VALUE", "DATE")
+        assertThat(reloaded.recurrenceRule).contains("BYDAY=MO")
+        assertThat(reloaded.recurrenceRule).contains("BYSETPOS=1")
+        assertThat(reloaded.reminders.single().relation)
+            .isEqualTo(org.aralozkaya.weardo.shared.model.ReminderRelation.END)
+
+        // Missing task ID must enter non-saveable loadFailed state instead of creating a new task.
+        val missingVm = createTrackedViewModel {
+            WatchTaskEditorViewModel(
+                taskRepository = container.taskRepository,
+                settingsRepository = container.settingsRepository,
+                syncCoordinator = RecordingSyncCoordinator(),
+                reminderScheduler = container.reminderScheduler,
+                widgetRefresher = container.recordingWidgetRefresher,
+                ioDispatcher = Dispatchers.IO,
+                syncStatusTracker = container.syncStatusTracker,
+            )
+        }
+        missingVm.load(taskId = "does-not-exist", initialParentUid = null)
+        val missingState = withTimeout(5_000) { missingVm.uiState.first { it.loadFailed } }
+        assertThat(missingState.isLoaded).isFalse()
+        assertThat(missingState.canSave).isFalse()
+    }
+
+    @Test
+    fun detailAndEditorViewModels_failedDeleteDoesNotCancelReminders_andDetailInvokesNotificationCallback(): Unit = runBlocking {
+        val task = container.taskRepository.upsertLocalTask(
+            TodoTask(
+                id = "fail-del-1",
+                uid = "uid-fail-del-1",
+                collectionId = "local",
+                summary = "Protected Task",
+                due = Instant.parse("2026-12-30T10:00:00Z"),
+                reminders = listOf(
+                    org.aralozkaya.weardo.shared.model.TaskReminder(
+                        id = "r-keep",
+                        offsetMinutes = -15,
+                        relation = org.aralozkaya.weardo.shared.model.ReminderRelation.END,
+                    ),
+                ),
+            ),
+        )
+        var cancelledIds = mutableListOf<String>()
+        val recordingScheduler = object : WatchReminderSchedulerContract by container.reminderScheduler {
+            override suspend fun cancelTaskReminders(taskId: String) {
+                cancelledIds += taskId
+            }
+        }
+        val failingDeleteRepo = object : TaskRepository by container.taskRepository {
+            override suspend fun deleteLocalTask(id: String) {
+                throw IllegalStateException("disk full")
+            }
+        }
+        val dismissedNotifications = mutableListOf<String>()
+        val detailVm = createTrackedViewModel {
+            WatchTaskDetailViewModel(
+                taskRepository = failingDeleteRepo,
+                settingsRepository = container.settingsRepository,
+                syncCoordinator = RecordingSyncCoordinator(),
+                reminderScheduler = recordingScheduler,
+                widgetRefresher = container.recordingWidgetRefresher,
+                ioDispatcher = Dispatchers.IO,
+                onTaskCompleted = { dismissedNotifications += it },
+            )
+        }
+        val detailJob = launch { detailVm.uiState.collect { } }
+        try {
+            detailVm.load(task.id)
+            withTimeout(5_000) { detailVm.uiState.first { it.task?.id == task.id } }
+            detailVm.deleteTask()
+            withTimeout(5_000) { detailVm.uiState.first { it.errorMessage != null } }
+            assertThat(cancelledIds).isEmpty()
+            assertThat(dismissedNotifications).isEmpty()
+        } finally {
+            detailJob.cancel()
+        }
+
+        // Successful detail completion invokes notification-removal callback.
+        val okDetailVm = createTrackedViewModel {
+            WatchTaskDetailViewModel(
+                taskRepository = container.taskRepository,
+                settingsRepository = container.settingsRepository,
+                syncCoordinator = RecordingSyncCoordinator(),
+                reminderScheduler = recordingScheduler,
+                widgetRefresher = container.recordingWidgetRefresher,
+                ioDispatcher = Dispatchers.IO,
+                onTaskCompleted = { dismissedNotifications += it },
+            )
+        }
+        val okJob = launch { okDetailVm.uiState.collect { } }
+        try {
+            okDetailVm.load(task.id)
+            withTimeout(5_000) { okDetailVm.uiState.first { it.task?.id == task.id } }
+            okDetailVm.toggleComplete()
+            withTimeout(5_000) { okDetailVm.uiState.first { it.task?.status == TaskStatus.COMPLETED } }
+            assertThat(dismissedNotifications).containsExactly(task.id)
+        } finally {
+            okJob.cancel()
+        }
+    }
+
+    @Test
+    fun taskListViewModel_releasesMutationLockBeforeSlowSync_andRefreshesTodayFilterOnDateChange(): Unit = runBlocking {
+        container.settingsRepository.updateSyncConfig {
+            SyncConfig(mode = SyncMode.DIRECT_CALDAV, serverUrl = "https://cal.example.com/dav")
+        }
+        val t1 = container.taskRepository.upsertLocalTask(
+            TodoTask(
+                id = "lock-1",
+                uid = "uid-lock-1",
+                collectionId = "local",
+                summary = "Task 1",
+                due = Instant.parse("2026-12-03T12:00:00Z"),
+            ),
+        )
+        val t2 = container.taskRepository.upsertLocalTask(
+            TodoTask(
+                id = "lock-2",
+                uid = "uid-lock-2",
+                collectionId = "local",
+                summary = "Task 2",
+                due = Instant.parse("2026-12-04T12:00:00Z"),
+            ),
+        )
+        val firstSyncStarted = CompletableDeferred<Unit>()
+        val releaseFirstSync = CompletableDeferred<Unit>()
+        val slowCoordinator = object : SyncCoordinator {
+            private var callCount = 0
+            override suspend fun syncNow(trigger: SyncTrigger): SyncOutcome {
+                if (callCount++ == 0) {
+                    firstSyncStarted.complete(Unit)
+                    releaseFirstSync.await()
+                }
+                return SyncOutcome.Success(1, 0, 0)
+            }
+
+            override fun schedulePeriodicSync(intervalMinutes: Int) = Unit
+            override fun cancelPeriodicSync() = Unit
+        }
+        var currentInstant = Instant.parse("2026-12-03T23:55:00Z")
+        val listVm = createTrackedViewModel {
+            WatchTaskListViewModel(
+                taskRepository = container.taskRepository,
+                settingsRepository = container.settingsRepository,
+                syncCoordinator = slowCoordinator,
+                reminderScheduler = container.reminderScheduler,
+                widgetRefresher = container.recordingWidgetRefresher,
+                syncStatusTracker = container.syncStatusTracker,
+                ioDispatcher = Dispatchers.IO,
+                zoneId = java.time.ZoneOffset.UTC,
+                nowProvider = { currentInstant },
+            )
+        }
+        val collectJob = launch { listVm.uiState.collect { } }
+        try {
+            withTimeout(5_000) { listVm.uiState.first { !it.isLoading } }
+            listVm.setQuickFilter(org.aralozkaya.weardo.feature.ui.tasks.WatchQuickFilter.DUE_TODAY)
+            val dec3 = withTimeout(5_000) {
+                listVm.uiState.first { it.quickFilter == org.aralozkaya.weardo.feature.ui.tasks.WatchQuickFilter.DUE_TODAY }
+            }
+            assertThat(dec3.visibleRows.map { it.id }).containsExactly(t1.id)
+
+            // Refreshing date after midnight updates DUE_TODAY without modifying tasks.
+            currentInstant = Instant.parse("2026-12-04T00:05:00Z")
+            listVm.refreshCurrentDate()
+            val dec4 = withTimeout(5_000) {
+                listVm.uiState.first { it.visibleRows.map { r -> r.id } == listOf(t2.id) }
+            }
+            assertThat(dec4.visibleRows.map { it.id }).containsExactly(t2.id)
+
+            // Slow network sync for t1 must NOT block t2's local completion.
+            listVm.toggleComplete(t1.id)
+            withTimeout(5_000) { firstSyncStarted.await() }
+            listVm.toggleComplete(t2.id)
+            withTimeout(5_000) {
+                while (container.taskRepository.getTask(t2.id)?.status != TaskStatus.COMPLETED) {
+                    kotlinx.coroutines.delay(10)
+                }
+            }
+            releaseFirstSync.complete(Unit)
+        } finally {
+            releaseFirstSync.complete(Unit)
+            collectJob.cancel()
+        }
+    }
+
+    @Test
+    fun settingsViewModel_serializesAutoSyncEnableThenDisableInFifoOrder(): Unit = runBlocking {
+        val scheduledEvents = mutableListOf<String>()
+        val recordingCoordinator = object : SyncCoordinator {
+            override suspend fun syncNow(trigger: SyncTrigger): SyncOutcome = SyncOutcome.Success(0, 0, 0)
+            override fun schedulePeriodicSync(intervalMinutes: Int) {
+                synchronized(scheduledEvents) { scheduledEvents += "enable:$intervalMinutes" }
+            }
+            override fun cancelPeriodicSync() {
+                synchronized(scheduledEvents) { scheduledEvents += "disable" }
+            }
+        }
+        val vm = createTrackedViewModel {
+            WatchSettingsViewModel(
+                settingsRepository = container.settingsRepository,
+                taskRepository = container.taskRepository,
+                syncCoordinator = recordingCoordinator,
+                reminderScheduler = container.reminderScheduler,
+                widgetRefresher = container.recordingWidgetRefresher,
+                syncStatusTracker = container.syncStatusTracker,
+                ioDispatcher = Dispatchers.IO,
+            )
+        }
+        vm.schedulePeriodicSync(30)
+        vm.cancelPeriodicSync()
+        withTimeout(5_000) {
+            while (synchronized(scheduledEvents) { scheduledEvents.size < 2 }) {
+                kotlinx.coroutines.delay(10)
+            }
+        }
+        assertThat(scheduledEvents).containsExactly("enable:30", "disable").inOrder()
+        assertThat(container.settingsRepository.getSyncConfig().periodicSyncEnabled).isFalse()
+        assertThat(container.syncStatusTracker.isPeriodicScheduled()).isFalse()
+    }
+
+    @Test
+    fun taskListViewModel_mutationSyncFailure_dismissalNeverReappears(): Unit = runBlocking {
+        container.settingsRepository.updateSyncConfig {
+            SyncConfig(mode = SyncMode.DIRECT_CALDAV, serverUrl = "https://cal.example.com/dav")
+        }
+        val task = container.taskRepository.upsertLocalTask(
+            TodoTask(id = "dismiss-once-1", uid = "uid-dismiss-once-1", collectionId = "local", summary = "Dismiss Once"),
+        )
+        val failingCoordinator = RecordingSyncCoordinator(outcome = SyncOutcome.Failure("ro", retryable = false))
+        val listVm = createTrackedViewModel {
+            WatchTaskListViewModel(
+                taskRepository = container.taskRepository,
+                settingsRepository = container.settingsRepository,
+                syncCoordinator = failingCoordinator,
+                reminderScheduler = container.reminderScheduler,
+                widgetRefresher = container.recordingWidgetRefresher,
+                syncStatusTracker = container.syncStatusTracker,
+                ioDispatcher = Dispatchers.IO,
+            )
+        }
+        val collectJob = launch { listVm.uiState.collect { } }
+        try {
+            withTimeout(5_000) { listVm.uiState.first { !it.isLoading } }
+            listVm.toggleComplete(task.id)
+            withTimeout(5_000) { listVm.uiState.first { it.errorMessage == "Sync failed. (ro)" } }
+            listVm.clearErrorMessage()
+            assertThat(container.syncStatusTracker.status.value.lastErrorMessage).isNull()
+            // Wait briefly to confirm no delayed duplicate write resurrects the dismissed dialog.
+            kotlinx.coroutines.delay(100)
+            assertThat(listVm.uiState.value.errorMessage).isNull()
+        } finally {
+            collectJob.cancel()
         }
     }
 }

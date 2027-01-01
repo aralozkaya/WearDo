@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -30,6 +31,7 @@ import androidx.wear.compose.material3.ButtonDefaults
 import androidx.wear.compose.material3.Card
 import androidx.wear.compose.material3.CardDefaults
 import androidx.wear.compose.material3.CheckboxButton
+import androidx.wear.compose.material3.CircularProgressIndicator
 import androidx.wear.compose.material3.EdgeButton
 import androidx.wear.compose.material3.EdgeButtonSize
 import androidx.wear.compose.material3.FilledTonalButton
@@ -70,6 +72,11 @@ fun WatchTaskDetailScreen(
     val listState = rememberTransformingLazyColumnState()
     val transformationSpec = rememberTransformationSpec()
     var showDeleteDialog by remember { mutableStateOf(false) }
+    LaunchedEffect(uiState.errorMessage, uiState.isDeleting, uiState.deleted) {
+        if ((uiState.errorMessage != null && !uiState.isDeleting) || uiState.deleted) {
+            showDeleteDialog = false
+        }
+    }
     val task = uiState.task
     val isDone = task != null && PriorityStatusUtils.isDone(task.status)
 
@@ -80,13 +87,21 @@ fun WatchTaskDetailScreen(
             if (task != null) {
                 EdgeButton(
                     onClick = onToggleComplete,
+                    enabled = !uiState.isTogglingComplete && !uiState.isDeleting,
                     buttonSize = EdgeButtonSize.Small,
                     modifier = Modifier.testTag(WearDoWatchTestTags.WATCH_DETAIL_TOGGLE_COMPLETE),
                 ) {
-                    Icon(
-                        imageVector = if (isDone) WatchIcons.Replay else WatchIcons.Check,
-                        contentDescription = if (isDone) "Reopen task" else "Complete task",
-                    )
+                    if (uiState.isTogglingComplete) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp),
+                            strokeWidth = 2.dp,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = if (isDone) WatchIcons.Replay else WatchIcons.Check,
+                            contentDescription = if (isDone) "Reopen task" else "Complete task",
+                        )
+                    }
                 }
             }
         },
@@ -113,7 +128,8 @@ fun WatchTaskDetailScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 48.dp)
-                            .transformedHeight(this, transformationSpec),
+                            .transformedHeight(this, transformationSpec)
+                            .testTag(WearDoWatchTestTags.WATCH_DETAIL_UNAVAILABLE_CARD),
                     ) {
                         Text(
                             text = if (uiState.isLoading) "Loading..." else "Task unavailable",
@@ -306,25 +322,39 @@ fun WatchTaskDetailScreen(
 
         AlertDialog(
             visible = showDeleteDialog,
-            onDismissRequest = { showDeleteDialog = false },
+            onDismissRequest = {
+                if (!uiState.isDeleting) {
+                    showDeleteDialog = false
+                }
+            },
             confirmButton = {
                 Button(
-                    onClick = {
-                        showDeleteDialog = false
-                        onDeleteConfirm()
-                    },
+                    onClick = onDeleteConfirm,
+                    enabled = !uiState.isDeleting,
                     modifier = Modifier.testTag(WearDoWatchTestTags.WATCH_DETAIL_CONFIRM_DELETE),
                 ) {
-                    Text("Delete")
+                    if (uiState.isDeleting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                        )
+                    } else {
+                        Text("Delete")
+                    }
                 }
             },
             dismissButton = {
-                FilledTonalButton(onClick = { showDeleteDialog = false }) {
+                FilledTonalButton(
+                    onClick = { showDeleteDialog = false },
+                    enabled = !uiState.isDeleting,
+                    modifier = Modifier.testTag(WearDoWatchTestTags.WATCH_DETAIL_CANCEL_DELETE),
+                ) {
                     Text("Cancel")
                 }
             },
             title = { Text("Delete task?") },
             text = { Text("This will remove the task from watch and sync deletion.") },
+            modifier = Modifier.testTag(WearDoWatchTestTags.WATCH_DETAIL_DELETE_DIALOG),
         )
 
         AlertDialog(

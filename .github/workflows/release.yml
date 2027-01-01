@@ -69,7 +69,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
-          ref: ${{ steps.meta.outputs.release_tag }}
+          ref: refs/tags/${{ steps.meta.outputs.release_tag }}
 
       - name: Setup Android & Gradle
         uses: ./.github/actions/setup-android-gradle
@@ -146,7 +146,8 @@ jobs:
               echo "::error::Expected APK missing: $apk"
               exit 1
             fi
-            BADGING="$("$AAPT2" dump badging "$apk" | head -n 1)"
+            BADGING_OUTPUT="$("$AAPT2" dump badging "$apk")"
+            BADGING="${BADGING_OUTPUT%%$'\n'*}"
             echo "$apk -> $BADGING"
             if [[ "$BADGING" != *"versionCode='${EXPECTED_VERSION_CODE}'"* || "$BADGING" != *"versionName='${EXPECTED_VERSION_NAME}'"* ]]; then
               echo "::error::APK version mismatch in $apk (expected versionName='${EXPECTED_VERSION_NAME}' versionCode='${EXPECTED_VERSION_CODE}')"
@@ -155,7 +156,9 @@ jobs:
           done
 
           extract_sha256() {
-            "$APKSIGNER" verify --print-certs "$1" | awk '/certificate SHA-256 digest:/ { print $NF; exit }'
+            local certs_output
+            certs_output="$("$APKSIGNER" verify --print-certs "$1")"
+            printf '%s\n' "$certs_output" | awk '/certificate SHA-256 digest:/ { print $NF; exit }'
           }
 
           MR_CERT="$(extract_sha256 "$MOBILE_RELEASE")"

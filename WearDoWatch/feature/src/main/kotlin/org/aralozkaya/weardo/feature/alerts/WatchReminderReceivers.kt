@@ -16,7 +16,6 @@ import androidx.work.WorkManager
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.aralozkaya.weardo.feature.di.WearDoWatchRuntime
-import org.aralozkaya.weardo.shared.model.PriorityStatusUtils
 import org.aralozkaya.weardo.shared.model.SyncMode
 import org.aralozkaya.weardo.shared.model.TaskFilter
 import org.aralozkaya.weardo.shared.sync.ReminderTriggerCalculator
@@ -54,6 +53,7 @@ object WatchReminderNotificationPoster {
         taskDescription: String?,
         reminderId: String,
         isHighPriority: Boolean,
+        isSnooze: Boolean = false,
     ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
@@ -92,6 +92,7 @@ object WatchReminderNotificationPoster {
             data = WatchReminderScheduler.alarmDataUri(taskId, "snooze:$reminderId")
             putExtra(WatchReminderAlarmReceiver.EXTRA_TASK_ID, taskId)
             putExtra(WatchReminderAlarmReceiver.EXTRA_REMINDER_ID, reminderId)
+            putExtra(WatchReminderAlarmReceiver.EXTRA_IS_SNOOZE, isSnooze)
             putExtra(WatchReminderActionReceiver.EXTRA_NOTIFICATION_ID, notificationId)
         }
         val snoozePendingIntent = PendingIntent.getBroadcast(
@@ -144,16 +145,24 @@ class WatchReminderAlarmReceiver : BroadcastReceiver() {
         val taskId = intent.getStringExtra(EXTRA_TASK_ID) ?: return
         val reminderId = intent.getStringExtra(EXTRA_REMINDER_ID).orEmpty()
         val fallbackHighPriority = intent.getBooleanExtra(EXTRA_IS_HIGH_PRIORITY, false)
-
-        if (reminderId.isNotEmpty()) {
-            runCatching {
-                WorkManager.getInstance(context)
-                    .cancelUniqueWork(WatchReminderScheduler.uniqueWorkName(taskId, reminderId))
-            }
+        val triggerEpochMs = intent.getLongExtra(EXTRA_TRIGGER_EPOCH_MS, -1L).takeIf { it > 0L }
+        val explicitIsSnooze = if (intent.hasExtra(EXTRA_IS_SNOOZE)) {
+            intent.getBooleanExtra(EXTRA_IS_SNOOZE, false)
+        } else {
+            null
         }
+        val isSnooze = explicitIsSnooze ?: ReminderTriggerCalculator.isSnoozeReminderIdForTask(taskId, reminderId)
 
         val container = WearDoWatchRuntime.resolve(context)
         if (container == null) {
+            if (reminderId.isNotEmpty()) {
+                runCatching {
+                    WorkManager.getInstance(context)
+                        .cancelUniqueWork(
+                            WatchReminderScheduler.uniqueWorkName(taskId, reminderId, isSnooze = isSnooze),
+                        )
+                }
+            }
             WatchReminderNotificationPoster.postReminderNotification(
                 context = context,
                 taskId = taskId,
@@ -161,6 +170,7 @@ class WatchReminderAlarmReceiver : BroadcastReceiver() {
                 taskDescription = null,
                 reminderId = reminderId,
                 isHighPriority = fallbackHighPriority,
+                isSnooze = isSnooze,
             )
             return
         }
@@ -170,10 +180,48 @@ class WatchReminderAlarmReceiver : BroadcastReceiver() {
             try {
                 val task = container.taskRepository.getTask(taskId)
                 if (task == null || !ReminderTriggerCalculator.isTaskEligibleForReminders(task)) {
+                    container.reminderScheduler.markReminderDelivered(
+                        taskId = taskId,
+                        reminderId = reminderId,
+                        triggerEpochMs = triggerEpochMs,
+                        cancelWork = true,
+                        isSnooze = isSnooze,
+                    )
                     return@launch
                 }
-                val isSnooze = reminderId.startsWith(WatchReminderScheduler.SNOOZE_REMINDER_PREFIX)
-                if (reminderId.isNotEmpty() && !isSnooze && task.reminders.none { it.id == reminderId }) {
+                if (reminderId.isNotEmpty() && !isSnooze) {
+                    val matchingReminder = task.reminders.firstOrNull { it.id == reminderId }
+                    if (matchingReminder == null) {
+                        container.reminderScheduler.markReminderDelivered(
+                            taskId = taskId,
+                            reminderId = reminderId,
+                            triggerEpochMs = triggerEpochMs,
+                            cancelWork = true,
+                            isSnooze = false,
+                        )
+                        return@launch
+                    }
+                    val currentTriggerMs = ReminderTriggerCalculator.computeTriggerInstant(task, matchingReminder)
+                        ?.toEpochMilli()
+                    if (triggerEpochMs != null && currentTriggerMs != triggerEpochMs) {
+                        container.reminderScheduler.markReminderDelivered(
+                            taskId = taskId,
+                            reminderId = reminderId,
+                            triggerEpochMs = triggerEpochMs,
+                            cancelWork = true,
+                            isSnooze = false,
+                        )
+                        return@launch
+                    }
+                }
+                val accepted = container.reminderScheduler.markReminderDelivered(
+                    taskId = taskId,
+                    reminderId = reminderId,
+                    triggerEpochMs = triggerEpochMs,
+                    cancelWork = true,
+                    isSnooze = isSnooze,
+                )
+                if (!accepted) {
                     return@launch
                 }
                 WatchReminderNotificationPoster.postReminderNotification(
@@ -183,6 +231,7 @@ class WatchReminderAlarmReceiver : BroadcastReceiver() {
                     taskDescription = task.description,
                     reminderId = reminderId,
                     isHighPriority = ReminderTriggerCalculator.isHighPriority(task),
+                    isSnooze = isSnooze,
                 )
             } finally {
                 pendingResult?.finish()
@@ -194,6 +243,8 @@ class WatchReminderAlarmReceiver : BroadcastReceiver() {
         const val EXTRA_TASK_ID = "extra_task_id"
         const val EXTRA_REMINDER_ID = "extra_reminder_id"
         const val EXTRA_IS_HIGH_PRIORITY = "extra_is_high_priority"
+        const val EXTRA_TRIGGER_EPOCH_MS = "extra_trigger_epoch_ms"
+        const val EXTRA_IS_SNOOZE = "extra_is_snooze"
     }
 }
 
@@ -212,10 +263,7 @@ class WatchReminderActionReceiver : BroadcastReceiver() {
             try {
                 when (intent.action) {
                     ACTION_COMPLETE_TASK -> {
-                        val existing = container.taskRepository.getTask(taskId)
-                        if (existing != null && !PriorityStatusUtils.isDone(existing.status)) {
-                            container.taskRepository.toggleComplete(taskId)
-                        }
+                        container.taskRepository.completeIfOpen(taskId)
                         container.reminderScheduler.cancelTaskReminders(taskId)
                         container.widgetRefresher.refreshAll()
                         val mode = container.settingsRepository.getSyncConfig().mode
@@ -226,12 +274,35 @@ class WatchReminderActionReceiver : BroadcastReceiver() {
                     }
                     ACTION_SNOOZE_TASK -> {
                         val originalReminderId = intent.getStringExtra(WatchReminderAlarmReceiver.EXTRA_REMINDER_ID).orEmpty()
+                        val explicitIsSnooze = if (intent.hasExtra(WatchReminderAlarmReceiver.EXTRA_IS_SNOOZE)) {
+                            intent.getBooleanExtra(WatchReminderAlarmReceiver.EXTRA_IS_SNOOZE, false)
+                        } else {
+                            null
+                        }
+                        val isSnooze = explicitIsSnooze
+                            ?: ReminderTriggerCalculator.isSnoozeReminderIdForTask(taskId, originalReminderId)
                         if (originalReminderId.isNotEmpty()) {
+                            container.reminderScheduler.markReminderDelivered(
+                                taskId = taskId,
+                                reminderId = originalReminderId,
+                                cancelWork = true,
+                                isSnooze = isSnooze,
+                            )
                             runCatching {
-                                WorkManager.getInstance(context)
-                                    .cancelUniqueWork(WatchReminderScheduler.uniqueWorkName(taskId, originalReminderId))
+                                WorkManager.getInstance(context).cancelUniqueWork(
+                                    WatchReminderScheduler.uniqueWorkName(
+                                        taskId,
+                                        originalReminderId,
+                                        isSnooze = isSnooze,
+                                    ),
+                                )
                             }
-                            WatchReminderScheduler.cancelAlarmPendingIntent(context, taskId, originalReminderId)
+                            WatchReminderScheduler.cancelAlarmPendingIntent(
+                                context,
+                                taskId,
+                                originalReminderId,
+                                isSnooze = isSnooze,
+                            )
                         }
                         val task = container.taskRepository.getTask(taskId)
                         if (task != null && ReminderTriggerCalculator.isTaskEligibleForReminders(task)) {

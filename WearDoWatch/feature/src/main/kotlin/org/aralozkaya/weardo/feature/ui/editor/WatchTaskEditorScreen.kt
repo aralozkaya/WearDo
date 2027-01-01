@@ -241,7 +241,8 @@ fun WatchTaskEditorScreen(
                             buttonSize = EdgeButtonSize.Small,
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
-                                .heightIn(min = 48.dp),
+                                .heightIn(min = 48.dp)
+                                .testTag(WearDoWatchTestTags.WATCH_EDITOR_RECURRENCE_APPLY),
                         ) {
                             Text("Apply")
                         }
@@ -284,7 +285,7 @@ fun WatchTaskEditorScreen(
                             value = parent.uid,
                             label = parent.summary,
                             testTag = WearDoWatchTestTags.watchOption("parent_${parent.uid}"),
-                            key = parent.uid,
+                            key = "parent_task_${parent.id}",
                         )
                     }
                 }
@@ -308,7 +309,9 @@ fun WatchTaskEditorScreen(
                         EdgeButton(
                             onClick = { activePicker = EditorSubPicker.NONE },
                             buttonSize = EdgeButtonSize.Small,
-                            modifier = Modifier.heightIn(min = 48.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag(WearDoWatchTestTags.WATCH_EDITOR_CATEGORIES_DONE),
                         ) {
                             Text("Done")
                         }
@@ -404,7 +407,8 @@ fun WatchTaskEditorScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .heightIn(min = 48.dp)
-                                    .transformedHeight(this, transformationSpec),
+                                    .transformedHeight(this, transformationSpec)
+                                    .testTag(WearDoWatchTestTags.editorRemoveCategory(cat)),
                             )
                         }
                     }
@@ -427,7 +431,9 @@ fun WatchTaskEditorScreen(
                         EdgeButton(
                             onClick = { activePicker = EditorSubPicker.NONE },
                             buttonSize = EdgeButtonSize.Small,
-                            modifier = Modifier.heightIn(min = 48.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag(WearDoWatchTestTags.WATCH_EDITOR_REMINDERS_DONE),
                         ) {
                             Text("Done")
                         }
@@ -462,11 +468,11 @@ fun WatchTaskEditorScreen(
                                     .fillMaxWidth()
                                     .heightIn(min = 48.dp)
                                     .transformedHeight(this, transformationSpec)
-                                    .then(
+                                    .testTag(
                                         if (offsetMinutes == -15) {
-                                            Modifier.testTag(WearDoWatchTestTags.WATCH_EDITOR_ADD_REMINDER_BUTTON)
+                                            WearDoWatchTestTags.WATCH_EDITOR_ADD_REMINDER_BUTTON
                                         } else {
-                                            Modifier
+                                            WearDoWatchTestTags.editorReminderPreset(offsetMinutes)
                                         },
                                     ),
                             ) {
@@ -491,7 +497,8 @@ fun WatchTaskEditorScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .heightIn(min = 48.dp)
-                                    .transformedHeight(this, transformationSpec),
+                                    .transformedHeight(this, transformationSpec)
+                                    .testTag(WearDoWatchTestTags.editorRemoveReminder(reminder.id)),
                             )
                         }
                     }
@@ -505,7 +512,7 @@ fun WatchTaskEditorScreen(
                     edgeButton = {
                         EdgeButton(
                             onClick = onSaveClick,
-                            enabled = !uiState.isSaving,
+                            enabled = uiState.canSave,
                             buttonSize = EdgeButtonSize.Small,
                             modifier = Modifier.testTag(WearDoWatchTestTags.WATCH_EDITOR_SAVE_BUTTON),
                         ) {
@@ -532,6 +539,25 @@ fun WatchTaskEditorScreen(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier.fillMaxSize(),
                     ) {
+                        if (!uiState.isLoaded || uiState.loadFailed) {
+                            item(key = "editor_unavailable", contentType = "status_card") {
+                                FilledTonalButton(
+                                    onClick = onNavigateBack,
+                                    transformation = SurfaceTransformation(transformationSpec),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .transformedHeight(this, transformationSpec)
+                                        .testTag(WearDoWatchTestTags.WATCH_EDITOR_UNAVAILABLE_BUTTON),
+                                ) {
+                                    Text(
+                                        text = if (uiState.loadFailed) "Task unavailable" else "Loading...",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        } else {
                         item(key = "title", contentType = "header") {
                             ListHeader(
                                 contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 4.dp),
@@ -666,7 +692,8 @@ fun WatchTaskEditorScreen(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .heightIn(min = 48.dp)
-                                        .transformedHeight(this, transformationSpec),
+                                        .transformedHeight(this, transformationSpec)
+                                        .testTag(WearDoWatchTestTags.WATCH_EDITOR_CLEAR_START),
                                 ) {
                                     Text("Clear Start", maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
@@ -807,6 +834,7 @@ fun WatchTaskEditorScreen(
                                         .testTag(WearDoWatchTestTags.WATCH_EDITOR_DELETE_BUTTON),
                                 )
                             }
+                        }
                         }
                     }
                 }

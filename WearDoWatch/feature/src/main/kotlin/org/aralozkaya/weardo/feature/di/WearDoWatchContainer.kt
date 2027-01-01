@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.aralozkaya.weardo.feature.alerts.WatchReminderScheduler
 import org.aralozkaya.weardo.feature.alerts.WatchReminderSchedulerContract
@@ -51,7 +52,6 @@ import org.aralozkaya.weardo.shared.sync.SyncWorkScheduler
 import org.aralozkaya.weardo.shared.sync.WearDataLayerClient
 import org.aralozkaya.weardo.shared.sync.WorkManagerSyncScheduler
 import java.time.Instant
-import java.util.concurrent.atomic.AtomicLong
 
 private val Context.wearDoWatchDataStore: DataStore<Preferences> by preferencesDataStore(name = "weardo_watch_prefs")
 
@@ -64,39 +64,45 @@ data class WatchSyncStatusSnapshot(
 )
 
 class InMemoryWatchSyncStatusTracker : WatchSyncStatusTracker {
-    private val nextSeq = AtomicLong(0L)
     private val _status = MutableStateFlow(WatchSyncStatusSnapshot())
     val status: StateFlow<WatchSyncStatusSnapshot> = _status.asStateFlow()
 
     override fun recordSyncResult(message: String, at: Instant) {
-        _status.value = _status.value.copy(
-            lastSyncedAt = at,
-            lastSyncMessage = message,
-            lastErrorMessage = null,
-            updateSeq = nextSeq.incrementAndGet(),
-        )
+        _status.update { current ->
+            current.copy(
+                lastSyncedAt = at,
+                lastSyncMessage = message,
+                lastErrorMessage = null,
+                updateSeq = current.updateSeq + 1L,
+            )
+        }
     }
 
     fun recordSyncError(message: String) {
         val normalized = ErrorMessageFormatter.normalizeUserError(message, "Sync failed.")
-        _status.value = _status.value.copy(
-            lastSyncMessage = normalized,
-            lastErrorMessage = normalized,
-            updateSeq = nextSeq.incrementAndGet(),
-        )
+        _status.update { current ->
+            current.copy(
+                lastSyncMessage = normalized,
+                lastErrorMessage = normalized,
+                updateSeq = current.updateSeq + 1L,
+            )
+        }
     }
 
     fun clearSyncError() {
-        val current = _status.value
-        val activeError = current.lastErrorMessage ?: return
-        _status.value = current.copy(
-            lastSyncMessage = if (current.lastSyncMessage == activeError) null else current.lastSyncMessage,
-            lastErrorMessage = null,
-        )
+        _status.update { current ->
+            val activeError = current.lastErrorMessage ?: return@update current
+            current.copy(
+                lastSyncMessage = if (current.lastSyncMessage == activeError) null else current.lastSyncMessage,
+                lastErrorMessage = null,
+            )
+        }
     }
 
     override fun recordPeriodicScheduled(scheduled: Boolean) {
-        _status.value = _status.value.copy(isPeriodicScheduled = scheduled)
+        _status.update { current ->
+            current.copy(isPeriodicScheduled = scheduled)
+        }
     }
 
     override fun lastSyncedAt(): Instant? = _status.value.lastSyncedAt
@@ -388,6 +394,8 @@ class DefaultWearDoWatchContainer(
             widgetRefresher = widgetRefresher,
             syncStatusTracker = syncStatusTracker,
             runWithSyncLock = { block -> syncCoordinator.withSyncLock { block() } },
+            wearDataLayerClient = wearDataLayerClient,
+            workScheduler = workScheduler,
         )
     }
 

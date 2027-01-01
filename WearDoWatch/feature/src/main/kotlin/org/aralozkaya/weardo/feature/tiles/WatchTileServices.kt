@@ -190,9 +190,13 @@ abstract class BaseWearDoTileService(
         id = WatchTileActions.CLICK_CREATE_TASK,
     )
 
-    private fun MaterialScope.completeTaskClickable(taskId: String) = clickable(
+    private fun MaterialScope.toggleTaskStatusClickable(task: TodoTask) = clickable(
         action = loadAction(),
-        id = "${WatchTileDataLoader.CLICK_COMPLETE_PREFIX}$taskId",
+        id = if (PriorityStatusUtils.isDone(task.status)) {
+            "${WatchTileDataLoader.CLICK_REOPEN_PREFIX}${task.id}"
+        } else {
+            "${WatchTileDataLoader.CLICK_COMPLETE_PREFIX}${task.id}"
+        },
     )
 
     private fun MaterialScope.cycleFilterClickable() = clickable(
@@ -286,7 +290,7 @@ abstract class BaseWearDoTileService(
                 } else {
                     val subtitle = formatCompactSubtitle(snapshot, topTask)
                     textDataCard(
-                        onClick = completeTaskClickable(topTask.id),
+                        onClick = toggleTaskStatusClickable(topTask),
                         title = {
                             text(
                                 text = DisplayFormatters.ellipsizeText(
@@ -386,7 +390,7 @@ abstract class BaseWearDoTileService(
                         visibleTasks.forEach { task ->
                             buttonGroupItem {
                                 textButton(
-                                    onClick = completeTaskClickable(task.id),
+                                    onClick = toggleTaskStatusClickable(task),
                                     labelContent = {
                                         text(
                                             text = DisplayFormatters.ellipsizeText(
@@ -485,7 +489,7 @@ abstract class BaseWearDoTileService(
                 } else if (!isSmallDisplay && visibleTasks.size == 1 && slice.totalPages == 1) {
                     val topTask = visibleTasks.first()
                     textDataCard(
-                        onClick = completeTaskClickable(topTask.id),
+                        onClick = toggleTaskStatusClickable(topTask),
                         title = {
                             text(
                                 text = DisplayFormatters.ellipsizeText(formatTaskSummary(topTask), 24).layoutString,
@@ -531,7 +535,7 @@ abstract class BaseWearDoTileService(
                         visibleTasks.forEach { task ->
                             buttonGroupItem {
                                 textButton(
-                                    onClick = completeTaskClickable(task.id),
+                                    onClick = toggleTaskStatusClickable(task),
                                     labelContent = {
                                         text(
                                             text = DisplayFormatters.ellipsizeText(
@@ -726,7 +730,7 @@ abstract class BaseWearDoTileService(
                                     .setVerticalAlignment(LayoutElementBuilders.VERTICAL_ALIGN_CENTER)
                                     .setModifiers(
                                         ModifiersBuilders.Modifiers.Builder()
-                                            .setClickable(completeTaskClickable(task.id))
+                                            .setClickable(toggleTaskStatusClickable(task))
                                             .setSemantics(
                                                 ModifiersBuilders.Semantics.Builder()
                                                     .setContentDescription(

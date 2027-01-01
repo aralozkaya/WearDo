@@ -213,6 +213,8 @@ class TestWearDoWatchContainer(
         widgetRefresher = widgetRefresher,
         syncStatusTracker = syncStatusTracker,
         nowProvider = nowProvider,
+        wearDataLayerClient = wearDataLayerClient,
+        workScheduler = workScheduler,
     )
 
     fun awaitIdleReceivers() {
@@ -226,7 +228,6 @@ class TestWearDoWatchContainer(
     }
 
     fun close() {
-        awaitIdleReceivers()
         runBlocking {
             receiverJob.cancelAndJoin()
             dataStoreJob.cancelAndJoin()

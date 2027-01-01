@@ -40,6 +40,7 @@ data class WatchTileSnapshot(
 object WatchTileDataLoader {
     const val MAX_TILE_TASKS = 50
     const val CLICK_COMPLETE_PREFIX = "complete:"
+    const val CLICK_REOPEN_PREFIX = "reopen:"
     const val CLICK_CYCLE_FILTER_PREFIX = "cycle_filter:"
     const val CLICK_CYCLE_SORT_PREFIX = "cycle_sort:"
     const val CLICK_NEXT_PAGE_PREFIX = "next_page:"
@@ -86,20 +87,27 @@ object WatchTileDataLoader {
             val layout = runCatching { TileLayoutOption.valueOf(parts[0]) }.getOrNull() ?: return
             val totalPages = parts[1].toIntOrNull()?.coerceAtLeast(1) ?: return
             container.settingsRepository.updateAppSettings { current ->
+                val clampedCurrent = current.widgetPageFor(layout).coerceIn(0, totalPages - 1)
                 val delta = if (isPrev) -1 else 1
-                val nextPage = (current.widgetPageFor(layout) + delta + totalPages) % totalPages
+                val nextPage = (clampedCurrent + delta + totalPages) % totalPages
                 current.withWidgetPage(layout, nextPage)
             }
             container.widgetRefresher.refreshAll()
             return
         }
 
-        if (!clickableId.startsWith(CLICK_COMPLETE_PREFIX)) return
-        val taskId = clickableId.removePrefix(CLICK_COMPLETE_PREFIX).trim()
+        val isCompleteAction = clickableId.startsWith(CLICK_COMPLETE_PREFIX)
+        val isReopenAction = clickableId.startsWith(CLICK_REOPEN_PREFIX)
+        if (!isCompleteAction && !isReopenAction) return
+        val prefix = if (isReopenAction) CLICK_REOPEN_PREFIX else CLICK_COMPLETE_PREFIX
+        val taskId = clickableId.removePrefix(prefix).trim()
         if (taskId.isEmpty()) return
 
-        val existing = container.taskRepository.getTask(taskId) ?: return
-        val updated = container.taskRepository.toggleComplete(existing.id) ?: return
+        val updated = if (isReopenAction) {
+            container.taskRepository.reopenIfDone(taskId)
+        } else {
+            container.taskRepository.completeIfOpen(taskId)
+        } ?: return
         if (PriorityStatusUtils.isDone(updated.status)) {
             container.reminderScheduler.cancelTaskReminders(updated.id)
             WatchReminderNotificationPoster.cancelNotificationForTask(androidContext, updated.id)

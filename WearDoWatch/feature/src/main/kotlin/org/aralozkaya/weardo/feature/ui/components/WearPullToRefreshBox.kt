@@ -14,11 +14,13 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -67,6 +69,7 @@ fun WearPullToRefreshBox(
     var isDragging by remember { mutableStateOf(false) }
     var usedNestedScroll by remember { mutableStateOf(false) }
     var gestureTriggeredRefresh by remember { mutableStateOf(false) }
+    var refreshTriggerCount by remember { mutableIntStateOf(0) }
     var settleJob by remember { mutableStateOf<Job?>(null) }
 
     val currentOnRefresh by rememberUpdatedState(onRefresh)
@@ -94,6 +97,7 @@ fun WearPullToRefreshBox(
         isDragging = false
         if (shouldTrigger) {
             gestureTriggeredRefresh = true
+            refreshTriggerCount++
             currentOnRefresh()
             settleTo(refreshingOffsetPx)
         } else {
@@ -101,9 +105,21 @@ fun WearPullToRefreshBox(
         }
     }
 
-    LaunchedEffect(isRefreshing) {
-        if (!isDragging) {
-            settleTo(if (isRefreshing) refreshingOffsetPx else 0f)
+    LaunchedEffect(isRefreshing, refreshTriggerCount) {
+        if (isRefreshing) {
+            if (!isDragging) {
+                settleTo(refreshingOffsetPx)
+            }
+        } else if (!isDragging) {
+            if (refreshTriggerCount > 0 && currentOffsetPx > 0f) {
+                // Allow state collection to emit isRefreshing = true for active syncs,
+                // while still settling back to 0 when a fast refresh finishes before composition observes true.
+                withFrameNanos { }
+                withFrameNanos { }
+            }
+            if (!currentIsRefreshing && !isDragging) {
+                settleTo(0f)
+            }
         }
     }
 

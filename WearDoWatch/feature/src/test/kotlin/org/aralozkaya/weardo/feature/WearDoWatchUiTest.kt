@@ -664,17 +664,27 @@ END:VCALENDAR</C:calendar-data>
         }
 
         composeRule.onNode(hasScrollToNodeAction())
+            .performScrollToNode(hasTestTag(WearDoWatchTestTags.WATCH_EDITOR_DESCRIPTION_INPUT))
+        composeRule.waitForIdle()
+        val notesNodes = composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_EDITOR_DESCRIPTION_INPUT)
+            .fetchSemanticsNodes()
+        assertThat(notesNodes).isNotEmpty()
+        val notesBottom = notesNodes.first().boundsInRoot.bottom
+
+        composeRule.onNode(hasScrollToNodeAction())
             .performScrollToNode(hasTestTag(WearDoWatchTestTags.WATCH_EDITOR_PRIORITY_SLIDER))
         composeRule.waitForIdle()
 
-        val notesNodes = composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_EDITOR_DESCRIPTION_INPUT)
+        val priorityLabelNode = composeRule.onNodeWithText("Priority: 0").fetchSemanticsNode()
+        val priorityLabelTop = priorityLabelNode.boundsInRoot.top
+        val notesNodesAfter = composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_EDITOR_DESCRIPTION_INPUT)
             .fetchSemanticsNodes()
-        if (notesNodes.isNotEmpty()) {
-            val notesBottom = notesNodes.first().boundsInRoot.bottom
-            val priorityLabelTop = composeRule.onNodeWithText("Priority: 0").fetchSemanticsNode().boundsInRoot.top
-            assertThat(priorityLabelTop).isAtLeast(notesBottom - 1f)
+        if (notesNodesAfter.isNotEmpty()) {
+            assertThat(priorityLabelTop).isAtLeast(notesNodesAfter.first().boundsInRoot.bottom - 1f)
+        } else {
+            assertThat(notesBottom).isAtMost(priorityLabelNode.boundsInRoot.bottom)
         }
-        val priorityLabelBottom = composeRule.onNodeWithText("Priority: 0").fetchSemanticsNode().boundsInRoot.bottom
+        val priorityLabelBottom = priorityLabelNode.boundsInRoot.bottom
         val sliderTop = composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_EDITOR_PRIORITY_SLIDER)
             .fetchSemanticsNode().boundsInRoot.top
         assertThat(sliderTop).isAtLeast(priorityLabelBottom - 1f)
@@ -930,6 +940,58 @@ END:VCALENDAR</C:calendar-data>
         composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_ERROR_DIALOG_OK).performClick()
         composeRule.waitUntil(timeoutMillis = 5_000) {
             composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_ERROR_DIALOG).fetchSemanticsNodes().isEmpty()
+        }
+    }
+
+    @Test
+    fun watchTheme_lightModeDiffersFromDarkMode() {
+        var lightBg: androidx.compose.ui.graphics.Color? = null
+        var darkBg: androidx.compose.ui.graphics.Color? = null
+        composeRule.setContent {
+            org.aralozkaya.weardo.feature.ui.theme.WearDoWatchTheme(
+                themeMode = org.aralozkaya.weardo.shared.model.ThemeMode.LIGHT,
+                useDynamicColor = false,
+            ) {
+                lightBg = androidx.wear.compose.material3.MaterialTheme.colorScheme.background
+            }
+            org.aralozkaya.weardo.feature.ui.theme.WearDoWatchTheme(
+                themeMode = org.aralozkaya.weardo.shared.model.ThemeMode.DARK,
+                useDynamicColor = false,
+            ) {
+                darkBg = androidx.wear.compose.material3.MaterialTheme.colorScheme.background
+            }
+        }
+        composeRule.waitForIdle()
+        assertThat(lightBg).isNotNull()
+        assertThat(darkBg).isNotNull()
+        assertThat(lightBg).isNotEqualTo(darkBg)
+    }
+
+    @Test
+    fun taskDetail_deleteDialog_exposesStableTags() = runBlocking {
+        container.taskRepository.upsertLocalTask(
+            TodoTask(id = "del-tag-1", uid = "uid-del-tag-1", collectionId = "local", summary = "Tag Task"),
+        )
+        composeRule.setContent {
+            WearDoWatchApp(container = container)
+        }
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            composeRule.onAllNodesWithTag(WearDoWatchTestTags.taskCard("del-tag-1")).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag(WearDoWatchTestTags.taskCard("del-tag-1")).performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_TASK_DETAIL_SCREEN).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_TASK_DETAIL_LIST)
+            .performScrollToNode(hasTestTag(WearDoWatchTestTags.WATCH_DETAIL_DELETE_BUTTON))
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_DETAIL_DELETE_BUTTON).performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_DETAIL_DELETE_DIALOG).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_DETAIL_CANCEL_DELETE).assertIsDisplayed()
+        composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_DETAIL_CANCEL_DELETE).performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_DETAIL_DELETE_DIALOG).fetchSemanticsNodes().isEmpty()
         }
     }
 

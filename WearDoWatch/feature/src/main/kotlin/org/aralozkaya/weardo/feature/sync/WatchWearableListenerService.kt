@@ -1,14 +1,18 @@
 package org.aralozkaya.weardo.feature.sync
 
+import android.content.Context
+import com.google.android.gms.wearable.Asset
 import com.google.android.gms.wearable.DataEvent
 import com.google.android.gms.wearable.DataEventBuffer
 import com.google.android.gms.wearable.DataMapItem
 import com.google.android.gms.wearable.MessageEvent
+import com.google.android.gms.wearable.Wearable
 import com.google.android.gms.wearable.WearableListenerService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
 import org.aralozkaya.weardo.feature.di.WearDoWatchContainer
 import org.aralozkaya.weardo.feature.di.WearDoWatchRuntime
 import org.aralozkaya.weardo.shared.sync.WearDataLayerContract
@@ -20,11 +24,20 @@ class WatchWearableListenerService : WearableListenerService() {
             if (path == WearDataLayerContract.PATH_WATCH_PING && request.size == 16) request else byteArrayOf(),
         )
 
+    private data class PendingDataUpdate(
+        val path: String,
+        val inlineJson: String?,
+        val asset: Asset?,
+        val sourceNodeId: String?,
+    )
+
     private val queueLock = Any()
     private var lastJob: Job? = null
 
+    internal var assetPayloadReader: suspend (Context, Asset) -> String? = ::defaultReadAssetPayload
+
     override fun onDataChanged(dataEvents: DataEventBuffer) {
-        val updates = mutableListOf<Triple<String, String, String?>>()
+        val updates = mutableListOf<PendingDataUpdate>()
         for (event in dataEvents) {
             if (event.type != DataEvent.TYPE_CHANGED) continue
             val path = event.dataItem.uri.path ?: continue
@@ -33,17 +46,34 @@ class WatchWearableListenerService : WearableListenerService() {
             ) {
                 continue
             }
-            val json = runCatching {
-                DataMapItem.fromDataItem(event.dataItem).dataMap.getString(KEY_JSON)
+            val dataMap = runCatching {
+                DataMapItem.fromDataItem(event.dataItem).dataMap
             }.getOrNull() ?: continue
-            updates += Triple(path, json, event.dataItem.uri.host)
+            val asset = dataMap.getAsset(KEY_JSON_ASSET)
+            val inlineJson = if (asset == null) dataMap.getString(KEY_JSON) else null
+            if (asset == null && inlineJson == null) continue
+            updates += PendingDataUpdate(
+                path = path,
+                inlineJson = inlineJson,
+                asset = asset,
+                sourceNodeId = event.dataItem.uri.host,
+            )
         }
         if (updates.isEmpty()) return
 
         val container = WearDoWatchRuntime.resolve(applicationContext) ?: return
         enqueueWork(container) {
-            for ((path, json, sourceNodeId) in updates) {
-                dispatch(container, path, json, sourceNodeId)
+            for (update in updates) {
+                val payload = try {
+                    update.inlineJson ?: update.asset?.let { asset ->
+                        assetPayloadReader(applicationContext, asset)
+                    }
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    null
+                }
+                if (payload.isNullOrBlank()) continue
+                dispatch(container, update.path, payload, update.sourceNodeId)
             }
         }
     }
@@ -104,5 +134,15 @@ class WatchWearableListenerService : WearableListenerService() {
 
     companion object {
         private const val KEY_JSON = "json"
+        private const val KEY_JSON_ASSET = "json_asset"
+
+        private suspend fun defaultReadAssetPayload(context: Context, asset: Asset): String? {
+            val fdResult = Wearable.getDataClient(context).getFdForAsset(asset).await()
+            return try {
+                fdResult.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+            } finally {
+                fdResult.release()
+            }
+        }
     }
 }

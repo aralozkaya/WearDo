@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -12,6 +13,8 @@ import androidx.compose.ui.unit.dp
 import androidx.wear.compose.foundation.lazy.TransformingLazyColumn
 import androidx.wear.compose.foundation.lazy.items
 import androidx.wear.compose.foundation.lazy.rememberTransformingLazyColumnState
+import androidx.wear.compose.material3.AlertDialog
+import androidx.wear.compose.material3.CircularProgressIndicator
 import androidx.wear.compose.material3.EdgeButton
 import androidx.wear.compose.material3.EdgeButtonSize
 import androidx.wear.compose.material3.RadioButton
@@ -36,6 +39,9 @@ fun WatchWidgetConfigScreen(
     onSelectSortOrder: (TaskSortOrder) -> Unit,
     onDone: () -> Unit,
     modifier: Modifier = Modifier,
+    isSaving: Boolean = false,
+    errorMessage: String? = null,
+    onDismissError: () -> Unit = {},
 ) {
     val listState = rememberTransformingLazyColumnState()
     val transformationSpec = rememberTransformationSpec()
@@ -46,10 +52,18 @@ fun WatchWidgetConfigScreen(
         edgeButton = {
             EdgeButton(
                 onClick = onDone,
+                enabled = !isSaving,
                 buttonSize = EdgeButtonSize.Small,
                 modifier = Modifier.testTag(WearDoWatchTestTags.WATCH_WIDGET_CONFIG_DONE),
             ) {
-                Text("Done")
+                if (isSaving) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                    )
+                } else {
+                    Text("Done")
+                }
             }
         },
         modifier = modifier
@@ -125,4 +139,29 @@ fun WatchWidgetConfigScreen(
             }
         }
     }
+
+    AlertDialog(
+        visible = errorMessage != null,
+        onDismissRequest = onDismissError,
+        title = { Text("Error") },
+        text = {
+            Text(
+                text = errorMessage.orEmpty(),
+                softWrap = true,
+                maxLines = Int.MAX_VALUE,
+                overflow = TextOverflow.Clip,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        },
+        edgeButton = {
+            EdgeButton(
+                onClick = onDismissError,
+                buttonSize = EdgeButtonSize.Small,
+                modifier = Modifier.testTag(WearDoWatchTestTags.WATCH_ERROR_DIALOG_OK),
+            ) {
+                Text("OK")
+            }
+        },
+        modifier = Modifier.testTag(WearDoWatchTestTags.WATCH_ERROR_DIALOG),
+    )
 }

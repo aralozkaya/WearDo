@@ -101,7 +101,7 @@ class WearManifestAndShellTest {
         }
         assertThat(tileServices).hasSize(4)
         for (tileSvc in tileServices) {
-            assertThat(tileSvc.metaData?.getInt("androidx.wear.tiles.PREVIEW")).isNotEqualTo(0)
+            assertThat(tileSvc.metaData?.getInt("androidx.wear.tiles.PREVIEW") ?: 0).isNotEqualTo(0)
         }
 
         val complicationServices = services.filter {
@@ -112,7 +112,7 @@ class WearManifestAndShellTest {
             val supportedTypes = compSvc.metaData?.getString("android.support.wearable.complications.SUPPORTED_TYPES").orEmpty()
             assertThat(supportedTypes).isNotEmpty()
             assertThat(supportedTypes).doesNotContain("MONOCHROMATIC_IMAGE")
-            assertThat(compSvc.metaData?.getInt("android.support.wearable.complications.UPDATE_PERIOD_SECONDS")).isGreaterThan(0)
+            assertThat(compSvc.metaData?.getInt("android.support.wearable.complications.UPDATE_PERIOD_SECONDS") ?: 0).isGreaterThan(0)
         }
 
         // Activities include WidgetConfigActivity
@@ -241,5 +241,105 @@ class WearManifestAndShellTest {
                 .fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_TASK_EDITOR_SCREEN).assertIsDisplayed()
+    }
+
+    @Test
+    fun widgetConfigActivity_immediateDoneWaitsForPendingWrite_andShowsErrorDialogOnFailure() {
+        val app = ApplicationProvider.getApplicationContext<WearDoWatchApplication>()
+        val originalContainer = app.wearDoWatchContainer
+        val writeStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val releaseWrite = kotlinx.coroutines.CompletableDeferred<Unit>()
+        var failNextWrite = false
+        var refreshCalls = 0
+        val delegateSettings = originalContainer.settingsRepository
+        val controlledSettings = object : org.aralozkaya.weardo.shared.data.repository.SettingsRepository by delegateSettings {
+            override suspend fun updateAppSettings(
+                transform: (org.aralozkaya.weardo.shared.model.AppSettings) -> org.aralozkaya.weardo.shared.model.AppSettings,
+            ) {
+                writeStarted.complete(Unit)
+                releaseWrite.await()
+                if (failNextWrite) {
+                    throw IllegalStateException("prefs unavailable")
+                }
+                delegateSettings.updateAppSettings(transform)
+            }
+        }
+        val controlledRefresher = object : org.aralozkaya.weardo.feature.sync.WatchWidgetRefresher {
+            override fun refreshAll() {
+                refreshCalls++
+            }
+        }
+        val overrideContainer = object : org.aralozkaya.weardo.feature.di.WearDoWatchContainer by originalContainer {
+            override val settingsRepository = controlledSettings
+            override val widgetRefresher = controlledRefresher
+        }
+
+        // Verify WidgetConfigActivity commits pending write and refreshes before finishing on immediate Done
+        val testField = WearDoWatchApplication::class.java.getDeclaredField("wearDoWatchContainer\$delegate")
+        testField.isAccessible = true
+        val originalDelegate = testField.get(app)
+        testField.set(app, lazyOf(overrideContainer))
+        try {
+            val launchIntent = Intent(app, WidgetConfigActivity::class.java).apply {
+                putExtra(WatchTileActions.EXTRA_TILE_LAYOUT, TileLayoutOption.SIMPLE_TASK_LIST.name)
+            }
+            val controller = Robolectric.buildActivity(WidgetConfigActivity::class.java, launchIntent).setup()
+            composeRule.waitUntil(timeoutMillis = 5_000) {
+                composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_WIDGET_CONFIG_SCREEN)
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNode(hasScrollToNodeAction())
+                .performScrollToNode(hasTestTag(WearDoWatchTestTags.widgetFilterOption("due_today")))
+            composeRule.onNodeWithTag(WearDoWatchTestTags.widgetFilterOption("due_today")).performClick()
+            runBlocking { kotlinx.coroutines.withTimeout(5_000) { writeStarted.await() } }
+
+            // Tap Done while the write is still blocked in flight
+            composeRule.onNode(hasScrollToNodeAction())
+                .performScrollToNode(hasTestTag(WearDoWatchTestTags.widgetSortOption("status")))
+            composeRule.onNode(hasScrollToNodeAction()).performTouchInput {
+                swipeUp(startY = bottom - 20f, endY = top + 20f, durationMillis = 300)
+            }
+            composeRule.waitUntil(timeoutMillis = 5_000) {
+                composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_WIDGET_CONFIG_DONE)
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_WIDGET_CONFIG_DONE).performClick()
+            assertThat(controller.get().isFinishing).isFalse()
+
+            releaseWrite.complete(Unit)
+            composeRule.waitUntil(timeoutMillis = 5_000) {
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                controller.get().isFinishing
+            }
+            assertThat(runBlocking { delegateSettings.getAppSettings().simpleListTileFilter })
+                .isEqualTo(WidgetTaskFilter.DUE_TODAY)
+            assertThat(refreshCalls).isGreaterThan(0)
+            controller.pause().stop().destroy()
+
+            // Verify write failure surfaces modal error dialog instead of crashing or finishing
+            failNextWrite = true
+            val controller2 = Robolectric.buildActivity(WidgetConfigActivity::class.java, launchIntent).setup()
+            composeRule.waitUntil(timeoutMillis = 5_000) {
+                composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_WIDGET_CONFIG_SCREEN)
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNode(hasScrollToNodeAction())
+                .performScrollToNode(hasTestTag(WearDoWatchTestTags.widgetFilterOption("high_priority")))
+            composeRule.onNodeWithTag(WearDoWatchTestTags.widgetFilterOption("high_priority")).performClick()
+            composeRule.waitUntil(timeoutMillis = 5_000) {
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_ERROR_DIALOG)
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            assertThat(controller2.get().isFinishing).isFalse()
+            composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_ERROR_DIALOG_OK).performClick()
+            composeRule.waitUntil(timeoutMillis = 5_000) {
+                composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_ERROR_DIALOG)
+                    .fetchSemanticsNodes().isEmpty()
+            }
+        } finally {
+            releaseWrite.complete(Unit)
+            testField.set(app, originalDelegate)
+        }
     }
 }

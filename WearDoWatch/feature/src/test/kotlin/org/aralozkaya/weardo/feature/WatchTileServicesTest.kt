@@ -55,6 +55,7 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.time.Instant
 import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 @RunWith(RobolectricTestRunner::class)
@@ -92,7 +93,10 @@ class WatchTileServicesTest {
             Thread.sleep(5)
         }
         shadowOf(Looper.getMainLooper()).idle()
-        return future.get()
+        if (!future.isDone) {
+            throw AssertionError("Timed out waiting for ListenableFuture after 5000ms")
+        }
+        return future.get(100, TimeUnit.MILLISECONDS)
     }
 
     private fun tileRequest(
@@ -121,7 +125,7 @@ class WatchTileServicesTest {
         val renderer = TileRenderer.Builder(context, directExecutor) { state ->
             onLoadAction(state)
         }.build()
-        val view = renderer.inflateAsync(layout, resources, parent).get()
+        val view = renderer.inflateAsync(layout, resources, parent).get(5, TimeUnit.SECONDS)
         assertThat(view).isNotNull()
         return parent
     }
@@ -1146,5 +1150,76 @@ class WatchTileServicesTest {
         } finally {
             Settings.Global.putInt(context.contentResolver, "dynamic_color_theme_enabled", previousDynamicSetting)
         }
+    }
+
+    @Test
+    fun tilePageNavigation_clampsDisplayedPageBeforeApplyingDelta(): Unit = runBlocking {
+        container.settingsRepository.updateAppSettings {
+            it.withWidgetPage(org.aralozkaya.weardo.shared.model.TileLayoutOption.COMPACT_SUMMARY, 4)
+        }
+        // Stored page is 4, but only 3 pages remain -> displayed page is 2.
+        WatchTileDataLoader.handleClickableAction(
+            container = container,
+            lastClickableId = "${WatchTileDataLoader.CLICK_NEXT_PAGE_PREFIX}COMPACT_SUMMARY:3",
+            androidContext = context,
+        )
+        assertThat(
+            container.settingsRepository.getAppSettings()
+                .widgetPageFor(org.aralozkaya.weardo.shared.model.TileLayoutOption.COMPACT_SUMMARY),
+        ).isEqualTo(0)
+
+        container.settingsRepository.updateAppSettings {
+            it.withWidgetPage(org.aralozkaya.weardo.shared.model.TileLayoutOption.COMPACT_SUMMARY, 4)
+        }
+        WatchTileDataLoader.handleClickableAction(
+            container = container,
+            lastClickableId = "${WatchTileDataLoader.CLICK_PREV_PAGE_PREFIX}COMPACT_SUMMARY:3",
+            androidContext = context,
+        )
+        assertThat(
+            container.settingsRepository.getAppSettings()
+                .widgetPageFor(org.aralozkaya.weardo.shared.model.TileLayoutOption.COMPACT_SUMMARY),
+        ).isEqualTo(1)
+    }
+
+    @Test
+    fun tileStatusActions_completeIsIdempotent_andReopenSetsNeedsActionEvenForCancelled(): Unit = runBlocking {
+        val completed = container.taskRepository.upsertLocalTask(
+            TodoTask(
+                id = "tile-done-1",
+                uid = "uid-tile-done-1",
+                collectionId = "local",
+                summary = "Already Completed",
+                status = TaskStatus.COMPLETED,
+                completedAt = Instant.parse("2026-12-01T10:00:00Z"),
+                percentComplete = 100,
+            ),
+        )
+        // Stale complete:<id> action must NOT reopen an already completed task.
+        WatchTileDataLoader.handleClickableAction(
+            container = container,
+            lastClickableId = "${WatchTileDataLoader.CLICK_COMPLETE_PREFIX}${completed.id}",
+            androidContext = context,
+        )
+        assertThat(container.taskRepository.getTask(completed.id)?.status).isEqualTo(TaskStatus.COMPLETED)
+
+        val cancelled = container.taskRepository.upsertLocalTask(
+            TodoTask(
+                id = "tile-cancel-1",
+                uid = "uid-tile-cancel-1",
+                collectionId = "local",
+                summary = "Cancelled Task",
+                status = TaskStatus.CANCELLED,
+            ),
+        )
+        // Explicit reopen:<id> on CANCELLED must set NEEDS_ACTION (never COMPLETED).
+        WatchTileDataLoader.handleClickableAction(
+            container = container,
+            lastClickableId = "${WatchTileDataLoader.CLICK_REOPEN_PREFIX}${cancelled.id}",
+            androidContext = context,
+        )
+        val reopened = container.taskRepository.getTask(cancelled.id)
+        assertThat(reopened?.status).isEqualTo(TaskStatus.NEEDS_ACTION)
+        assertThat(reopened?.completedAt).isNull()
     }
 }

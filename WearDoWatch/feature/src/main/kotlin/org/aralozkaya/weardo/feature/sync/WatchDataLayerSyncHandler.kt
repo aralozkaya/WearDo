@@ -2,7 +2,6 @@ package org.aralozkaya.weardo.feature.sync
 
 import kotlinx.coroutines.flow.first
 import org.aralozkaya.weardo.feature.alerts.WatchReminderSchedulerContract
-import org.aralozkaya.weardo.shared.data.db.MutationOperation
 import org.aralozkaya.weardo.shared.data.repository.SettingsRepository
 import org.aralozkaya.weardo.shared.data.repository.TaskRepository
 import org.aralozkaya.weardo.shared.model.SyncConfig
@@ -10,6 +9,10 @@ import org.aralozkaya.weardo.shared.model.SyncMode
 import org.aralozkaya.weardo.shared.model.SyncState
 import org.aralozkaya.weardo.shared.model.TaskFilter
 import org.aralozkaya.weardo.shared.sync.SyncCoordinator
+import org.aralozkaya.weardo.shared.sync.SyncOutcome
+import org.aralozkaya.weardo.shared.sync.SyncTrigger
+import org.aralozkaya.weardo.shared.sync.SyncWorkScheduler
+import org.aralozkaya.weardo.shared.sync.WearDataLayerClient
 import org.aralozkaya.weardo.shared.sync.WearDataLayerCodec
 import java.time.Instant
 
@@ -36,6 +39,8 @@ class WatchDataLayerSyncHandler(
     private val runWithSyncLock: suspend (suspend () -> Unit) -> Unit = { block ->
         syncCoordinator.withSyncLock { block() }
     },
+    private val wearDataLayerClient: WearDataLayerClient? = null,
+    private val workScheduler: SyncWorkScheduler? = null,
 ) {
     private val lastSnapshotByNode = mutableMapOf<String?, Long>()
 
@@ -44,15 +49,7 @@ class WatchDataLayerSyncHandler(
             ?: return null
         val incoming = normalizeConfigForWatch(payload.toSyncConfig())
         settingsRepository.updateSyncConfig { current ->
-            // A redacted relay payload must not erase credentials configured on the watch.
-            if (incoming.mode == SyncMode.DIRECT_CALDAV && incoming.password.isEmpty() &&
-                current.mode == SyncMode.DIRECT_CALDAV && current.serverUrl == incoming.serverUrl &&
-                current.username == incoming.username
-            ) {
-                incoming.copy(password = current.password)
-            } else {
-                incoming
-            }
+            resolveIncomingConfig(current, incoming)
         }
         val normalized = settingsRepository.getSyncConfig()
         if (normalized.mode != SyncMode.LOCAL_ONLY && normalized.periodicSyncEnabled) {
@@ -81,8 +78,12 @@ class WatchDataLayerSyncHandler(
 
         // Only the requesting coordinator can validate a reply against the selected node and request.
         if (snapshot.requestId != null) return 0
+        var applied = false
+        var needsValidatedPull = false
         applyForCurrentAccount {
-            if (snapshot.generatedAtEpochMs <= (lastSnapshotByNode[sourceNodeId] ?: Long.MIN_VALUE)) return@applyForCurrentAccount
+            if (snapshot.generatedAtEpochMs <= (lastSnapshotByNode[sourceNodeId] ?: Long.MIN_VALUE)) {
+                return@applyForCurrentAccount
+            }
             val config = settingsRepository.getSyncConfig()
             if (config.mode == SyncMode.COMPANION_RELAY && snapshot.directories.isNotEmpty()) {
                 settingsRepository.saveDirectoriesFor(config, snapshot.directories)
@@ -93,7 +94,6 @@ class WatchDataLayerSyncHandler(
                 it.uid.isNotBlank() && it.collectionId.isNotBlank() && it.collectionId != "local"
             }
             if (remoteTasks.isNotEmpty()) {
-                val pendingByTaskId = taskRepository.getPendingOperations().groupBy { it.taskId }
                 for (localTask in existingBeforeCoalesce) {
                     if (localTask.collectionId != "local" ||
                         localTask.uid.isBlank() ||
@@ -105,33 +105,14 @@ class WatchDataLayerSyncHandler(
                         it.uid == localTask.uid && it.recurrenceId.orEmpty() == localTask.recurrenceId.orEmpty()
                     }
                     if (remoteCandidates.size != 1) continue
-                    val reflectedRemote = remoteCandidates.firstOrNull { candidate ->
-                        snapshot.reflects(localTask, candidate)
-                    }
-                    val pending = pendingByTaskId[localTask.id]?.lastOrNull {
-                        it.operation != MutationOperation.DELETE
-                    }
-                    if (localTask.syncState == SyncState.SYNCED ||
-                        (localTask.syncState != SyncState.CONFLICT && reflectedRemote != null)
-                    ) {
-                        val targetRemote = reflectedRemote ?: remoteCandidates.first()
-                        taskRepository.markMutationSynced(
-                            taskId = localTask.id,
-                            newEtag = targetRemote.etag,
-                            newRemoteHref = targetRemote.remoteHref,
-                            newCollectionId = targetRemote.collectionId,
-                            expectedMutationSeqId = pending?.seqId,
-                            expectedOperation = pending?.operation,
-                        )
-                    } else {
-                        val targetRemote = remoteCandidates.first()
-                        taskRepository.migrateLocalTaskToRemoteCollection(
-                            taskId = localTask.id,
-                            targetCollectionId = targetRemote.collectionId,
-                            remoteEtag = targetRemote.etag,
-                            remoteHref = targetRemote.remoteHref,
-                        )
-                    }
+                    val targetRemote = remoteCandidates.first()
+                    taskRepository.reconcileLocalTaskWithSnapshotMatch(
+                        taskId = localTask.id,
+                        targetCollectionId = targetRemote.collectionId,
+                        remoteEtag = targetRemote.etag,
+                        remoteHref = targetRemote.remoteHref,
+                        isReflected = { currentLocal -> snapshot.reflects(currentLocal, targetRemote) },
+                    )
                 }
             }
 
@@ -143,8 +124,21 @@ class WatchDataLayerSyncHandler(
                     deleteMissingSyncedTasks = false,
                 )
             }
+            if (config.mode == SyncMode.COMPANION_RELAY) {
+                val snapshotKeys = snapshot.tasks.map {
+                    Triple(it.collectionId, it.uid, it.recurrenceId.orEmpty())
+                }.toSet()
+                needsValidatedPull = existingBeforeCoalesce.any { existing ->
+                    existing.collectionId != "local" &&
+                        existing.syncState == SyncState.SYNCED &&
+                        Triple(existing.collectionId, existing.uid, existing.recurrenceId.orEmpty()) !in snapshotKeys
+                }
+            }
             lastSnapshotByNode[sourceNodeId] = snapshot.generatedAtEpochMs
+            applied = true
         }
+
+        if (!applied) return 0
 
         val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
         reminderScheduler.syncSchedules(allTasks)
@@ -153,10 +147,55 @@ class WatchDataLayerSyncHandler(
             at = nowProvider(),
         )
         widgetRefresher.refreshAll()
+        if (needsValidatedPull) {
+            triggerValidatedPullForPotentialDeletions()
+        }
         return snapshot.tasks.size
     }
 
+    private suspend fun triggerValidatedPullForPotentialDeletions() {
+        val connectedNodes = wearDataLayerClient?.let {
+            runCatching { it.getConnectedNodes() }.getOrNull()
+        }
+        if (connectedNodes != null && connectedNodes.size == 1) {
+            val outcome = runCatching { syncCoordinator.syncNow(SyncTrigger.COMPANION_RELAY) }.getOrNull()
+            if (outcome == null || (outcome is SyncOutcome.Failure && outcome.retryable)) {
+                workScheduler?.enqueueImmediateSync(SyncTrigger.COMPANION_RELAY)
+            }
+        } else {
+            workScheduler?.enqueueImmediateSync(SyncTrigger.COMPANION_RELAY)
+        }
+    }
+
     companion object {
+        private fun hasMatchingStoredDirectCredentials(
+            current: SyncConfig,
+            incoming: SyncConfig,
+        ): Boolean = current.mode == SyncMode.DIRECT_CALDAV &&
+            current.password.isNotEmpty() &&
+            current.serverUrl == incoming.serverUrl &&
+            current.username == incoming.username
+
+        // A redacted relay payload must never erase watch credentials, nor leave a fresh watch
+        // in DIRECT_CALDAV with no password to authenticate.
+        private fun resolveIncomingConfig(current: SyncConfig, incoming: SyncConfig): SyncConfig {
+            if (incoming.mode != SyncMode.DIRECT_CALDAV || incoming.password.isNotEmpty()) {
+                return incoming
+            }
+            if (hasMatchingStoredDirectCredentials(current, incoming)) {
+                return incoming.copy(password = current.password)
+            }
+            if (incoming.relayFallbackEnabled) {
+                return incoming.copy(mode = SyncMode.COMPANION_RELAY)
+            }
+            return SyncConfig(
+                mode = SyncMode.LOCAL_ONLY,
+                periodicSyncEnabled = false,
+                periodicIntervalMinutes = incoming.periodicIntervalMinutes,
+                relayFallbackEnabled = false,
+            )
+        }
+
         fun normalizeConfigForWatch(incoming: SyncConfig): SyncConfig {
             val watchMode = when (incoming.mode) {
                 SyncMode.DAVX5_PROVIDER,

@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -64,7 +65,13 @@ class WatchSettingsViewModel(
     private val nowProvider: () -> Instant = { Instant.now() },
 ) : ViewModel() {
 
+    private sealed interface PeriodicSyncCommand {
+        data class Enable(val intervalMinutes: Int) : PeriodicSyncCommand
+        data object Disable : PeriodicSyncCommand
+    }
+
     private val settingsMutex = Mutex()
+    private val periodicSyncCommands = Channel<PeriodicSyncCommand>(Channel.UNLIMITED)
     private val exactAlarmAllowedFlow = MutableStateFlow(reminderScheduler.canScheduleExactAlarms())
     private val isSyncingFlow = MutableStateFlow(false)
     private val statusMessageFlow = MutableStateFlow<String?>(null)
@@ -75,6 +82,45 @@ class WatchSettingsViewModel(
     private var syncActive = false
     private var syncToken = 0L
     private var pendingManualSyncTrigger: SyncTrigger? = null
+
+    init {
+        viewModelScope.launch(ioDispatcher) {
+            for (command in periodicSyncCommands) {
+                try {
+                    when (command) {
+                        is PeriodicSyncCommand.Enable -> {
+                            val safeInterval = command.intervalMinutes
+                            settingsRepository.updateSyncConfig {
+                                it.copy(
+                                    periodicSyncEnabled = true,
+                                    periodicIntervalMinutes = safeInterval,
+                                )
+                            }
+                            syncCoordinator.schedulePeriodicSync(safeInterval)
+                            syncStatusTracker.recordPeriodicScheduled(true)
+                            publishStatus("Auto sync every ${DisplayFormatters.formatSyncIntervalLabel(safeInterval)}")
+                        }
+                        PeriodicSyncCommand.Disable -> {
+                            settingsRepository.updateSyncConfig { it.copy(periodicSyncEnabled = false) }
+                            syncCoordinator.cancelPeriodicSync()
+                            syncStatusTracker.recordPeriodicScheduled(false)
+                            publishStatus("Auto sync off")
+                        }
+                    }
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    val fallback = if (command is PeriodicSyncCommand.Enable) {
+                        "Failed to schedule periodic sync."
+                    } else {
+                        "Failed to cancel periodic sync."
+                    }
+                    val err = ErrorMessageFormatter.fromThrowable(t, fallback)
+                    publishStatus(err)
+                    errorMessageFlow.value = err
+                }
+            }
+        }
+    }
 
     private data class SettingsRepoData(
         val appSettings: AppSettings,
@@ -303,8 +349,6 @@ class WatchSettingsViewModel(
                                 }
                                 is SyncOutcome.Failure -> {
                                     val err = ErrorMessageFormatter.normalizeUserError(outcome.reason, "Sync failed.")
-                                    publishStatus(err)
-                                    errorMessageFlow.value = err
                                     if (syncStatusTracker.status.value.updateSeq == preSeq) {
                                         syncStatusTracker.recordSyncError(err)
                                     }
@@ -327,8 +371,6 @@ class WatchSettingsViewModel(
                 } catch (t: Throwable) {
                     if (t is CancellationException) throw t
                     val err = ErrorMessageFormatter.fromThrowable(t, "Sync failed.")
-                    publishStatus(err)
-                    errorMessageFlow.value = err
                     syncStatusTracker.recordSyncError(err)
                 } finally {
                     if (!completedNormally) {
@@ -376,40 +418,11 @@ class WatchSettingsViewModel(
 
     fun schedulePeriodicSync(intervalMinutes: Int) {
         val safeInterval = intervalMinutes.coerceAtLeast(WearSyncWorkConstants.MIN_PERIODIC_INTERVAL_MINUTES.toInt())
-        viewModelScope.launch(ioDispatcher) {
-            try {
-                settingsRepository.updateSyncConfig {
-                    it.copy(
-                        periodicSyncEnabled = true,
-                        periodicIntervalMinutes = safeInterval,
-                    )
-                }
-                syncCoordinator.schedulePeriodicSync(safeInterval)
-                syncStatusTracker.recordPeriodicScheduled(true)
-                publishStatus("Auto sync every ${DisplayFormatters.formatSyncIntervalLabel(safeInterval)}")
-            } catch (t: Throwable) {
-                if (t is CancellationException) throw t
-                val err = ErrorMessageFormatter.fromThrowable(t, "Failed to schedule periodic sync.")
-                publishStatus(err)
-                errorMessageFlow.value = err
-            }
-        }
+        periodicSyncCommands.trySend(PeriodicSyncCommand.Enable(safeInterval))
     }
 
     fun cancelPeriodicSync() {
-        viewModelScope.launch(ioDispatcher) {
-            try {
-                settingsRepository.updateSyncConfig { it.copy(periodicSyncEnabled = false) }
-                syncCoordinator.cancelPeriodicSync()
-                syncStatusTracker.recordPeriodicScheduled(false)
-                publishStatus("Auto sync off")
-            } catch (t: Throwable) {
-                if (t is CancellationException) throw t
-                val err = ErrorMessageFormatter.fromThrowable(t, "Failed to cancel periodic sync.")
-                publishStatus(err)
-                errorMessageFlow.value = err
-            }
-        }
+        periodicSyncCommands.trySend(PeriodicSyncCommand.Disable)
     }
 
     fun openExactAlarmSettings(context: Context) {

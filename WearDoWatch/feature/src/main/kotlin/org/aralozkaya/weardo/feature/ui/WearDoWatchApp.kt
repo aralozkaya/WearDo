@@ -5,14 +5,18 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavType
@@ -37,6 +41,7 @@ import org.aralozkaya.weardo.feature.ui.tasks.WatchFilterScreen
 import org.aralozkaya.weardo.feature.ui.tasks.WatchTaskListScreen
 import org.aralozkaya.weardo.feature.ui.tasks.WatchTaskListViewModel
 import org.aralozkaya.weardo.feature.ui.theme.WearDoWatchTheme
+import org.aralozkaya.weardo.shared.model.ReminderRelation
 import org.aralozkaya.weardo.shared.model.ThemeMode
 
 private data class WatchThemeSettings(
@@ -125,6 +130,18 @@ fun WearDoWatchApp(
                         startDestination = WatchRoutes.TASK_LIST,
                     ) {
                         composable(WatchRoutes.TASK_LIST) {
+                            val lifecycleOwner = LocalLifecycleOwner.current
+                            DisposableEffect(lifecycleOwner, taskListViewModel) {
+                                val observer = LifecycleEventObserver { _, event ->
+                                    if (event == Lifecycle.Event.ON_RESUME) {
+                                        taskListViewModel.refreshCurrentDate()
+                                    }
+                                }
+                                lifecycleOwner.lifecycle.addObserver(observer)
+                                onDispose {
+                                    lifecycleOwner.lifecycle.removeObserver(observer)
+                                }
+                            }
                             val uiState by taskListViewModel.uiState.collectAsStateWithLifecycle()
                             WatchTaskListScreen(
                                 uiState = uiState,
@@ -228,7 +245,12 @@ fun WearDoWatchApp(
                                 onAddCategory = { vm.addCategory() },
                                 onRemoveCategory = vm::removeCategory,
                                 onRecurrenceChange = vm::updateRecurrenceFrequency,
-                                onAddReminder = { offsetMinutes -> vm.addReminder(offsetMinutes = offsetMinutes) },
+                                onAddReminder = { offsetMinutes ->
+                                    vm.addReminder(
+                                        offsetMinutes = offsetMinutes,
+                                        relation = ReminderRelation.END,
+                                    )
+                                },
                                 onRemoveReminder = vm::removeReminder,
                                 onSelectParent = vm::selectParent,
                                 onSaveClick = vm::saveTask,
@@ -240,6 +262,18 @@ fun WearDoWatchApp(
 
                         composable(WatchRoutes.SETTINGS) {
                             val vm: WatchSettingsViewModel = viewModel(factory = factory)
+                            val lifecycleOwner = LocalLifecycleOwner.current
+                            DisposableEffect(lifecycleOwner, vm) {
+                                val observer = LifecycleEventObserver { _, event ->
+                                    if (event == Lifecycle.Event.ON_RESUME) {
+                                        vm.refreshExactAlarmCapability()
+                                    }
+                                }
+                                lifecycleOwner.lifecycle.addObserver(observer)
+                                onDispose {
+                                    lifecycleOwner.lifecycle.removeObserver(observer)
+                                }
+                            }
                             val uiState by vm.uiState.collectAsStateWithLifecycle()
                             WatchSettingsScreen(
                                 uiState = uiState,
@@ -249,8 +283,6 @@ fun WearDoWatchApp(
                                 onSelectThemeMode = vm::setThemeMode,
                                 onChangeDefaultPriority = vm::setDefaultPriority,
                                 onChangeDefaultReminderMinutes = vm::setDefaultReminderMinutes,
-                                onSelectTileLayout = vm::setDefaultTileLayout,
-                                onSelectComplicationOption = vm::setDefaultComplicationOption,
                                 onSchedulePeriodicSync = vm::schedulePeriodicSync,
                                 onCancelPeriodicSync = vm::cancelPeriodicSync,
                                 onOpenExactAlarmSettings = vm::openExactAlarmSettings,
@@ -292,6 +324,9 @@ private class WearDoWatchViewModelFactory(
                 widgetRefresher = container.widgetRefresher,
                 ioDispatcher = container.ioDispatcher,
                 syncStatusTracker = container.syncStatusTracker,
+                onTaskCompleted = { taskId ->
+                    WatchReminderNotificationPoster.cancelNotificationForTask(appContext, taskId)
+                },
             ) as T
             WatchTaskEditorViewModel::class.java -> WatchTaskEditorViewModel(
                 taskRepository = container.taskRepository,
@@ -301,6 +336,9 @@ private class WearDoWatchViewModelFactory(
                 widgetRefresher = container.widgetRefresher,
                 ioDispatcher = container.ioDispatcher,
                 syncStatusTracker = container.syncStatusTracker,
+                onTaskCompleted = { taskId ->
+                    WatchReminderNotificationPoster.cancelNotificationForTask(appContext, taskId)
+                },
             ) as T
             WatchSettingsViewModel::class.java -> WatchSettingsViewModel(
                 settingsRepository = container.settingsRepository,

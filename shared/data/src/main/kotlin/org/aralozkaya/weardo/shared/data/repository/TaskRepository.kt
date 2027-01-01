@@ -23,6 +23,7 @@ import org.aralozkaya.weardo.shared.model.PriorityStatusUtils
 import org.aralozkaya.weardo.shared.model.SyncState
 import org.aralozkaya.weardo.shared.model.TaskFilter
 import org.aralozkaya.weardo.shared.model.TaskReminder
+import org.aralozkaya.weardo.shared.model.TaskStatus
 import org.aralozkaya.weardo.shared.model.TaskValidation
 import org.aralozkaya.weardo.shared.model.TodoTask
 import java.time.Instant
@@ -198,6 +199,16 @@ interface TaskRepository {
         if (PriorityStatusUtils.isDone(existing.status)) return null
         return toggleComplete(id)
     }
+    suspend fun reopenIfDone(id: String): TodoTask? {
+        val existing = getTask(id) ?: return null
+        if (!PriorityStatusUtils.isDone(existing.status)) return null
+        val reopened = existing.copy(
+            status = TaskStatus.NEEDS_ACTION,
+            completedAt = null,
+            percentComplete = if (existing.percentComplete == 100) 0 else existing.percentComplete,
+        )
+        return upsertLocalTask(reopened)
+    }
     suspend fun deleteLocalTask(id: String)
     suspend fun rebasePendingDeleteForConflictResolution(
         taskId: String,
@@ -294,6 +305,38 @@ interface TaskRepository {
         remoteEtag: String?,
         remoteHref: String?,
     ) {}
+    suspend fun reconcileLocalTaskWithSnapshotMatch(
+        taskId: String,
+        targetCollectionId: String,
+        remoteEtag: String?,
+        remoteHref: String?,
+        isReflected: (TodoTask) -> Boolean,
+    ) {
+        val existing = getTask(taskId) ?: return
+        if (existing.collectionId != "local" || existing.syncState == SyncState.PENDING_DELETE) return
+        val pending = getPendingOperations()
+            .filter { it.taskId == taskId }
+            .lastOrNull { it.operation != MutationOperation.DELETE }
+        if (existing.syncState == SyncState.SYNCED ||
+            (existing.syncState != SyncState.CONFLICT && isReflected(existing))
+        ) {
+            markMutationSynced(
+                taskId = taskId,
+                newEtag = remoteEtag,
+                newRemoteHref = remoteHref,
+                newCollectionId = targetCollectionId,
+                expectedMutationSeqId = pending?.seqId,
+                expectedOperation = pending?.operation,
+            )
+        } else {
+            migrateLocalTaskToRemoteCollection(
+                taskId = taskId,
+                targetCollectionId = targetCollectionId,
+                remoteEtag = remoteEtag,
+                remoteHref = remoteHref,
+            )
+        }
+    }
     suspend fun acceptServerConflictResolution(
         taskId: String,
         expectedUpdatedAt: Instant,
@@ -503,6 +546,30 @@ class RoomTaskRepository(
                 }
                 val completed = PriorityStatusUtils.toggleCompletion(domain, clockNow())
                 upsertLocalTaskInTransaction(completed)
+            }
+        }
+    }
+
+    override suspend fun reopenIfDone(id: String): TodoTask? = withContext(ioDispatcher) {
+        accountWrites.write {
+            database.withTransaction {
+                val existing = taskDao.getTaskById(id) ?: return@withTransaction null
+                val hasDeleteTombstone = existing.task.syncState == SyncState.PENDING_DELETE ||
+                    outboxDao.getForTask(id).any { it.operation == MutationOperation.DELETE }
+                if (hasDeleteTombstone) {
+                    return@withTransaction null
+                }
+                val domain = existing.toDomain()
+                if (!PriorityStatusUtils.isDone(domain.status)) {
+                    return@withTransaction null
+                }
+                val reopened = domain.copy(
+                    status = TaskStatus.NEEDS_ACTION,
+                    completedAt = null,
+                    percentComplete = if (domain.percentComplete == 100) 0 else domain.percentComplete,
+                    updatedAt = clockNow(),
+                )
+                upsertLocalTaskInTransaction(reopened)
             }
         }
     }
@@ -1777,6 +1844,130 @@ class RoomTaskRepository(
                             createdAt = now,
                         ),
                     )
+                }
+            }
+        }
+    }
+
+    override suspend fun reconcileLocalTaskWithSnapshotMatch(
+        taskId: String,
+        targetCollectionId: String,
+        remoteEtag: String?,
+        remoteHref: String?,
+        isReflected: (TodoTask) -> Boolean,
+    ) = withContext(ioDispatcher) {
+        if (targetCollectionId.isBlank() || targetCollectionId == "local") {
+            return@withContext
+        }
+        val now = clockNow()
+        accountWrites.write {
+            database.withTransaction {
+                val existing = taskDao.getTaskById(taskId) ?: return@withTransaction
+                if (existing.task.collectionId != "local") {
+                    return@withTransaction
+                }
+                val currentMutations = outboxDao.getForTask(taskId)
+                val hasDeleteTombstone = existing.task.syncState == SyncState.PENDING_DELETE ||
+                    currentMutations.any { it.operation == MutationOperation.DELETE }
+                if (hasDeleteTombstone) {
+                    return@withTransaction
+                }
+                val currentDomain = existing.toDomain()
+                val reflected = isReflected(currentDomain)
+                val normalizedEtag = EtagUtils.normalizeEtag(remoteEtag) ?: existing.task.etag
+                val resolvedHref = remoteHref ?: existing.task.remoteHref
+                if ((currentMutations.isEmpty() && existing.task.syncState == SyncState.SYNCED) ||
+                    (existing.task.syncState != SyncState.CONFLICT && reflected)
+                ) {
+                    val adopted = updateTaskMetadataPreservingReminders(
+                        existing = existing,
+                        targetCollectionId = targetCollectionId,
+                        syncState = SyncState.SYNCED,
+                        etag = normalizedEtag,
+                        remoteHref = resolvedHref,
+                        updatedAt = now,
+                    )
+                    if (adopted) {
+                        collectionMoveDao.deleteDeferredMigration(taskId)
+                        outboxDao.deleteForTask(taskId)
+                    } else {
+                        val errorMessage = "Task conflicts with an existing local change in the destination collection."
+                        if (resolvedHref != null && currentMutations.any { it.operation == MutationOperation.CREATE }) {
+                            preserveCommittedCreateOnDirtyCollision(
+                                existing = existing,
+                                currentMutations = currentMutations,
+                                targetCollectionId = targetCollectionId,
+                                normalizedEtag = normalizedEtag,
+                                resolvedHref = resolvedHref,
+                                errorMessage = errorMessage,
+                            )
+                        } else {
+                            outboxDao.setLastErrorForTask(taskId, errorMessage)
+                        }
+                    }
+                } else {
+                    val nextSyncState = if (existing.task.syncState == SyncState.CONFLICT) {
+                        SyncState.CONFLICT
+                    } else {
+                        SyncState.PENDING_UPDATE
+                    }
+                    val adopted = updateTaskMetadataPreservingReminders(
+                        existing = existing,
+                        targetCollectionId = targetCollectionId,
+                        syncState = nextSyncState,
+                        etag = normalizedEtag,
+                        remoteHref = resolvedHref,
+                        updatedAt = existing.task.updatedAt,
+                    )
+                    if (adopted) {
+                        val updatedDomain = currentDomain.copy(
+                            collectionId = targetCollectionId,
+                            syncState = nextSyncState,
+                            etag = normalizedEtag,
+                            remoteHref = resolvedHref,
+                        )
+                        val updatedPayloadJson = json.encodeToString(updatedDomain)
+                        if (currentMutations.isNotEmpty()) {
+                            for (mutation in currentMutations) {
+                                outboxDao.upsert(
+                                    mutation.copy(
+                                        collectionId = targetCollectionId,
+                                        operation = MutationOperation.UPDATE,
+                                        expectedEtag = normalizedEtag,
+                                        remoteHref = resolvedHref,
+                                        payloadJson = updatedPayloadJson,
+                                    ),
+                                )
+                            }
+                        } else {
+                            outboxDao.upsert(
+                                PendingMutationEntity(
+                                    taskId = taskId,
+                                    taskUid = existing.task.uid,
+                                    collectionId = targetCollectionId,
+                                    operation = MutationOperation.UPDATE,
+                                    expectedEtag = normalizedEtag,
+                                    remoteHref = resolvedHref,
+                                    payloadJson = updatedPayloadJson,
+                                    createdAt = now,
+                                ),
+                            )
+                        }
+                    } else {
+                        val errorMessage = "Task conflicts with an existing local change in the destination collection."
+                        if (resolvedHref != null && currentMutations.any { it.operation == MutationOperation.CREATE }) {
+                            preserveCommittedCreateOnDirtyCollision(
+                                existing = existing,
+                                currentMutations = currentMutations,
+                                targetCollectionId = targetCollectionId,
+                                normalizedEtag = normalizedEtag,
+                                resolvedHref = resolvedHref,
+                                errorMessage = errorMessage,
+                            )
+                        } else {
+                            outboxDao.setLastErrorForTask(taskId, errorMessage)
+                        }
+                    }
                 }
             }
         }

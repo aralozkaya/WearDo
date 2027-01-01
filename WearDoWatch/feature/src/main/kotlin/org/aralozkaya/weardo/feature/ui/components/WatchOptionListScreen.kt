@@ -75,7 +75,7 @@ fun <T> WatchOptionListScreen(
                     headerAction(Modifier.fillMaxWidth().transformedHeight(this, transformationSpec), SurfaceTransformation(transformationSpec))
                 }
             }
-            items(options, key = { it.key }, contentType = { "radio_option" }) { option ->
+            items(options, key = { "option_item_${it.key}" }, contentType = { "radio_option" }) { option ->
                 RadioButton(
                     selected = selectedValue == option.value,
                     onSelect = { onSelect(option.value) },

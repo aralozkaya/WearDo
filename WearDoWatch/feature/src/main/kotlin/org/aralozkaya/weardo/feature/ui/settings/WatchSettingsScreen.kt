@@ -45,17 +45,13 @@ import org.aralozkaya.weardo.feature.ui.components.WatchRadioOption
 import org.aralozkaya.weardo.feature.ui.components.rememberWatchListContentPadding
 import org.aralozkaya.weardo.feature.ui.components.rememberWatchNotificationPermissionState
 import org.aralozkaya.weardo.feature.ui.components.watchSectionHeader
-import org.aralozkaya.weardo.shared.model.ComplicationOption
 import org.aralozkaya.weardo.shared.model.DateTimeUtils
 import org.aralozkaya.weardo.shared.model.DisplayFormatters
 import org.aralozkaya.weardo.shared.model.ThemeMode
-import org.aralozkaya.weardo.shared.model.TileLayoutOption
 
 private enum class SettingsSubScreen {
     NONE,
     THEME_MODE,
-    TILE_LAYOUT,
-    COMPLICATION_OPTION,
 }
 
 @Composable
@@ -67,8 +63,6 @@ fun WatchSettingsScreen(
     onSelectThemeMode: (ThemeMode) -> Unit,
     onChangeDefaultPriority: (Int) -> Unit,
     onChangeDefaultReminderMinutes: (Int) -> Unit,
-    onSelectTileLayout: (TileLayoutOption) -> Unit,
-    onSelectComplicationOption: (ComplicationOption) -> Unit,
     onSchedulePeriodicSync: (Int) -> Unit,
     onCancelPeriodicSync: () -> Unit,
     onOpenExactAlarmSettings: (android.content.Context) -> Unit,
@@ -114,50 +108,6 @@ fun WatchSettingsScreen(
                     selectedValue = uiState.appSettings.themeMode,
                     onSelect = { selected ->
                         onSelectThemeMode(selected)
-                        activeSubScreen = SettingsSubScreen.NONE
-                    },
-                    screenTestTag = WearDoWatchTestTags.WATCH_SETTINGS_SUBSCREEN,
-                )
-            }
-            SettingsSubScreen.TILE_LAYOUT -> {
-                val options = remember {
-                    TileLayoutOption.entries.map { layout ->
-                        WatchRadioOption(
-                            value = layout,
-                            label = DisplayFormatters.formatTileLayoutLabel(layout),
-                            testTag = WearDoWatchTestTags.watchOption("tile_${layout.name.lowercase()}"),
-                            key = layout.name,
-                        )
-                    }
-                }
-                WatchOptionListScreen(
-                    title = "Tile layout",
-                    options = options,
-                    selectedValue = uiState.appSettings.defaultTileLayout,
-                    onSelect = { selected ->
-                        onSelectTileLayout(selected)
-                        activeSubScreen = SettingsSubScreen.NONE
-                    },
-                    screenTestTag = WearDoWatchTestTags.WATCH_SETTINGS_SUBSCREEN,
-                )
-            }
-            SettingsSubScreen.COMPLICATION_OPTION -> {
-                val options = remember {
-                    ComplicationOption.entries.map { option ->
-                        WatchRadioOption(
-                            value = option,
-                            label = DisplayFormatters.formatComplicationOptionLabel(option),
-                            testTag = WearDoWatchTestTags.watchOption("comp_${option.name.lowercase()}"),
-                            key = option.name,
-                        )
-                    }
-                }
-                WatchOptionListScreen(
-                    title = "Complication",
-                    options = options,
-                    selectedValue = uiState.appSettings.defaultComplicationOption,
-                    onSelect = { selected ->
-                        onSelectComplicationOption(selected)
                         activeSubScreen = SettingsSubScreen.NONE
                     },
                     screenTestTag = WearDoWatchTestTags.WATCH_SETTINGS_SUBSCREEN,
@@ -317,40 +267,16 @@ fun WatchSettingsScreen(
                             transformationSpec = transformationSpec,
                         )
 
-                        item(key = "tile_layout", contentType = "option_button") {
-                            FilledTonalButton(
-                                onClick = { activeSubScreen = SettingsSubScreen.TILE_LAYOUT },
-                                transformation = SurfaceTransformation(transformationSpec),
+                        item(key = "widgets_picker_hint", contentType = "info_text") {
+                            Text(
+                                text = "Choose WearDo tiles from the tile carousel and complications from the watch face editor.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .transformedHeight(this, transformationSpec)
-                                    .testTag(WearDoWatchTestTags.WATCH_SETTING_TILE_LAYOUT),
-                            ) {
-                                Text(
-                                    text = "Tile: ${DisplayFormatters.formatTileLayoutLabel(uiState.appSettings.defaultTileLayout)}",
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-
-                        item(key = "complication_option", contentType = "option_button") {
-                            FilledTonalButton(
-                                onClick = { activeSubScreen = SettingsSubScreen.COMPLICATION_OPTION },
-                                transformation = SurfaceTransformation(transformationSpec),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .transformedHeight(this, transformationSpec)
-                                    .testTag(WearDoWatchTestTags.WATCH_SETTING_COMPLICATION_OPTION),
-                            ) {
-                                Text(
-                                    text = "Complication: ${DisplayFormatters.formatComplicationOptionLabel(uiState.appSettings.defaultComplicationOption)}",
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
+                                    .padding(horizontal = 12.dp, vertical = 2.dp),
+                            )
                         }
 
                         watchSectionHeader(
