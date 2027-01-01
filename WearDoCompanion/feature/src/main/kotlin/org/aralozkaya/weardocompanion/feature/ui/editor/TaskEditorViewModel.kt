@@ -104,6 +104,8 @@ class TaskEditorViewModel(
     private var parentUidByTaskUid: Map<String, String?> = emptyMap()
     @Volatile
     private var loadedBaseline: TodoTask? = null
+    @Volatile
+    private var loadedDraftSnapshot: EditorDraftSnapshot? = null
     private val loadLock = Any()
     private var loadedKey: Pair<String?, String?>? = null
     private var isLoading = false
@@ -125,6 +127,7 @@ class TaskEditorViewModel(
                 loadedKey = normalizedKey
                 isLoading = true
                 loadedBaseline = null
+                loadedDraftSnapshot = null
                 val nextToken = ++loadToken
                 _uiState.update {
                     it.copy(
@@ -257,6 +260,7 @@ class TaskEditorViewModel(
                         if (activeToken == loadToken) {
                             parentUidByTaskUid = parentMap
                             loadedBaseline = existing
+                            loadedDraftSnapshot = nextState.toDraftSnapshot()
                             _uiState.update { current ->
                                 nextState.copy(
                                     isSaving = current.isSaving,
@@ -594,6 +598,7 @@ class TaskEditorViewModel(
     fun saveTask() {
         val candidate: TodoTask
         val baselineSnapshot: TodoTask?
+        val savedDraftSnapshot: EditorDraftSnapshot
         val activeSaveToken: Long
         synchronized(saveLock) {
             val state = _uiState.value
@@ -664,6 +669,7 @@ class TaskEditorViewModel(
                 }
                 candidate = built
                 baselineSnapshot = if (state.isEditingExisting) loadedBaseline else null
+                savedDraftSnapshot = state.toDraftSnapshot()
                 activeSaveToken = ++saveToken
             } catch (t: Throwable) {
                 inFlightSave = false
@@ -700,6 +706,7 @@ class TaskEditorViewModel(
                     }
                     synchronized(loadLock) {
                         loadedBaseline = saved
+                        loadedDraftSnapshot = savedDraftSnapshot
                     }
                     reminderScheduler.scheduleTaskReminders(saved)
                     val syncConfig = settingsRepository.getSyncConfig()
@@ -874,4 +881,61 @@ class TaskEditorViewModel(
     fun clearValidationErrors() {
         _uiState.update { it.copy(validationErrors = emptyList()) }
     }
+
+    fun hasUnsavedChanges(): Boolean {
+        val state = _uiState.value
+        val baseline = loadedDraftSnapshot ?: return false
+        if (!state.isInitialized || state.savedSuccessfully || state.deletedSuccessfully) return false
+        return state.toDraftSnapshot() != baseline
+    }
+
+    private data class EditorDraftSnapshot(
+        val summary: String,
+        val description: String,
+        val status: TaskStatus,
+        val completedAt: Instant?,
+        val percentComplete: Int,
+        val priority: Int,
+        val dtStart: Instant?,
+        val due: Instant?,
+        val categories: List<String>,
+        val categoryInput: String,
+        val recurrenceFrequency: RecurrenceFrequency?,
+        val recurrenceInterval: Int,
+        val recurrenceByDay: List<String>,
+        val recurrenceCount: Int?,
+        val recurrenceUntil: Instant?,
+        val recurrenceByMonthDay: List<Int>,
+        val recurrenceByMonth: List<Int>,
+        val recurrenceExtraParts: Map<String, String>,
+        val exDates: List<Instant>,
+        val rDates: List<Instant>,
+        val parentUid: String?,
+        val reminders: List<TaskReminder>,
+    )
+
+    private fun TaskEditorUiState.toDraftSnapshot(): EditorDraftSnapshot = EditorDraftSnapshot(
+        summary = summary,
+        description = description,
+        status = status,
+        completedAt = completedAt,
+        percentComplete = percentComplete,
+        priority = priority,
+        dtStart = dtStart,
+        due = due,
+        categories = categories,
+        categoryInput = categoryInput,
+        recurrenceFrequency = recurrenceFrequency,
+        recurrenceInterval = recurrenceInterval,
+        recurrenceByDay = recurrenceByDay,
+        recurrenceCount = recurrenceCount,
+        recurrenceUntil = recurrenceUntil,
+        recurrenceByMonthDay = recurrenceByMonthDay,
+        recurrenceByMonth = recurrenceByMonth,
+        recurrenceExtraParts = recurrenceExtraParts,
+        exDates = exDates,
+        rDates = rDates,
+        parentUid = parentUid,
+        reminders = reminders,
+    )
 }

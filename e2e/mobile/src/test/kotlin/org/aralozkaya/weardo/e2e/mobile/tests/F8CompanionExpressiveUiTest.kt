@@ -138,6 +138,124 @@ class F8CompanionExpressiveUiTest {
     }
 
     @Test
+    fun swipeCompleteUnderOpenFilter_staysCompletedAfterSwitchingToAll() {
+        val repo = host.container.taskRepository
+        runBlocking {
+            host.container.settingsRepository.updateAppSettings {
+                it.copy(
+                    showCompletedTasks = true,
+                    listFilter = org.aralozkaya.weardo.shared.model.WidgetTaskFilter.OPEN,
+                )
+            }
+            repo.upsertLocalTask(VTodoFixtureFactory.minimalTask(uid = "swipe-open", summary = "Open Task"))
+        }
+        composeRule.setContent {
+            WearDoCompanionApp(container = host.container, autoCheckWatchInstallOnStart = false)
+        }
+        val tag = WearDoTestTags.taskItem("swipe-open")
+        composeRule.waitUntil(5_000) { composeRule.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty() }
+        composeRule.onNodeWithTag(tag).performScrollTo().performTouchInput { swipeRight() }
+        composeRule.waitUntil(5_000) {
+            runBlocking { repo.getTask("swipe-open")?.status == TaskStatus.COMPLETED }
+        }
+        // Wait for the row to disappear under the Open filter
+        composeRule.waitUntil(5_000) { composeRule.onAllNodesWithTag(tag).fetchSemanticsNodes().isEmpty() }
+
+        // Switch to All filter and confirm the re-added row starts settled and stays COMPLETED
+        composeRule.onNodeWithTag(WearDoTestTags.FILTER_ALL).performClick()
+        composeRule.waitUntil(5_000) { composeRule.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty() }
+        composeRule.waitForIdle()
+        assertThat(runBlocking { repo.getTask("swipe-open")?.status }).isEqualTo(TaskStatus.COMPLETED)
+    }
+
+    @Test
+    fun widgetLaunchWhileEditorHasUnsavedChanges_promptsBeforeDiscardingDraft() {
+        runBlocking {
+            host.container.taskRepository.upsertLocalTask(
+                VTodoFixtureFactory.minimalTask(uid = "w-other", summary = "Other Task"),
+            )
+        }
+        val initialTaskId = androidx.compose.runtime.mutableStateOf<String?>(null)
+        val createTask = androidx.compose.runtime.mutableStateOf(false)
+        val requestId = androidx.compose.runtime.mutableLongStateOf(0L)
+        composeRule.setContent {
+            WearDoCompanionApp(
+                container = host.container,
+                initialTaskId = initialTaskId.value,
+                initialTaskRequestId = requestId.longValue,
+                createTask = createTask.value,
+                autoCheckWatchInstallOnStart = false,
+            )
+        }
+
+        // Open new task editor and type an unsaved draft
+        composeRule.onNodeWithTag(WearDoTestTags.FAB_CREATE_TASK).performClick()
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag(WearDoTestTags.INPUT_SUMMARY).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag(WearDoTestTags.INPUT_SUMMARY).performTextInput("Unsaved Draft")
+
+        // Simulate tapping another task in a widget -> must show confirmation dialog and preserve draft on cancel
+        composeRule.runOnIdle {
+            initialTaskId.value = "w-other"
+            createTask.value = false
+            requestId.longValue++
+        }
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag("widget_discard_changes_dialog").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("cancel_widget_discard").performClick()
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag("widget_discard_changes_dialog").fetchSemanticsNodes().isEmpty()
+        }
+        composeRule.onNodeWithText("Unsaved Draft").assertIsDisplayed()
+
+        // Confirm discarding opens the tapped widget task
+        composeRule.runOnIdle {
+            initialTaskId.value = "w-other"
+            createTask.value = false
+            requestId.longValue++
+        }
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag("widget_discard_changes_dialog").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("confirm_widget_discard").performClick()
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithText("Other Task").fetchSemanticsNodes().isNotEmpty()
+        }
+
+        // Now modify the existing task and tap widget + -> must prompt and open a blank editor on confirm
+        composeRule.onNodeWithTag(WearDoTestTags.INPUT_SUMMARY).performTextReplacement("Other Task (Dirty)")
+        composeRule.runOnIdle {
+            initialTaskId.value = null
+            createTask.value = true
+            requestId.longValue++
+        }
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag("widget_discard_changes_dialog").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("cancel_widget_discard").performClick()
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag("widget_discard_changes_dialog").fetchSemanticsNodes().isEmpty()
+        }
+        composeRule.onNodeWithText("Other Task (Dirty)").assertIsDisplayed()
+
+        composeRule.runOnIdle {
+            initialTaskId.value = null
+            createTask.value = true
+            requestId.longValue++
+        }
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag("widget_discard_changes_dialog").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("confirm_widget_discard").performClick()
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithText("Other Task (Dirty)").fetchSemanticsNodes().isEmpty() &&
+                composeRule.onAllNodesWithTag(WearDoTestTags.INPUT_SUMMARY).fetchSemanticsNodes().isNotEmpty()
+        }
+    }
+
+    @Test
     fun t1_f8_01_launchesMainScreenWithExpressiveChromeAndThreeSeededTasks() {
         runBlocking {
             host.container.settingsRepository.updateAppSettings { it.copy(showCompletedTasks = true) }

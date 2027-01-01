@@ -4,11 +4,15 @@ import android.content.Intent
 import android.net.Uri
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionLayout
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FloatingActionButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -19,6 +23,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -150,8 +155,18 @@ fun WearDoCompanionApp(
             var lastConsumedCreateTask by rememberSaveable { mutableStateOf(false) }
             var lastConsumedRequestId by rememberSaveable { mutableLongStateOf(-1L) }
             var lastConsumedLaunchSequence by rememberSaveable { mutableStateOf(-1) }
+            val editorViewModels = remember { mutableMapOf<String, TaskEditorViewModel>() }
+            var pendingEditorLaunch by remember { mutableStateOf<Pair<Boolean, String?>?>(null) }
+            LaunchedEffect(loadedSyncConfig?.mode) {
+                if (loadedSyncConfig?.mode?.isCompanionBridgeOnly() == true) {
+                    pendingEditorLaunch = null
+                }
+            }
             LaunchedEffect(initialTaskId, createTask, initialTaskRequestId, launchSequence, loadedSyncConfig?.mode) {
                 val resolvedMode = loadedSyncConfig?.mode ?: return@LaunchedEffect
+                if (resolvedMode.isCompanionBridgeOnly()) {
+                    pendingEditorLaunch = null
+                }
                 val targetTaskId = initialTaskId?.takeIf { it.isNotBlank() }
                 if (targetTaskId == null && !createTask) {
                     return@LaunchedEffect
@@ -168,11 +183,64 @@ fun WearDoCompanionApp(
                 lastConsumedRequestId = initialTaskRequestId
                 lastConsumedLaunchSequence = launchSequence
                 if (!resolvedMode.isCompanionBridgeOnly()) {
-                    navController.navigate(WearDoRoutes.editorRoute(taskId = targetTaskId)) {
-                        launchSingleTop = true
+                    val currentEntry = navController.currentBackStackEntry
+                    val isEditorOpen = currentEntry?.destination?.route?.startsWith(WearDoRoutes.TASK_EDITOR) == true
+                    val currentTaskId = currentEntry?.arguments?.getString("taskId")?.takeIf { it.isNotBlank() }
+                    val currentParentUid = currentEntry?.arguments?.getString("parentUid")?.takeIf { it.isNotBlank() }
+                    val targetsOpenEditor = isEditorOpen && (
+                        (targetTaskId != null && currentTaskId == targetTaskId) ||
+                            (targetTaskId == null && createTask && currentTaskId == null && currentParentUid == null)
+                        )
+                    if (!targetsOpenEditor) {
+                        val activeEditor = currentEntry?.id?.let { editorViewModels[it] }
+                        if (isEditorOpen && activeEditor?.let { it.hasUnsavedChanges() || it.uiState.value.isSaving } == true) {
+                            pendingEditorLaunch = createTask to targetTaskId
+                        } else {
+                            navController.navigate(WearDoRoutes.editorRoute(taskId = targetTaskId)) {
+                                launchSingleTop = true
+                            }
+                        }
                     }
                 }
                 onInitialTaskConsumed()
+            }
+
+            pendingEditorLaunch?.let { pending ->
+                AlertDialog(
+                    onDismissRequest = { pendingEditorLaunch = null },
+                    title = { Text("Discard unsaved changes?") },
+                    text = {
+                        Text(
+                            if (pending.second == null) {
+                                "Opening a new task will discard your unsaved changes in the open editor."
+                            } else {
+                                "Opening this task will discard your unsaved changes in the open editor."
+                            },
+                        )
+                    },
+                    modifier = Modifier.testTag("widget_discard_changes_dialog"),
+                    confirmButton = {
+                        TextButton(
+                            onClick = {
+                                pendingEditorLaunch = null
+                                navController.navigate(WearDoRoutes.editorRoute(taskId = pending.second)) {
+                                    launchSingleTop = true
+                                }
+                            },
+                            modifier = Modifier.testTag("confirm_widget_discard"),
+                        ) {
+                            Text("Discard & open")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(
+                            onClick = { pendingEditorLaunch = null },
+                            modifier = Modifier.testTag("cancel_widget_discard"),
+                        ) {
+                            Text("Keep editing")
+                        }
+                    },
+                )
             }
 
             SharedTransitionLayout {
@@ -233,6 +301,14 @@ fun WearDoCompanionApp(
                         )
                         LaunchedEffect(taskId, parentUid) {
                             editorViewModel.load(taskId = taskId, initialParentUid = parentUid)
+                        }
+                        DisposableEffect(backStackEntry.id, editorViewModel) {
+                            editorViewModels[backStackEntry.id] = editorViewModel
+                            onDispose {
+                                if (editorViewModels[backStackEntry.id] === editorViewModel) {
+                                    editorViewModels.remove(backStackEntry.id)
+                                }
+                            }
                         }
                         val openedFromTaskList = remember(backStackEntry) {
                             navController.previousBackStackEntry?.destination?.route == WearDoRoutes.TASKS

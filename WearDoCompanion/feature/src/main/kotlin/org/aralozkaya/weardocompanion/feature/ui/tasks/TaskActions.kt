@@ -66,7 +66,15 @@ internal fun SwipeTask(
     onDelete: () -> Unit,
     content: @Composable () -> Unit,
 ) {
-    val state = rememberSwipeToDismissBoxState()
+    val positionalThreshold = SwipeToDismissBoxDefaults.positionalThreshold
+    // Use plain remember (not saveable) so a row disposed mid-reset under a filtered list
+    // starts settled if re-added when switching filters.
+    val state = remember {
+        SwipeToDismissBoxState(
+            initialValue = SwipeToDismissBoxValue.Settled,
+            positionalThreshold = positionalThreshold,
+        )
+    }
     val toggle by rememberUpdatedState(onToggle)
     val deleteTask by rememberUpdatedState(onDelete)
     // Key the action only to the settled position. A Room emission can replace
