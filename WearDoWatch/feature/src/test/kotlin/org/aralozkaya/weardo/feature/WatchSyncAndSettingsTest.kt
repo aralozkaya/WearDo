@@ -3411,6 +3411,12 @@ END:VCALENDAR</C:calendar-data>
             releaseMutex.complete(Unit)
             holderJob.cancel()
             hookJob.cancel()
+            testDispatcher.scheduler.advanceUntilIdle()
+            val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5)
+            while ((!holderJob.isCompleted || !hookJob.isCompleted) && System.nanoTime() < deadline) {
+                Thread.yield()
+                testDispatcher.scheduler.advanceUntilIdle()
+            }
         }
     }
 
