@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">WearDo</string>
+    <string name="tile_compact_summary_label">WearDo Summary</string>
+    <string name="tile_split_next_tasks_label">WearDo Next Tasks</string>
+    <string name="tile_full_page_task_list_label">WearDo Task List</string>
+    <string name="tile_simple_task_list_label">WearDo Simple List</string>
+    <string name="complication_open_tasks_label">Open Tasks</string>
+    <string name="complication_next_due_label">Next Due Task</string>
+    <string name="complication_progress_label">Task Progress</string>
+    <string name="complication_high_priority_label">High Priority Tasks</string>
+</resources>
