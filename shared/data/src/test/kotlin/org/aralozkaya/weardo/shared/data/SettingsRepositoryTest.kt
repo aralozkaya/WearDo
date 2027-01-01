@@ -48,6 +48,7 @@ import org.aralozkaya.weardo.shared.model.SyncConfig
 import org.aralozkaya.weardo.shared.model.SyncMode
 import org.aralozkaya.weardo.shared.model.TaskSortOrder
 import org.aralozkaya.weardo.shared.model.ThemeMode
+import org.aralozkaya.weardo.shared.model.WidgetTaskFilter
 import org.aralozkaya.weardo.shared.model.TileLayoutOption
 import org.junit.After
 import org.junit.Before
@@ -101,6 +102,35 @@ class SettingsRepositoryTest {
     }
 
     @Test
+    fun taskListPreferencesSurviveReopeningDataStore() = runBlocking {
+        val file = File(tempFolder.newFolder(), "list.preferences_pb")
+        suspend fun withReopenedStore(block: suspend (DataStoreSettingsRepository) -> Unit) {
+            val job = SupervisorJob()
+            try {
+                val store = PreferenceDataStoreFactory.create(scope = CoroutineScope(job + Dispatchers.IO)) { file }
+                block(DataStoreSettingsRepository(store, credentialStore, database.directoryDao(), Dispatchers.IO))
+            } finally {
+                job.cancelAndJoin()
+            }
+        }
+        withReopenedStore { repo ->
+            repo.updateAppSettings {
+                it.copy(listFilter = WidgetTaskFilter.DUE_TODAY, listCategory = "Work", sortOrder = TaskSortOrder.SUMMARY)
+            }
+        }
+        withReopenedStore { repo ->
+            val saved = repo.getAppSettings()
+            assertThat(saved.listFilter).isEqualTo(WidgetTaskFilter.DUE_TODAY)
+            assertThat(saved.listCategory).isEqualTo("Work")
+            assertThat(saved.sortOrder).isEqualTo(TaskSortOrder.SUMMARY)
+            repo.updateAppSettings { it.copy(listCategory = null) }
+        }
+        withReopenedStore { repo ->
+            assertThat(repo.getAppSettings().listCategory).isNull()
+        }
+    }
+
+    @Test
     fun syncConfig_andAppSettings_andDirectories_roundTrip() = runTest(testDispatcher) {
         repository.updateSyncConfig {
             it.copy(
@@ -128,6 +158,8 @@ class SettingsRepositoryTest {
                 useDynamicColor = false,
                 showCompletedTasks = false,
                 sortOrder = TaskSortOrder.PRIORITY,
+                listFilter = WidgetTaskFilter.HIGH_PRIORITY,
+                listCategory = "Work",
                 defaultPriority = 3,
                 defaultReminderMinutes = 30,
                 compactWatchCards = true,
@@ -140,6 +172,8 @@ class SettingsRepositoryTest {
         val appSettings = repository.observeAppSettings().first()
         assertThat(appSettings.themeMode).isEqualTo(ThemeMode.DARK)
         assertThat(appSettings.sortOrder).isEqualTo(TaskSortOrder.PRIORITY)
+        assertThat(appSettings.listFilter).isEqualTo(WidgetTaskFilter.HIGH_PRIORITY)
+        assertThat(appSettings.listCategory).isEqualTo("Work")
         assertThat(appSettings.defaultTileLayout).isEqualTo(TileLayoutOption.FULL_PAGE_TASK_LIST)
         assertThat(appSettings.defaultComplicationOption).isEqualTo(ComplicationOption.COMPLETION_PROGRESS)
 

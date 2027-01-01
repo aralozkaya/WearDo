@@ -1,0 +1,209 @@
+name: Release APK Packaging
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build and attach APKs to (e.g. v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  package-and-upload:
+    name: Package & Attach Release + Debug APKs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve release tag
+        id: meta
+        env:
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          RELEASE_TAG="${EVENT_TAG:-$INPUT_TAG}"
+          if [[ -z "$RELEASE_TAG" ]]; then
+            echo "::error::Could not determine release tag."
+            exit 1
+          fi
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: ${RELEASE_TAG}"
+
+      - name: Validate signing secrets
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+          DEBUG_KEYSTORE_PASSWORD: ${{ secrets.DEBUG_KEYSTORE_PASSWORD }}
+          DEBUG_KEY_ALIAS: ${{ secrets.DEBUG_KEY_ALIAS }}
+          DEBUG_KEY_PASSWORD: ${{ secrets.DEBUG_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=()
+          for var in \
+            RELEASE_KEYSTORE_BASE64 \
+            RELEASE_KEYSTORE_PASSWORD \
+            RELEASE_KEY_ALIAS \
+            RELEASE_KEY_PASSWORD \
+            DEBUG_KEYSTORE_BASE64 \
+            DEBUG_KEYSTORE_PASSWORD \
+            DEBUG_KEY_ALIAS \
+            DEBUG_KEY_PASSWORD; do
+            if [[ -z "${!var:-}" ]]; then
+              missing+=("$var")
+            fi
+          done
+          if (( ${#missing[@]} > 0 )); then
+            echo "::error::Missing required signing secret(s): ${missing[*]}"
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.meta.outputs.release_tag }}
+
+      - name: Setup Android & Gradle
+        uses: ./.github/actions/setup-android-gradle
+
+      - name: Compute normalized version from release tag
+        id: version
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$(./gradlew printVersion --quiet --no-daemon)"
+          VERSION_NAME="$(echo "$OUT" | awk -F= '/^versionName=/ { print $2; exit }')"
+          VERSION_CODE="$(echo "$OUT" | awk -F= '/^versionCode=/ { print $2; exit }')"
+          if [[ -z "$VERSION_NAME" || -z "$VERSION_CODE" ]]; then
+            echo "::error::Failed to parse version metadata from Gradle printVersion: $OUT"
+            exit 1
+          fi
+          if [[ "$VERSION_NAME" == *-dev ]]; then
+            echo "::error::Release build unexpectedly produced a -dev versionName: $VERSION_NAME"
+            exit 1
+          fi
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "Normalized version: versionName=${VERSION_NAME} versionCode=${VERSION_CODE}"
+
+      - name: Decode release and debug keystores
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$RUNNER_TEMP/release.keystore"
+          chmod 600 "$RUNNER_TEMP/release.keystore"
+          printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$RUNNER_TEMP/debug.keystore"
+          chmod 600 "$RUNNER_TEMP/debug.keystore"
+
+      - name: Build signed release and debug APKs
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          RELEASE_STORE_FILE: ${{ runner.temp }}/release.keystore
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          DEBUG_STORE_FILE: ${{ runner.temp }}/debug.keystore
+          DEBUG_STORE_PASSWORD: ${{ secrets.DEBUG_KEYSTORE_PASSWORD }}
+          DEBUG_KEY_ALIAS: ${{ secrets.DEBUG_KEY_ALIAS }}
+          DEBUG_KEY_PASSWORD: ${{ secrets.DEBUG_KEY_PASSWORD }}
+        run: >
+          ./gradlew
+          :mobile:assembleRelease
+          :mobile:assembleDebug
+          :wear:assembleRelease
+          :wear:assembleDebug
+          --no-daemon --stacktrace
+
+      - name: Verify APK signatures, versions, and consistency
+        env:
+          EXPECTED_VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          EXPECTED_VERSION_CODE: ${{ steps.version.outputs.version_code }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          AAPT2="$ANDROID_HOME/build-tools/36.0.0/aapt2"
+          MOBILE_RELEASE="WearDoCompanion/app/build/outputs/apk/release/mobile-release.apk"
+          MOBILE_DEBUG="WearDoCompanion/app/build/outputs/apk/debug/mobile-debug.apk"
+          WEAR_RELEASE="WearDoWatch/app/build/outputs/apk/release/wear-release.apk"
+          WEAR_DEBUG="WearDoWatch/app/build/outputs/apk/debug/wear-debug.apk"
+
+          for apk in "$MOBILE_RELEASE" "$MOBILE_DEBUG" "$WEAR_RELEASE" "$WEAR_DEBUG"; do
+            if [[ ! -f "$apk" ]]; then
+              echo "::error::Expected APK missing: $apk"
+              exit 1
+            fi
+            BADGING="$("$AAPT2" dump badging "$apk" | head -n 1)"
+            echo "$apk -> $BADGING"
+            if [[ "$BADGING" != *"versionCode='${EXPECTED_VERSION_CODE}'"* || "$BADGING" != *"versionName='${EXPECTED_VERSION_NAME}'"* ]]; then
+              echo "::error::APK version mismatch in $apk (expected versionName='${EXPECTED_VERSION_NAME}' versionCode='${EXPECTED_VERSION_CODE}')"
+              exit 1
+            fi
+          done
+
+          extract_sha256() {
+            "$APKSIGNER" verify --print-certs "$1" | awk '/certificate SHA-256 digest:/ { print $NF; exit }'
+          }
+
+          MR_CERT="$(extract_sha256 "$MOBILE_RELEASE")"
+          WR_CERT="$(extract_sha256 "$WEAR_RELEASE")"
+          MD_CERT="$(extract_sha256 "$MOBILE_DEBUG")"
+          WD_CERT="$(extract_sha256 "$WEAR_DEBUG")"
+
+          echo "mobile-release SHA-256: $MR_CERT"
+          echo "wear-release   SHA-256: $WR_CERT"
+          echo "mobile-debug   SHA-256: $MD_CERT"
+          echo "wear-debug     SHA-256: $WD_CERT"
+
+          if [[ -z "$MR_CERT" || "$MR_CERT" != "$WR_CERT" ]]; then
+            echo "::error::Release APKs do not share the same signing certificate."
+            exit 1
+          fi
+          if [[ -z "$MD_CERT" || "$MD_CERT" != "$WD_CERT" ]]; then
+            echo "::error::Debug APKs do not share the same signing certificate."
+            exit 1
+          fi
+          if [[ "$MR_CERT" == "$MD_CERT" ]]; then
+            echo "::error::Release and debug APKs must use different signing keystores."
+            exit 1
+          fi
+
+      - name: Stage release assets and checksums
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf release-assets
+          mkdir -p release-assets
+          cp WearDoCompanion/app/build/outputs/apk/release/mobile-release.apk "release-assets/WearDoCompanion-${VERSION_NAME}-release.apk"
+          cp WearDoCompanion/app/build/outputs/apk/debug/mobile-debug.apk "release-assets/WearDoCompanion-${VERSION_NAME}-debug.apk"
+          cp WearDoWatch/app/build/outputs/apk/release/wear-release.apk "release-assets/WearDoWatch-${VERSION_NAME}-release.apk"
+          cp WearDoWatch/app/build/outputs/apk/debug/wear-debug.apk "release-assets/WearDoWatch-${VERSION_NAME}-debug.apk"
+          (cd release-assets && sha256sum *.apk > SHA256SUMS.txt)
+          ls -lh release-assets
+
+      - name: Upload APKs to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+        shell: bash
+        run: gh release upload "$RELEASE_TAG" release-assets/* --clobber
+
+      - name: Clean up keystores
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/release.keystore" "$RUNNER_TEMP/debug.keystore"
