@@ -1,0 +1,3 @@
+<resources>
+    <style name="Theme.WearDoCompanion" parent="android:Theme.Material.NoActionBar" />
+</resources>

@@ -146,3 +146,14 @@ data class DeferredCollectionMigrationEntity(
     val oldCollectionId: String,
     val newCollectionId: String,
 )
+
+@Entity(
+    tableName = "processed_relay_mutations",
+    indices = [Index(value = ["mutationKey"], unique = true)],
+)
+data class ProcessedRelayMutationEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val mutationKey: String,
+    val receiptJson: String,
+    val recordedAtEpochMs: Long,
+)

@@ -2,6 +2,7 @@ package org.aralozkaya.weardo.shared.data
 
 import android.content.Context
 import androidx.room.Room
+import androidx.room.withTransaction
 import androidx.test.core.app.ApplicationProvider
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.CompletableDeferred
@@ -17,7 +18,10 @@ import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import org.aralozkaya.weardo.shared.data.db.MutationOperation
+import org.aralozkaya.weardo.shared.data.db.ProcessedRelayMutationEntity
 import org.aralozkaya.weardo.shared.data.db.WearDoDatabase
+import org.aralozkaya.weardo.shared.data.repository.ConditionalDeleteResult
+import org.aralozkaya.weardo.shared.data.repository.ConditionalUpdateResult
 import org.aralozkaya.weardo.shared.data.repository.RoomTaskRepository
 import org.aralozkaya.weardo.shared.model.ReminderAction
 import org.aralozkaya.weardo.shared.model.ReminderRelation
@@ -61,6 +65,243 @@ class WearDoDatabaseAndRepositoryTest {
     fun tearDown() {
         database.close()
     }
+
+    @Test
+    fun relayUpsert_receiptBuilderFailureRollsBackTaskAndOutbox() = runTest(testDispatcher) {
+        val task = relayTask()
+        val failure = IllegalStateException("Receipt could not be built")
+
+        val thrown = runCatching {
+            repository.upsertLocalTaskWithRelayReceipt(task, "create-1") { throw failure }
+        }.exceptionOrNull()
+
+        assertThat(thrown).isInstanceOf(IllegalStateException::class.java)
+        assertThat(thrown?.message).isEqualTo("Receipt could not be built")
+        assertThat(repository.getTask(task.id)).isNull()
+        assertThat(repository.getPendingOperations()).isEmpty()
+        assertThat(repository.getProcessedRelayReceiptJson("create-1")).isNull()
+    }
+
+    @Test
+    fun relayDelete_receiptBuilderFailureRestoresTaskAndExistingOutboxEntry() = runTest(testDispatcher) {
+        val task = repository.upsertLocalTask(relayTask())
+        val originalOutbox = repository.getPendingOperations().single()
+        val failure = IllegalStateException("Receipt could not be built")
+
+        val thrown = runCatching {
+            repository.deleteLocalTaskIfEtagMatchesWithRelayReceipt(task.id, null, "delete-1") { throw failure }
+        }.exceptionOrNull()
+
+        assertThat(thrown).isInstanceOf(IllegalStateException::class.java)
+        assertThat(thrown?.message).isEqualTo("Receipt could not be built")
+        assertThat(repository.getTask(task.id)).isEqualTo(task)
+        assertThat(repository.getPendingOperations()).containsExactly(originalOutbox)
+        assertThat(repository.getProcessedRelayReceiptJson("delete-1")).isNull()
+    }
+
+    @Test
+    fun relayDelete_mismatchDoesNotReserveKey_andSuccessfulReplayKeepsTombstoneUnchanged() =
+        runTest(testDispatcher) {
+            val remoteTask = relayTask().copy(etag = "\"current\"")
+            repository.applyRemoteSyncResult(remoteTask.collectionId, listOf(remoteTask))
+            val key = "delete-1"
+
+            val rejected = repository.deleteLocalTaskIfEtagMatchesWithRelayReceipt(remoteTask.id, "stale", key) {
+                error("A rejected delete must not build a success receipt")
+            }
+
+            assertThat(rejected).isEqualTo(ConditionalDeleteResult.ETAG_MISMATCH to null)
+            assertThat(repository.getProcessedRelayReceiptJson(key)).isNull()
+            assertThat(repository.getTask(remoteTask.id)?.syncState).isEqualTo(SyncState.SYNCED)
+            assertThat(repository.getPendingOperations()).isEmpty()
+
+            val accepted = repository.deleteLocalTaskIfEtagMatchesWithRelayReceipt(remoteTask.id, "current", key) {
+                assertThat(it?.id).isEqualTo(remoteTask.id)
+                """{"deleted":true}"""
+            }
+            assertThat(accepted.first).isEqualTo(ConditionalDeleteResult.DELETED)
+            assertThat(repository.getProcessedRelayReceiptJson(key)).isEqualTo(accepted.second)
+            assertThat(repository.getTask(remoteTask.id)?.syncState).isEqualTo(SyncState.PENDING_DELETE)
+            val tombstone = repository.getPendingOperations().single()
+            assertThat(tombstone.operation).isEqualTo(MutationOperation.DELETE)
+            assertThat(tombstone.expectedEtag).isEqualTo(remoteTask.etag)
+
+            now = now.plusSeconds(60)
+            val replay = repository.deleteLocalTaskIfEtagMatchesWithRelayReceipt(remoteTask.id, "current", key) {
+                error("A replay must return the stored receipt")
+            }
+            assertThat(replay).isEqualTo(accepted)
+            assertThat(repository.getPendingOperations()).containsExactly(tombstone)
+        }
+
+    @Test
+    fun relayDelete_missingTaskReplayDoesNotDeleteTaskCreatedInTheMeantime() = runTest(testDispatcher) {
+        val task = relayTask()
+        val key = "delete-before-create"
+        val missing = repository.deleteLocalTaskIfEtagMatchesWithRelayReceipt(task.id, null, key) {
+            assertThat(it).isNull()
+            """{"alreadyAbsent":true}"""
+        }
+        assertThat(missing.first).isEqualTo(ConditionalDeleteResult.NOT_FOUND)
+        assertThat(repository.getProcessedRelayReceiptJson(key)).isEqualTo(missing.second)
+        assertThat(repository.getPendingOperations()).isEmpty()
+
+        val created = repository.upsertLocalTask(task)
+        val createMutation = repository.getPendingOperations().single()
+        val replay = repository.deleteLocalTaskIfEtagMatchesWithRelayReceipt(task.id, null, key) {
+            error("A replay must return the stored receipt")
+        }
+
+        assertThat(replay.second).isEqualTo(missing.second)
+        assertThat(repository.getTask(task.id)).isEqualTo(created)
+        assertThat(repository.getPendingOperations()).containsExactly(createMutation)
+    }
+
+    @Test
+    fun relayReceiptCache_evictsOldestReceiptWhenCapacityIsExceeded() = runTest(testDispatcher) {
+        val capacity = 500
+        val receiptJson = """{"deleted":true}"""
+        val oldest = now.minusSeconds(capacity.toLong())
+        database.withTransaction {
+            repeat(capacity) { index ->
+                database.processedRelayMutationDao().upsert(
+                    ProcessedRelayMutationEntity(
+                        mutationKey = "key-$index",
+                        receiptJson = receiptJson,
+                        recordedAtEpochMs = oldest.plusSeconds(index.toLong()).toEpochMilli(),
+                    ),
+                )
+            }
+        }
+        assertThat(repository.getProcessedRelayReceiptJson("key-0")).isEqualTo(receiptJson)
+
+        repository.recordProcessedRelayReceiptJson("newest", receiptJson)
+
+        assertThat(repository.getProcessedRelayReceiptJson("key-0")).isNull()
+        assertThat(repository.getProcessedRelayReceiptJson("key-1")).isEqualTo(receiptJson)
+        assertThat(repository.getProcessedRelayReceiptJson("newest")).isEqualTo(receiptJson)
+    }
+
+    @Test
+    fun relayReceiptCache_backwardClockJumpDoesNotEvictNewestReceipt() = runTest(testDispatcher) {
+        val capacity = 500
+        val receiptJson = """{"deleted":true}"""
+        val base = now.plusSeconds(1000L)
+        database.withTransaction {
+            repeat(capacity) { index ->
+                database.processedRelayMutationDao().upsert(
+                    ProcessedRelayMutationEntity(
+                        mutationKey = "key-$index",
+                        receiptJson = receiptJson,
+                        recordedAtEpochMs = base.plusSeconds(index.toLong()).toEpochMilli(),
+                    ),
+                )
+            }
+        }
+        now = now.minusSeconds(500L)
+
+        repository.recordProcessedRelayReceiptJson("newest-backward", receiptJson)
+
+        assertThat(repository.getProcessedRelayReceiptJson("key-0")).isNull()
+        assertThat(repository.getProcessedRelayReceiptJson("key-1")).isEqualTo(receiptJson)
+        assertThat(repository.getProcessedRelayReceiptJson("newest-backward")).isEqualTo(receiptJson)
+    }
+
+    @Test
+    fun conditionalUpdate_acceptsBaselineWithSubMillisecondDueAndCoalescesPendingCreate() = runTest(testDispatcher) {
+        val preciseDue = Instant.parse("2026-12-04T10:00:00.123456789Z")
+        val persistedDue = Instant.parse("2026-12-04T10:00:00.123Z")
+        val baseline = repository.upsertLocalTask(relayTask().copy(due = preciseDue))
+        assertThat(repository.getTask(baseline.id)?.due).isEqualTo(persistedDue)
+
+        val result = repository.updateLocalTaskIfUnchanged(baseline, baseline.copy(summary = "Edited on phone"))
+
+        assertThat(result).isInstanceOf(ConditionalUpdateResult.Updated::class.java)
+        assertThat(repository.getTask(baseline.id)?.summary).isEqualTo("Edited on phone")
+        assertThat(repository.getTask(baseline.id)?.due).isEqualTo(persistedDue)
+        val pending = repository.getPendingOperations().single()
+        assertThat(pending.operation).isEqualTo(MutationOperation.CREATE)
+        assertThat(pending.payload?.summary).isEqualTo("Edited on phone")
+    }
+
+    @Test
+    fun conditionalUpdateAndCompleteIfOpen_doNotResurrectPendingDelete() = runTest(testDispatcher) {
+        val remoteTask = relayTask().copy(etag = "\"current\"")
+        repository.applyRemoteSyncResult(remoteTask.collectionId, listOf(remoteTask))
+        val baseline = checkNotNull(repository.getTask(remoteTask.id))
+        repository.deleteLocalTask(remoteTask.id)
+        val tombstone = repository.getPendingOperations().single()
+        assertThat(tombstone.operation).isEqualTo(MutationOperation.DELETE)
+
+        val update = repository.updateLocalTaskIfUnchanged(baseline, baseline.copy(summary = "Stale editor"))
+        assertThat(update).isEqualTo(ConditionalUpdateResult.StaleOrDeleted)
+        assertThat(repository.completeIfOpen(remoteTask.id)).isNull()
+        assertThat(repository.getTask(remoteTask.id)?.syncState).isEqualTo(SyncState.PENDING_DELETE)
+        assertThat(repository.getPendingOperations()).containsExactly(tombstone)
+    }
+
+    @Test
+    fun conditionalUpdate_rejectsConcurrentReminderEditWithoutChangingOutbox() = runTest(testDispatcher) {
+        val reminder = TaskReminder(
+            id = "reminder-1",
+            offsetMinutes = -15,
+            relation = ReminderRelation.END,
+            action = ReminderAction.DISPLAY,
+        )
+        val task = relayTask().copy(
+            due = Instant.parse("2026-12-04T10:00:00Z"),
+            reminders = listOf(reminder),
+        )
+        repository.upsertLocalTask(task)
+        val baseline = checkNotNull(repository.getTask(task.id))
+        val changedReminder = baseline.reminders.single().copy(offsetMinutes = -30)
+        repository.upsertLocalTask(baseline.copy(reminders = listOf(changedReminder)))
+        val newerMutation = repository.getPendingOperations().single()
+
+        val result = repository.updateLocalTaskIfUnchanged(baseline, baseline.copy(summary = "Stale edit"))
+
+        assertThat(result).isEqualTo(ConditionalUpdateResult.StaleOrDeleted)
+        val current = checkNotNull(repository.getTask(task.id))
+        assertThat(current.summary).isEqualTo(baseline.summary)
+        assertThat(current.reminders).containsExactly(changedReminder)
+        assertThat(repository.getPendingOperations()).containsExactly(newerMutation)
+    }
+
+    @Test
+    fun conditionalUpdate_afterSyncMetadataRefresh_usesLatestEtagAndRemoteHref() = runTest(testDispatcher) {
+        val task = relayTask().copy(
+            etag = "\"v1\"",
+            remoteHref = "https://cal.example.com/tasks/original.ics",
+        )
+        repository.applyRemoteSyncResult(task.collectionId, listOf(task))
+        val baseline = checkNotNull(repository.getTask(task.id))
+        val refreshed = task.copy(
+            etag = "\"v2\"",
+            remoteHref = "https://cal.example.com/tasks/renamed.ics",
+        )
+        repository.applyRemoteSyncResult(task.collectionId, listOf(refreshed))
+        assertThat(repository.getTask(task.id)?.etag).isEqualTo(refreshed.etag)
+        assertThat(repository.getTask(task.id)?.remoteHref).isEqualTo(refreshed.remoteHref)
+
+        val result = repository.updateLocalTaskIfUnchanged(baseline, baseline.copy(summary = "Edited on phone"))
+
+        assertThat(result).isInstanceOf(ConditionalUpdateResult.Updated::class.java)
+        val current = checkNotNull(repository.getTask(task.id))
+        assertThat(current.summary).isEqualTo("Edited on phone")
+        assertThat(current.etag).isEqualTo(refreshed.etag)
+        assertThat(current.remoteHref).isEqualTo(refreshed.remoteHref)
+        val pending = repository.getPendingOperations().single()
+        assertThat(pending.operation).isEqualTo(MutationOperation.UPDATE)
+        assertThat(pending.expectedEtag).isEqualTo(refreshed.etag)
+        assertThat(pending.remoteHref).isEqualTo(refreshed.remoteHref)
+    }
+
+    private fun relayTask() = TodoTask(
+        id = "relay-task",
+        uid = "relay-uid",
+        collectionId = "https://cal.example.com/tasks/",
+        summary = "Pack for the trip",
+    )
 
     @Test
     fun offlineCrud_andCascadeReminders_andOutboxCoalescing() = runTest(testDispatcher) {
