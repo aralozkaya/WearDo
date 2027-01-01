@@ -236,6 +236,9 @@ class T3WearPairwiseTest {
         // Add "Pack Bag" offline via Watch UI
         scrollToRevealAddButton()
         composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_ADD_EDGE_BUTTON).performClick()
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_EDITOR_SUMMARY_INPUT).fetchSemanticsNodes().isNotEmpty()
+        }
         composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_EDITOR_SUMMARY_INPUT).performTextInput("Pack Bag")
         scrollToRevealSaveButton()
         composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_EDITOR_SAVE_BUTTON).performClick()
@@ -277,6 +280,9 @@ class T3WearPairwiseTest {
 
         scrollToRevealAddButton()
         composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_ADD_EDGE_BUTTON).performClick()
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_EDITOR_SUMMARY_INPUT).fetchSemanticsNodes().isNotEmpty()
+        }
         composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_EDITOR_SUMMARY_INPUT).performTextInput("Water Plants")
         scrollToRevealSaveButton()
         composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_EDITOR_SAVE_BUTTON).performClick()
@@ -436,7 +442,7 @@ class T3WearPairwiseTest {
         scrollToRevealAddButton()
         composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_ADD_EDGE_BUTTON).performClick()
         composeRule.waitUntil(5_000) {
-            composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_TASK_EDITOR_SCREEN).fetchSemanticsNodes().isNotEmpty()
+            composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_EDITOR_SUMMARY_INPUT).fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_EDITOR_SUMMARY_INPUT).performTextInput("Urgent Watch UI")
         composeRule.onNode(hasScrollToNodeAction())

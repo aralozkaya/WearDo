@@ -224,6 +224,9 @@ class T4_03WatchInstallAndDavx5RelayTest {
         }
         composeRule.waitForIdle()
         composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_ADD_EDGE_BUTTON).performClick()
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_EDITOR_SUMMARY_INPUT).fetchSemanticsNodes().isNotEmpty()
+        }
         composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_EDITOR_SUMMARY_INPUT).performTextInput("Buy Bread")
         composeRule.onNode(hasScrollToNodeAction())
             .performScrollToNode(hasTestTag(WearDoWatchTestTags.WATCH_EDITOR_REMINDERS_BUTTON))

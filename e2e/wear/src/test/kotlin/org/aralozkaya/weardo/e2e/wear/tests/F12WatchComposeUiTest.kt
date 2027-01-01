@@ -126,7 +126,7 @@ class F12WatchComposeUiTest {
         scrollToRevealAddButton()
         composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_ADD_EDGE_BUTTON).performClick()
         composeRule.waitUntil(5_000) {
-            composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_TASK_EDITOR_SCREEN).fetchSemanticsNodes().isNotEmpty()
+            composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_EDITOR_SUMMARY_INPUT).fetchSemanticsNodes().isNotEmpty()
         }
 
         composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_EDITOR_SUMMARY_INPUT).performTextInput("Walk Dog")
@@ -490,7 +490,7 @@ class F12WatchComposeUiTest {
         scrollToRevealAddButton()
         composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_ADD_EDGE_BUTTON).performClick()
         composeRule.waitUntil(5_000) {
-            composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_TASK_EDITOR_SCREEN).fetchSemanticsNodes().isNotEmpty()
+            composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_EDITOR_SUMMARY_INPUT).fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_EDITOR_SUMMARY_INPUT).performTextInput("   ")
         scrollToRevealSaveButton()
@@ -607,7 +607,7 @@ class F12WatchComposeUiTest {
             .performScrollToNode(hasTestTag(WearDoWatchTestTags.WATCH_DETAIL_EDIT_BUTTON))
         composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_DETAIL_EDIT_BUTTON).performClick()
         composeRule.waitUntil(5_000) {
-            composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_TASK_EDITOR_SCREEN).fetchSemanticsNodes().isNotEmpty()
+            composeRule.onAllNodesWithTag(WearDoWatchTestTags.WATCH_EDITOR_SUMMARY_INPUT).fetchSemanticsNodes().isNotEmpty()
         }
         server.enqueueStatus(code = 400, body = "ro", methodFilter = "PUT")
         composeRule.onNodeWithTag(WearDoWatchTestTags.WATCH_EDITOR_SUMMARY_INPUT).performTextInput(" (Edited)")
