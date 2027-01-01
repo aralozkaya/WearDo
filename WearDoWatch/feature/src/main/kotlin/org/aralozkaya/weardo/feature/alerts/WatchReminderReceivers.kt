@@ -273,37 +273,6 @@ class WatchReminderActionReceiver : BroadcastReceiver() {
                         }
                     }
                     ACTION_SNOOZE_TASK -> {
-                        val originalReminderId = intent.getStringExtra(WatchReminderAlarmReceiver.EXTRA_REMINDER_ID).orEmpty()
-                        val explicitIsSnooze = if (intent.hasExtra(WatchReminderAlarmReceiver.EXTRA_IS_SNOOZE)) {
-                            intent.getBooleanExtra(WatchReminderAlarmReceiver.EXTRA_IS_SNOOZE, false)
-                        } else {
-                            null
-                        }
-                        val isSnooze = explicitIsSnooze
-                            ?: ReminderTriggerCalculator.isSnoozeReminderIdForTask(taskId, originalReminderId)
-                        if (originalReminderId.isNotEmpty()) {
-                            container.reminderScheduler.markReminderDelivered(
-                                taskId = taskId,
-                                reminderId = originalReminderId,
-                                cancelWork = true,
-                                isSnooze = isSnooze,
-                            )
-                            runCatching {
-                                WorkManager.getInstance(context).cancelUniqueWork(
-                                    WatchReminderScheduler.uniqueWorkName(
-                                        taskId,
-                                        originalReminderId,
-                                        isSnooze = isSnooze,
-                                    ),
-                                )
-                            }
-                            WatchReminderScheduler.cancelAlarmPendingIntent(
-                                context,
-                                taskId,
-                                originalReminderId,
-                                isSnooze = isSnooze,
-                            )
-                        }
                         val task = container.taskRepository.getTask(taskId)
                         if (task != null && ReminderTriggerCalculator.isTaskEligibleForReminders(task)) {
                             container.reminderScheduler.scheduleSnooze(

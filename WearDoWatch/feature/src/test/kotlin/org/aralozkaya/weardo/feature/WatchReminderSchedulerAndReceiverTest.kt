@@ -665,4 +665,56 @@ class WatchReminderSchedulerAndReceiverTest {
             WearDoWatchRuntime.containerProvider = { container }
         }
     }
+
+    @Test
+    fun snoozeAction_onOldNotification_leavesMovedReplacementReminderScheduled(): Unit = runBlocking {
+        shadowOf(context).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(true)
+        val alarmManager = context.getSystemService(AlarmManager::class.java)!!
+        val shadowAlarm = shadowOf(alarmManager)
+
+        val taskT1 = TodoTask(
+            id = "snooze-moved-1",
+            uid = "uid-snooze-moved-1",
+            collectionId = "local",
+            summary = "Move After Notification",
+            due = fixedNow.plusSeconds(3600),
+            reminders = listOf(TaskReminder(id = "r-1", offsetMinutes = -15, relation = ReminderRelation.END)),
+            updatedAt = fixedNow,
+        )
+        val triggerT1Ms = fixedNow.plusSeconds(2700).toEpochMilli()
+        val taskT2 = taskT1.copy(due = fixedNow.plusSeconds(7200))
+        val triggerT2Ms = fixedNow.plusSeconds(6300).toEpochMilli()
+        val expectedSnoozeMs = fixedNow.plusSeconds(15 * 60L).toEpochMilli()
+
+        container.taskRepository.upsertLocalTask(taskT1)
+        container.reminderScheduler.scheduleTaskReminders(taskT1)
+        assertThat(shadowAlarm.scheduledAlarms.map { it.triggerAtMs }).containsExactly(triggerT1Ms)
+
+        // Deliver T1 so its notification is posted and T1 is claimed.
+        val alarmIntent = Intent(context, WatchReminderAlarmReceiver::class.java).apply {
+            putExtra(WatchReminderAlarmReceiver.EXTRA_TASK_ID, taskT1.id)
+            putExtra(WatchReminderAlarmReceiver.EXTRA_REMINDER_ID, "r-1")
+            putExtra(WatchReminderAlarmReceiver.EXTRA_TRIGGER_EPOCH_MS, triggerT1Ms)
+            putExtra(WatchReminderAlarmReceiver.EXTRA_IS_SNOOZE, false)
+        }
+        WatchReminderAlarmReceiver().onReceive(context, alarmIntent)
+        container.awaitIdleReceivers()
+
+        val nm = context.getSystemService(NotificationManager::class.java)
+        val posted = shadowOf(nm).allNotifications.single()
+        val snoozeIntent = shadowOf(posted.actions[1].actionIntent).savedIntent
+
+        // Move task due time forward while reusing reminder ID "r-1", scheduling replacement trigger T2.
+        container.taskRepository.upsertLocalTask(taskT2)
+        container.reminderScheduler.scheduleTaskReminders(taskT2)
+        assertThat(shadowAlarm.scheduledAlarms.map { it.triggerAtMs }).containsExactly(triggerT2Ms)
+
+        // Snoozing the old notification must schedule snooze without cancelling T2.
+        WatchReminderActionReceiver().onReceive(context, snoozeIntent)
+        container.awaitIdleReceivers()
+
+        assertThat(shadowAlarm.scheduledAlarms.map { it.triggerAtMs })
+            .containsExactly(triggerT2Ms, expectedSnoozeMs)
+    }
 }

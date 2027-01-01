@@ -3320,17 +3320,17 @@ END:VCALENDAR</C:calendar-data>
     }
 
     @Test
+    @OptIn(ExperimentalCoroutinesApi::class)
     fun postSyncHook_readsLatestTasksUnderSchedulerLock_soConcurrentReopenKeepsReminder(): Unit = runBlocking {
         org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(true)
-        container.settingsRepository.updateSyncConfig {
-            SyncConfig(mode = SyncMode.DIRECT_CALDAV, serverUrl = "https://cal.example.com/dav")
-        }
+        val directConfig = SyncConfig(mode = SyncMode.DIRECT_CALDAV, serverUrl = "https://cal.example.com/dav")
         val fixedNow = Instant.parse("2026-12-03T10:00:00Z")
         val alarmManager = context.getSystemService(AlarmManager::class.java)!!
         val shadowAlarm = org.robolectric.Shadows.shadowOf(alarmManager)
+        val testDispatcher = StandardTestDispatcher()
         val realScheduler = org.aralozkaya.weardo.feature.alerts.WatchReminderScheduler(
             context = context,
-            ioDispatcher = Dispatchers.IO,
+            ioDispatcher = testDispatcher,
             nowProvider = { fixedNow },
         )
         val taskB = container.taskRepository.upsertLocalTask(
@@ -3355,56 +3355,157 @@ END:VCALENDAR</C:calendar-data>
 
         val mutexHeld = CompletableDeferred<Unit>()
         val releaseMutex = CompletableDeferred<Unit>()
-        val hookEnteredScheduler = CompletableDeferred<Unit>()
         val observeCallCount = AtomicInteger(0)
 
+        val immediateSettingsRepo = object : SettingsRepository by container.settingsRepository {
+            override suspend fun getSyncConfig(): SyncConfig = directConfig
+        }
         val observingRepo = object : TaskRepository by container.taskRepository {
             override fun observeTasks(filter: TaskFilter): kotlinx.coroutines.flow.Flow<List<TodoTask>> {
                 observeCallCount.incrementAndGet()
                 return container.taskRepository.observeTasks(filter)
             }
         }
-        val spyScheduler = object : WatchReminderSchedulerContract by realScheduler {
-            override suspend fun syncSchedulesFromSource(loadTasks: suspend () -> List<TodoTask>) {
-                hookEnteredScheduler.complete(Unit)
-                realScheduler.syncSchedulesFromSource(loadTasks)
-            }
-        }
         val hook = createWatchPostSyncHook(
             taskRepository = observingRepo,
-            settingsRepository = container.settingsRepository,
-            reminderScheduler = spyScheduler,
+            settingsRepository = immediateSettingsRepo,
+            reminderScheduler = realScheduler,
             widgetRefresher = container.recordingWidgetRefresher,
             syncStatusTracker = container.syncStatusTracker,
             nowProvider = { fixedNow },
         )
 
-        val holderJob = launch(Dispatchers.IO) {
+        val holderJob = launch(testDispatcher) {
             realScheduler.syncSchedulesFromSource {
                 mutexHeld.complete(Unit)
                 releaseMutex.await()
                 emptyList()
             }
         }
-        withTimeout(5_000) { mutexHeld.await() }
-
-        val hookJob = launch(Dispatchers.IO) {
+        val hookJob = launch(testDispatcher) {
+            // Delay launching until holderJob has acquired scheduleMutex inside advanceUntilIdle.
+            mutexHeld.await()
             hook.onSyncCompleted(SyncTrigger.LOCAL_MUTATION, SyncOutcome.Success(0, 1, 0))
         }
-        withTimeout(5_000) { hookEnteredScheduler.await() }
-        // Snapshot load must not occur before acquiring scheduleMutex.
-        assertThat(observeCallCount.get()).isEqualTo(0)
+        try {
+            testDispatcher.scheduler.advanceUntilIdle()
+            assertThat(mutexHeld.isCompleted).isTrue()
+            // hookJob must have run into scheduleMutex and suspended BEFORE reading tasks.
+            assertThat(hookJob.isActive).isTrue()
+            assertThat(observeCallCount.get()).isEqualTo(0)
 
-        // Reopen B while post-sync reconciliation waits for scheduleMutex.
-        container.taskRepository.reopenIfDone(taskB.id)
-        releaseMutex.complete(Unit)
-        withTimeout(5_000) {
-            holderJob.join()
-            hookJob.join()
+            // Reopen B while post-sync reconciliation is suspended on scheduleMutex.
+            container.taskRepository.reopenIfDone(taskB.id)
+            releaseMutex.complete(Unit)
+            withTimeout(5_000) {
+                while (!holderJob.isCompleted || !hookJob.isCompleted) {
+                    testDispatcher.scheduler.advanceUntilIdle()
+                    kotlinx.coroutines.delay(10)
+                }
+            }
+
+            assertThat(observeCallCount.get()).isEqualTo(1)
+            assertThat(container.taskRepository.getTask(taskB.id)?.status).isEqualTo(TaskStatus.NEEDS_ACTION)
+            assertThat(shadowAlarm.scheduledAlarms.map { it.triggerAtMs }).containsExactly(expectedTriggerMs)
+        } finally {
+            releaseMutex.complete(Unit)
+            holderJob.cancel()
+            hookJob.cancel()
         }
+    }
 
-        assertThat(observeCallCount.get()).isEqualTo(1)
-        assertThat(container.taskRepository.getTask(taskB.id)?.status).isEqualTo(TaskStatus.NEEDS_ACTION)
-        assertThat(shadowAlarm.scheduledAlarms.map { it.triggerAtMs }).containsExactly(expectedTriggerMs)
+    @Test
+    fun settingsViewModel_andTaskListViewModel_persistRapidUpdatesInSubmissionOrder(): Unit = runBlocking {
+        // WatchSettingsViewModel: setDefaultPriority(2) then setDefaultPriority(7) must apply in order [2, 7].
+        val settingsFirstStarted = CompletableDeferred<Unit>()
+        val releaseSettingsFirst = CompletableDeferred<Unit>()
+        val settingsWriteCount = AtomicInteger(0)
+        val settingsWriteCompleted = AtomicInteger(0)
+        val settingsRecordedPriorities = java.util.Collections.synchronizedList(mutableListOf<Int>())
+        val gatedSettingsRepoForSettingsVm = object : SettingsRepository by container.settingsRepository {
+            override suspend fun updateAppSettings(transform: (AppSettings) -> AppSettings) {
+                val idx = settingsWriteCount.incrementAndGet()
+                val updated = transform(container.settingsRepository.getAppSettings())
+                settingsRecordedPriorities.add(updated.defaultPriority)
+                if (idx == 1) {
+                    settingsFirstStarted.complete(Unit)
+                    releaseSettingsFirst.await()
+                }
+                container.settingsRepository.updateAppSettings(transform)
+                settingsWriteCompleted.incrementAndGet()
+            }
+        }
+        val settingsVm = createTrackedViewModel {
+            WatchSettingsViewModel(
+                settingsRepository = gatedSettingsRepoForSettingsVm,
+                taskRepository = container.taskRepository,
+                syncCoordinator = RecordingSyncCoordinator(),
+                reminderScheduler = container.reminderScheduler,
+                widgetRefresher = container.recordingWidgetRefresher,
+                syncStatusTracker = container.syncStatusTracker,
+                ioDispatcher = Dispatchers.IO,
+            )
+        }
+        settingsVm.setDefaultPriority(2)
+        settingsVm.setDefaultPriority(7)
+        withTimeout(5_000) { settingsFirstStarted.await() }
+        releaseSettingsFirst.complete(Unit)
+        withTimeout(5_000) {
+            while (settingsWriteCompleted.get() < 2) {
+                kotlinx.coroutines.delay(10)
+            }
+        }
+        assertThat(settingsRecordedPriorities).containsExactly(2, 7).inOrder()
+        assertThat(container.settingsRepository.getAppSettings().defaultPriority).isEqualTo(7)
+
+        // WatchTaskListViewModel: setSortOrder(PRIORITY) then setSortOrder(ALPHABETICAL) must apply in order.
+        val listFirstStarted = CompletableDeferred<Unit>()
+        val releaseListFirst = CompletableDeferred<Unit>()
+        val listWriteCount = AtomicInteger(0)
+        val listWriteCompleted = AtomicInteger(0)
+        val listRecordedSorts = java.util.Collections.synchronizedList(
+            mutableListOf<org.aralozkaya.weardo.shared.model.TaskSortOrder>(),
+        )
+        val gatedSettingsRepoForListVm = object : SettingsRepository by container.settingsRepository {
+            override suspend fun updateAppSettings(transform: (AppSettings) -> AppSettings) {
+                val idx = listWriteCount.incrementAndGet()
+                val updated = transform(container.settingsRepository.getAppSettings())
+                listRecordedSorts.add(updated.sortOrder)
+                if (idx == 1) {
+                    listFirstStarted.complete(Unit)
+                    releaseListFirst.await()
+                }
+                container.settingsRepository.updateAppSettings(transform)
+                listWriteCompleted.incrementAndGet()
+            }
+        }
+        val listVm = createTrackedViewModel {
+            WatchTaskListViewModel(
+                taskRepository = container.taskRepository,
+                settingsRepository = gatedSettingsRepoForListVm,
+                syncCoordinator = RecordingSyncCoordinator(),
+                reminderScheduler = container.reminderScheduler,
+                widgetRefresher = container.recordingWidgetRefresher,
+                syncStatusTracker = container.syncStatusTracker,
+                ioDispatcher = Dispatchers.IO,
+            )
+        }
+        listVm.setSortOrder(org.aralozkaya.weardo.shared.model.TaskSortOrder.PRIORITY)
+        listVm.setSortOrder(org.aralozkaya.weardo.shared.model.TaskSortOrder.SUMMARY)
+        withTimeout(5_000) { listFirstStarted.await() }
+        releaseListFirst.complete(Unit)
+        withTimeout(5_000) {
+            while (listWriteCompleted.get() < 2) {
+                kotlinx.coroutines.delay(10)
+            }
+        }
+        assertThat(listRecordedSorts)
+            .containsExactly(
+                org.aralozkaya.weardo.shared.model.TaskSortOrder.PRIORITY,
+                org.aralozkaya.weardo.shared.model.TaskSortOrder.SUMMARY,
+            )
+            .inOrder()
+        assertThat(container.settingsRepository.getAppSettings().sortOrder)
+            .isEqualTo(org.aralozkaya.weardo.shared.model.TaskSortOrder.SUMMARY)
     }
 }

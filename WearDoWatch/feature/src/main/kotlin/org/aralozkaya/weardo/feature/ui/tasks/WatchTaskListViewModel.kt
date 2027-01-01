@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -96,6 +97,7 @@ class WatchTaskListViewModel(
     private val onTaskCompleted: (String) -> Unit = {},
 ) : ViewModel() {
 
+    private val listPrefsCommands = Channel<(AppSettings) -> AppSettings>(Channel.UNLIMITED)
     private val isSyncingFlow = MutableStateFlow(false)
     private val statusMessageFlow = MutableStateFlow<String?>(null)
     private val errorMessageFlow = MutableStateFlow<String?>(null)
@@ -105,6 +107,20 @@ class WatchTaskListViewModel(
     private var syncToken = 0L
     private var pendingManualSyncTrigger: SyncTrigger? = null
     private val mutationMutex = Mutex()
+
+    init {
+        viewModelScope.launch(ioDispatcher) {
+            for (change in listPrefsCommands) {
+                try {
+                    settingsRepository.updateAppSettings(change)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    errorMessageFlow.value = "Could not save task list preferences."
+                }
+            }
+        }
+    }
 
     private val currentDateFlow: Flow<LocalDate> = channelFlow {
         val refreshSignals = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
@@ -306,15 +322,7 @@ class WatchTaskListViewModel(
     }
 
     private fun updateListPrefs(change: (AppSettings) -> AppSettings) {
-        viewModelScope.launch {
-            try {
-                settingsRepository.updateAppSettings(change)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                errorMessageFlow.value = "Could not save task list preferences."
-            }
-        }
+        listPrefsCommands.trySend(change)
     }
 
     private suspend fun runMutationSync() {

@@ -18,8 +18,6 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import org.aralozkaya.weardo.feature.alerts.WatchReminderSchedulerContract
 import org.aralozkaya.weardo.feature.di.InMemoryWatchSyncStatusTracker
 import org.aralozkaya.weardo.feature.di.WatchSyncStatusSnapshot
@@ -70,7 +68,12 @@ class WatchSettingsViewModel(
         data object Disable : PeriodicSyncCommand
     }
 
-    private val settingsMutex = Mutex()
+    private data class SettingsUpdateCommand(
+        val epochAtStart: Long,
+        val transform: (AppSettings) -> AppSettings,
+    )
+
+    private val settingsUpdateCommands = Channel<SettingsUpdateCommand>(Channel.UNLIMITED)
     private val periodicSyncCommands = Channel<PeriodicSyncCommand>(Channel.UNLIMITED)
     private val exactAlarmAllowedFlow = MutableStateFlow(reminderScheduler.canScheduleExactAlarms())
     private val isSyncingFlow = MutableStateFlow(false)
@@ -115,6 +118,20 @@ class WatchSettingsViewModel(
                         "Failed to cancel periodic sync."
                     }
                     val err = ErrorMessageFormatter.fromThrowable(t, fallback)
+                    publishStatus(err)
+                    errorMessageFlow.value = err
+                }
+            }
+        }
+        viewModelScope.launch(ioDispatcher) {
+            for (command in settingsUpdateCommands) {
+                try {
+                    settingsRepository.updateAppSettings(command.transform)
+                    clearStatusIfUnchanged(command.epochAtStart)
+                    widgetRefresher.refreshAll()
+                } catch (t: Throwable) {
+                    if (t is CancellationException) throw t
+                    val err = ErrorMessageFormatter.fromThrowable(t, "Failed to update settings.")
                     publishStatus(err)
                     errorMessageFlow.value = err
                 }
@@ -266,31 +283,7 @@ class WatchSettingsViewModel(
 
     private fun updateSettings(transform: (AppSettings) -> AppSettings) {
         val epochAtStart = synchronized(statusLock) { statusEpoch }
-        viewModelScope.launch(ioDispatcher) {
-            try {
-                var succeeded = false
-                settingsMutex.withLock {
-                    try {
-                        settingsRepository.updateAppSettings(transform)
-                        clearStatusIfUnchanged(epochAtStart)
-                        succeeded = true
-                    } catch (t: Throwable) {
-                        if (t is CancellationException) throw t
-                        val err = ErrorMessageFormatter.fromThrowable(t, "Failed to update settings.")
-                        publishStatus(err)
-                        errorMessageFlow.value = err
-                    }
-                }
-                if (succeeded) {
-                    widgetRefresher.refreshAll()
-                }
-            } catch (t: Throwable) {
-                if (t is CancellationException) throw t
-                val err = ErrorMessageFormatter.fromThrowable(t, "Failed to update settings.")
-                publishStatus(err)
-                errorMessageFlow.value = err
-            }
-        }
+        settingsUpdateCommands.trySend(SettingsUpdateCommand(epochAtStart, transform))
     }
 
     fun syncNow(trigger: SyncTrigger = SyncTrigger.MANUAL_PULL_TO_REFRESH) {
