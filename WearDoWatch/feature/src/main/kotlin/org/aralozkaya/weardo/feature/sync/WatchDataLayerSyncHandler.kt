@@ -140,8 +140,9 @@ class WatchDataLayerSyncHandler(
 
         if (!applied) return 0
 
-        val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
-        reminderScheduler.syncSchedules(allTasks)
+        reminderScheduler.syncSchedulesFromSource {
+            taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+        }
         syncStatusTracker?.recordSyncResult(
             message = "Synced ${snapshot.tasks.size} task(s) from companion",
             at = nowProvider(),

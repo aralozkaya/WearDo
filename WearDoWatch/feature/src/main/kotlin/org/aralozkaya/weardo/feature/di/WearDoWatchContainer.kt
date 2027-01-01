@@ -310,8 +310,9 @@ fun createWatchPostSyncHook(
         is SyncOutcome.Success -> {
             val config = settingsRepository.getSyncConfig()
             if (config.mode != SyncMode.LOCAL_ONLY || outcome.pulledTasks > 0 || outcome.pushedMutations > 0) {
-                val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
-                reminderScheduler.syncSchedules(allTasks)
+                reminderScheduler.syncSchedulesFromSource {
+                    taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+                }
                 widgetRefresher.refreshAll()
                 syncStatusTracker.recordSyncResult(
                     message = "Synced: ${outcome.pulledTasks} pulled, ${outcome.pushedMutations} pushed",
@@ -320,8 +321,9 @@ fun createWatchPostSyncHook(
             }
         }
         is SyncOutcome.PartialConflict -> {
-            val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
-            reminderScheduler.syncSchedules(allTasks)
+            reminderScheduler.syncSchedulesFromSource {
+                taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+            }
             widgetRefresher.refreshAll()
             syncStatusTracker.recordSyncResult(
                 message = outcome.message,

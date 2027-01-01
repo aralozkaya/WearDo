@@ -472,8 +472,9 @@ class WatchTaskListViewModel(
                                     val msg = "Synced: ${outcome.pulledTasks} pulled, ${outcome.pushedMutations} pushed"
                                     val hookHandled = syncStatusTracker.status.value.updateSeq != preSeq
                                     if (!hookHandled) {
-                                        val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
-                                        reminderScheduler.syncSchedules(allTasks)
+                                        reminderScheduler.syncSchedulesFromSource {
+                                            taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+                                        }
                                         widgetRefresher.refreshAll()
                                         syncStatusTracker.recordSyncResult(msg, nowProvider())
                                     }
@@ -487,8 +488,9 @@ class WatchTaskListViewModel(
                                     )
                                     val hookHandled = syncStatusTracker.status.value.updateSeq != preSeq
                                     if (!hookHandled) {
-                                        val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
-                                        reminderScheduler.syncSchedules(allTasks)
+                                        reminderScheduler.syncSchedulesFromSource {
+                                            taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+                                        }
                                         widgetRefresher.refreshAll()
                                         syncStatusTracker.recordSyncResult(msg, nowProvider())
                                     }

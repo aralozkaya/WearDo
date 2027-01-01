@@ -336,10 +336,11 @@ class WatchBootCompletedReceiver : BroadcastReceiver() {
         container.receiverScope.launch(container.ioDispatcher) {
             try {
                 WatchNotificationChannels.ensureChannels(context)
-                val activeTasks = container.taskRepository
-                    .observeTasks(TaskFilter(includeCompleted = false))
-                    .first()
-                container.reminderScheduler.syncSchedules(activeTasks)
+                container.reminderScheduler.syncSchedulesFromSource {
+                    container.taskRepository
+                        .observeTasks(TaskFilter(includeCompleted = false))
+                        .first()
+                }
             } finally {
                 pendingResult?.finish()
             }

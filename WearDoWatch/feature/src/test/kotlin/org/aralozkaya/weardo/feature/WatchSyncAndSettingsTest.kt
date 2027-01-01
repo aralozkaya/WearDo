@@ -3216,6 +3216,15 @@ END:VCALENDAR</C:calendar-data>
         )
         val firstSyncStarted = CompletableDeferred<Unit>()
         val releaseFirstSync = CompletableDeferred<Unit>()
+        val subBSyncCompleted = CompletableDeferred<Unit>()
+        val refreshCount = AtomicInteger(0)
+        val trackingRefresher = object : org.aralozkaya.weardo.feature.sync.WatchWidgetRefresher {
+            override fun refreshAll() {
+                if (refreshCount.incrementAndGet() >= 3) {
+                    subBSyncCompleted.complete(Unit)
+                }
+            }
+        }
         val conflictCoordinator = object : SyncCoordinator {
             private var callCount = 0
             override suspend fun syncNow(trigger: SyncTrigger): SyncOutcome {
@@ -3235,7 +3244,7 @@ END:VCALENDAR</C:calendar-data>
                 settingsRepository = container.settingsRepository,
                 syncCoordinator = conflictCoordinator,
                 reminderScheduler = container.reminderScheduler,
-                widgetRefresher = container.recordingWidgetRefresher,
+                widgetRefresher = trackingRefresher,
                 ioDispatcher = Dispatchers.IO,
                 syncStatusTracker = container.syncStatusTracker,
             )
@@ -3246,13 +3255,10 @@ END:VCALENDAR</C:calendar-data>
             withTimeout(5_000) { detailVm.uiState.first { it.task?.id == parent.id } }
             detailVm.toggleComplete(subA.id)
             withTimeout(5_000) { firstSyncStarted.await() }
-            // Subtask B must complete locally without waiting for Subtask A's slow sync.
+            // Subtask B must complete locally and finish its full toggle/sync before A releases.
             detailVm.toggleComplete(subB.id)
-            withTimeout(5_000) {
-                while (container.taskRepository.getTask(subB.id)?.status != TaskStatus.COMPLETED) {
-                    kotlinx.coroutines.delay(10)
-                }
-            }
+            withTimeout(5_000) { subBSyncCompleted.await() }
+            assertThat(container.taskRepository.getTask(subB.id)?.status).isEqualTo(TaskStatus.COMPLETED)
             releaseFirstSync.complete(Unit)
             // PartialConflict must stay visible in detail uiState even though tracker.recordSyncResult clears lastErrorMessage.
             val conflictState = withTimeout(5_000) {
@@ -3267,18 +3273,26 @@ END:VCALENDAR</C:calendar-data>
 
     @Test
     fun editorViewModel_summaryOnlyEdit_preservesDateOnlyUntilBesideDateOnlyDtStart(): Unit = runBlocking {
+        val sourceIcs = """
+            BEGIN:VCALENDAR
+            VERSION:2.0
+            PRODID:-//WearDo//Test//EN
+            BEGIN:VTODO
+            UID:uid-date-only-rrule-1
+            SUMMARY:Daily Standup
+            DTSTART;VALUE=DATE:20270101
+            RRULE:FREQ=DAILY;UNTIL=20270131
+            END:VTODO
+            END:VCALENDAR
+        """.trimIndent()
+        val parsed = IcsCodec.parseTasks(sourceIcs, defaultCollectionId = "dmfs:1").single()
         val existing = container.taskRepository.upsertLocalTask(
-            TodoTask(
+            parsed.copy(
                 id = "date-only-rrule-1",
-                uid = "uid-date-only-rrule-1",
-                collectionId = "dmfs:1",
-                summary = "Daily Standup",
-                dtStart = Instant.parse("2027-01-01T00:00:00Z"),
-                recurrenceRule = "FREQ=DAILY;UNTIL=20270131",
-                temporalMetadata = mapOf("DTSTART_VALUE" to "DATE"),
                 syncState = SyncState.SYNCED,
             ),
         )
+        assertThat(existing.temporalMetadata["DTSTART"]).startsWith("DATE:20270101|")
         val editorVm = createTrackedViewModel {
             WatchTaskEditorViewModel(
                 taskRepository = container.taskRepository,
@@ -3299,6 +3313,98 @@ END:VCALENDAR</C:calendar-data>
         val reloaded = container.taskRepository.getTask(existing.id)!!
         assertThat(reloaded.summary).isEqualTo("Daily Standup Renamed")
         assertThat(reloaded.recurrenceRule).isEqualTo("FREQ=DAILY;UNTIL=20270131")
-        assertThat(reloaded.temporalMetadata).containsEntry("DTSTART_VALUE", "DATE")
+        assertThat(reloaded.temporalMetadata["DTSTART"]).startsWith("DATE:20270101|")
+        val exportedIcs = IcsCodec.exportTasks(listOf(reloaded))
+        assertThat(exportedIcs).contains("DTSTART;VALUE=DATE:20270101")
+        assertThat(exportedIcs).contains("RRULE:FREQ=DAILY;UNTIL=20270131")
+    }
+
+    @Test
+    fun postSyncHook_readsLatestTasksUnderSchedulerLock_soConcurrentReopenKeepsReminder(): Unit = runBlocking {
+        org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(true)
+        container.settingsRepository.updateSyncConfig {
+            SyncConfig(mode = SyncMode.DIRECT_CALDAV, serverUrl = "https://cal.example.com/dav")
+        }
+        val fixedNow = Instant.parse("2026-12-03T10:00:00Z")
+        val alarmManager = context.getSystemService(AlarmManager::class.java)!!
+        val shadowAlarm = org.robolectric.Shadows.shadowOf(alarmManager)
+        val realScheduler = org.aralozkaya.weardo.feature.alerts.WatchReminderScheduler(
+            context = context,
+            ioDispatcher = Dispatchers.IO,
+            nowProvider = { fixedNow },
+        )
+        val taskB = container.taskRepository.upsertLocalTask(
+            TodoTask(
+                id = "reopen-race-b",
+                uid = "uid-reopen-race-b",
+                collectionId = "dmfs:1",
+                summary = "Subtask B",
+                status = TaskStatus.COMPLETED,
+                due = fixedNow.plusSeconds(3600),
+                reminders = listOf(
+                    org.aralozkaya.weardo.shared.model.TaskReminder(
+                        id = "r-b",
+                        offsetMinutes = -15,
+                        relation = org.aralozkaya.weardo.shared.model.ReminderRelation.END,
+                    ),
+                ),
+                updatedAt = fixedNow,
+            ),
+        )
+        val expectedTriggerMs = fixedNow.plusSeconds(2700).toEpochMilli()
+
+        val mutexHeld = CompletableDeferred<Unit>()
+        val releaseMutex = CompletableDeferred<Unit>()
+        val hookEnteredScheduler = CompletableDeferred<Unit>()
+        val observeCallCount = AtomicInteger(0)
+
+        val observingRepo = object : TaskRepository by container.taskRepository {
+            override fun observeTasks(filter: TaskFilter): kotlinx.coroutines.flow.Flow<List<TodoTask>> {
+                observeCallCount.incrementAndGet()
+                return container.taskRepository.observeTasks(filter)
+            }
+        }
+        val spyScheduler = object : WatchReminderSchedulerContract by realScheduler {
+            override suspend fun syncSchedulesFromSource(loadTasks: suspend () -> List<TodoTask>) {
+                hookEnteredScheduler.complete(Unit)
+                realScheduler.syncSchedulesFromSource(loadTasks)
+            }
+        }
+        val hook = createWatchPostSyncHook(
+            taskRepository = observingRepo,
+            settingsRepository = container.settingsRepository,
+            reminderScheduler = spyScheduler,
+            widgetRefresher = container.recordingWidgetRefresher,
+            syncStatusTracker = container.syncStatusTracker,
+            nowProvider = { fixedNow },
+        )
+
+        val holderJob = launch(Dispatchers.IO) {
+            realScheduler.syncSchedulesFromSource {
+                mutexHeld.complete(Unit)
+                releaseMutex.await()
+                emptyList()
+            }
+        }
+        withTimeout(5_000) { mutexHeld.await() }
+
+        val hookJob = launch(Dispatchers.IO) {
+            hook.onSyncCompleted(SyncTrigger.LOCAL_MUTATION, SyncOutcome.Success(0, 1, 0))
+        }
+        withTimeout(5_000) { hookEnteredScheduler.await() }
+        // Snapshot load must not occur before acquiring scheduleMutex.
+        assertThat(observeCallCount.get()).isEqualTo(0)
+
+        // Reopen B while post-sync reconciliation waits for scheduleMutex.
+        container.taskRepository.reopenIfDone(taskB.id)
+        releaseMutex.complete(Unit)
+        withTimeout(5_000) {
+            holderJob.join()
+            hookJob.join()
+        }
+
+        assertThat(observeCallCount.get()).isEqualTo(1)
+        assertThat(container.taskRepository.getTask(taskB.id)?.status).isEqualTo(TaskStatus.NEEDS_ACTION)
+        assertThat(shadowAlarm.scheduledAlarms.map { it.triggerAtMs }).containsExactly(expectedTriggerMs)
     }
 }

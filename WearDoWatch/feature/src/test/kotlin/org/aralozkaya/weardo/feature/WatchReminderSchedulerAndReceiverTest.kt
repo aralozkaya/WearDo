@@ -479,7 +479,10 @@ class WatchReminderSchedulerAndReceiverTest {
         assertThat(shadowAlarm.scheduledAlarms).hasSize(2)
 
         // Simulate platform dropping alarms on exact-alarm revocation while retaining PendingIntent tokens.
-        shadowAlarm.scheduledAlarms.clear()
+        for (scheduled in shadowAlarm.scheduledAlarms) {
+            alarmManager.cancel(checkNotNull(scheduled.operation))
+        }
+        assertThat(shadowAlarm.scheduledAlarms).isEmpty()
         assertThat(WatchReminderScheduler.hasPendingAlarmIntent(context, task.id, "r-1", isSnooze = false)).isTrue()
         assertThat(WatchReminderScheduler.hasPendingAlarmIntent(context, task.id, snoozeId, isSnooze = true)).isTrue()
 
@@ -495,10 +498,13 @@ class WatchReminderSchedulerAndReceiverTest {
         assertThat(regInfos).isNotEmpty()
         assertThat(snoozeInfos).isNotEmpty()
 
-        // Wait for recovery work to deliver notification (uses real test WorkManager executor).
+        // Wait for BOTH recovery workers to succeed before clearing notifications and sending duplicate intents.
         val nm = context.getSystemService(NotificationManager::class.java)
         kotlinx.coroutines.withTimeout(5_000) {
-            while (shadowOf(nm).allNotifications.isEmpty()) {
+            while (
+                wm.getWorkInfosForUniqueWork(regWorkName).get().none { it.state == WorkInfo.State.SUCCEEDED } ||
+                wm.getWorkInfosForUniqueWork(snoozeWorkName).get().none { it.state == WorkInfo.State.SUCCEEDED }
+            ) {
                 kotlinx.coroutines.delay(15)
             }
         }
@@ -581,5 +587,82 @@ class WatchReminderSchedulerAndReceiverTest {
         val result = worker.doWork()
         assertThat(result).isEqualTo(androidx.work.ListenableWorker.Result.success())
         assertThat(shadowOf(nm).allNotifications).isEmpty()
+    }
+
+    @Test
+    fun fallbackWorker_doesNotCancelNewlyScheduledTriggerWithSameReminderId(): Unit = runBlocking {
+        shadowOf(context).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        org.robolectric.shadows.ShadowAlarmManager.setCanScheduleExactAlarms(true)
+        val alarmManager = context.getSystemService(AlarmManager::class.java)!!
+        val shadowAlarm = shadowOf(alarmManager)
+
+        val realScheduler = WatchReminderScheduler(
+            context = context,
+            ioDispatcher = Dispatchers.IO,
+            nowProvider = { fixedNow },
+        )
+        val taskT1 = TodoTask(
+            id = "replace-trigger-1",
+            uid = "uid-replace-trigger-1",
+            collectionId = "local",
+            summary = "Rescheduled Trigger Task",
+            due = fixedNow.plusSeconds(3600),
+            reminders = listOf(TaskReminder(id = "r-1", offsetMinutes = -15, relation = ReminderRelation.END)),
+            updatedAt = fixedNow,
+        )
+        val triggerT1Ms = fixedNow.plusSeconds(2700).toEpochMilli()
+        val taskT2 = taskT1.copy(due = fixedNow.plusSeconds(7200))
+        val triggerT2Ms = fixedNow.plusSeconds(6300).toEpochMilli()
+
+        container.taskRepository.upsertLocalTask(taskT1)
+        realScheduler.scheduleTaskReminders(taskT1)
+        assertThat(shadowAlarm.scheduledAlarms.map { it.triggerAtMs }).containsExactly(triggerT1Ms)
+
+        // Wrap container so a new future trigger T2 with the same reminder ID is scheduled immediately
+        // after markReminderDelivered claims T1 and before FallbackWorker finishes posting.
+        val interceptingScheduler = object : org.aralozkaya.weardo.feature.alerts.WatchReminderSchedulerContract by realScheduler {
+            override suspend fun markReminderDelivered(
+                taskId: String,
+                reminderId: String,
+                triggerEpochMs: Long?,
+                cancelWork: Boolean,
+                isSnooze: Boolean?,
+            ): Boolean {
+                val accepted = realScheduler.markReminderDelivered(
+                    taskId = taskId,
+                    reminderId = reminderId,
+                    triggerEpochMs = triggerEpochMs,
+                    cancelWork = cancelWork,
+                    isSnooze = isSnooze,
+                )
+                if (accepted) {
+                    realScheduler.scheduleTaskReminders(taskT2)
+                }
+                return accepted
+            }
+        }
+        val wrappedContainer = object : org.aralozkaya.weardo.feature.di.WearDoWatchContainer by container {
+            override val reminderScheduler: org.aralozkaya.weardo.feature.alerts.WatchReminderSchedulerContract
+                get() = interceptingScheduler
+        }
+        WearDoWatchRuntime.containerProvider = { wrappedContainer }
+        try {
+            val worker = androidx.work.testing.TestListenableWorkerBuilder<org.aralozkaya.weardo.feature.alerts.WatchReminderFallbackWorker>(context)
+                .setInputData(
+                    androidx.work.workDataOf(
+                        WatchReminderAlarmReceiver.EXTRA_TASK_ID to taskT1.id,
+                        WatchReminderAlarmReceiver.EXTRA_REMINDER_ID to "r-1",
+                        WatchReminderAlarmReceiver.EXTRA_TRIGGER_EPOCH_MS to triggerT1Ms,
+                        WatchReminderAlarmReceiver.EXTRA_IS_SNOOZE to false,
+                    ),
+                )
+                .build()
+            val result = worker.doWork()
+            assertThat(result).isEqualTo(androidx.work.ListenableWorker.Result.success())
+            // T2's alarm must remain scheduled (no second unguarded cancellation outside scheduleMutex).
+            assertThat(shadowAlarm.scheduledAlarms.map { it.triggerAtMs }).containsExactly(triggerT2Ms)
+        } finally {
+            WearDoWatchRuntime.containerProvider = { container }
+        }
     }
 }

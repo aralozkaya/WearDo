@@ -26,6 +26,9 @@ import java.util.concurrent.TimeUnit
 
 interface WatchReminderSchedulerContract {
     suspend fun syncSchedules(tasks: List<TodoTask>)
+    suspend fun syncSchedulesFromSource(loadTasks: suspend () -> List<TodoTask>) {
+        syncSchedules(loadTasks())
+    }
     suspend fun scheduleTaskReminders(task: TodoTask)
     suspend fun cancelTaskReminders(taskId: String)
     suspend fun scheduleSnooze(
@@ -56,42 +59,40 @@ class WatchReminderScheduler(
     private val prefsLock = Any()
     private val scheduleMutex = Mutex()
 
-    private data class PendingWorkFallback(
-        val taskId: String,
-        val reminderId: String,
-        val isHighPriority: Boolean,
-        val triggerEpochMs: Long,
-        val delayMillis: Long,
-        val isSnooze: Boolean,
-        val policy: ExistingWorkPolicy,
-    )
-
     override suspend fun syncSchedules(tasks: List<TodoTask>) {
-        val pendingWork = mutableListOf<PendingWorkFallback>()
         withContext(ioDispatcher) {
             scheduleMutex.withLock {
-                val activeIds = tasks.map { it.id }.toSet()
-                val previouslyScheduled = readAllTrackedTaskIds()
-                for (oldTaskId in previouslyScheduled) {
-                    if (oldTaskId !in activeIds) {
-                        cancelTaskRemindersInternal(oldTaskId)
-                    }
-                }
-                for (task in tasks) {
-                    scheduleTaskRemindersInternal(task, pendingWork)
-                }
+                syncSchedulesLocked(tasks)
             }
-            flushPendingWorkFallbacks(pendingWork)
+        }
+    }
+
+    override suspend fun syncSchedulesFromSource(loadTasks: suspend () -> List<TodoTask>) {
+        withContext(ioDispatcher) {
+            scheduleMutex.withLock {
+                syncSchedulesLocked(loadTasks())
+            }
+        }
+    }
+
+    private fun syncSchedulesLocked(tasks: List<TodoTask>) {
+        val activeIds = tasks.map { it.id }.toSet()
+        val previouslyScheduled = readAllTrackedTaskIds()
+        for (oldTaskId in previouslyScheduled) {
+            if (oldTaskId !in activeIds) {
+                cancelTaskRemindersInternal(oldTaskId)
+            }
+        }
+        for (task in tasks) {
+            scheduleTaskRemindersInternal(task)
         }
     }
 
     override suspend fun scheduleTaskReminders(task: TodoTask) {
-        val pendingWork = mutableListOf<PendingWorkFallback>()
         withContext(ioDispatcher) {
             scheduleMutex.withLock {
-                scheduleTaskRemindersInternal(task, pendingWork)
+                scheduleTaskRemindersInternal(task)
             }
-            flushPendingWorkFallbacks(pendingWork)
         }
     }
 
@@ -139,7 +140,6 @@ class WatchReminderScheduler(
     }
 
     override suspend fun scheduleSnooze(task: TodoTask, snoozeMinutes: Int) {
-        val pendingWork = mutableListOf<PendingWorkFallback>()
         withContext(ioDispatcher) {
             scheduleMutex.withLock {
                 if (!ReminderTriggerCalculator.isTaskEligibleForReminders(task)) {
@@ -159,10 +159,8 @@ class WatchReminderScheduler(
                     now = now,
                     isHighPriority = isHighPriority,
                     isSnooze = true,
-                    pendingWork = pendingWork,
                 )
             }
-            flushPendingWorkFallbacks(pendingWork)
         }
     }
 
@@ -188,10 +186,7 @@ class WatchReminderScheduler(
             }
         }
 
-    private fun scheduleTaskRemindersInternal(
-        task: TodoTask,
-        pendingWork: MutableList<PendingWorkFallback>,
-    ) {
+    private fun scheduleTaskRemindersInternal(task: TodoTask) {
         if (!ReminderTriggerCalculator.isTaskEligibleForReminders(task)) {
             cancelTaskRemindersInternal(task.id)
             return
@@ -213,7 +208,7 @@ class WatchReminderScheduler(
                     if (isUndeliveredOverdue) {
                         // Do not rely on PendingIntent token presence: platform revocation can drop the alarm
                         // while keeping its token. Recovery work uses KEEP + markReminderDelivered's trigger claim.
-                        pendingWork += PendingWorkFallback(
+                        enqueueWorkFallback(
                             taskId = task.id,
                             reminderId = prevId,
                             isHighPriority = ReminderTriggerCalculator.isHighPriority(task),
@@ -240,11 +235,10 @@ class WatchReminderScheduler(
                     now = now,
                     isHighPriority = ReminderTriggerCalculator.isHighPriority(task),
                     isSnooze = true,
-                    pendingWork = pendingWork,
                 )
             } else {
                 // Keep overdue snooze recovery independent of PendingIntent token presence.
-                pendingWork += PendingWorkFallback(
+                enqueueWorkFallback(
                     taskId = task.id,
                     reminderId = snoozeReminderId,
                     isHighPriority = ReminderTriggerCalculator.isHighPriority(task),
@@ -270,24 +264,9 @@ class WatchReminderScheduler(
                 now = now,
                 isHighPriority = trigger.isHighPriority,
                 isSnooze = false,
-                pendingWork = pendingWork,
             )
         }
         pruneTrackedTaskIfEmpty(task.id)
-    }
-
-    private fun flushPendingWorkFallbacks(pendingWork: List<PendingWorkFallback>) {
-        for (item in pendingWork) {
-            enqueueWorkFallback(
-                taskId = item.taskId,
-                reminderId = item.reminderId,
-                isHighPriority = item.isHighPriority,
-                triggerEpochMs = item.triggerEpochMs,
-                delayMillis = item.delayMillis,
-                isSnooze = item.isSnooze,
-                policy = item.policy,
-            )
-        }
     }
 
     private fun scheduleAlarmOrFallback(
@@ -297,7 +276,6 @@ class WatchReminderScheduler(
         now: Instant,
         isHighPriority: Boolean,
         isSnooze: Boolean = false,
-        pendingWork: MutableList<PendingWorkFallback>,
     ) {
         val triggerMillis = triggerAt.toEpochMilli()
         val requestCode = requestCodeFor(taskId, reminderId, isSnooze = isSnooze)
@@ -339,7 +317,7 @@ class WatchReminderScheduler(
         }
 
         val delayMillis = (triggerMillis - now.toEpochMilli()).coerceAtLeast(0L)
-        pendingWork += PendingWorkFallback(
+        enqueueWorkFallback(
             taskId = taskId,
             reminderId = reminderId,
             isHighPriority = isHighPriority,
@@ -706,7 +684,7 @@ class WatchReminderFallbackWorker(
         } else {
             null
         }
-        if (reminderId.isNotEmpty()) {
+        if (container == null && reminderId.isNotEmpty()) {
             WatchReminderScheduler.cancelAlarmPendingIntent(
                 applicationContext,
                 taskId,
