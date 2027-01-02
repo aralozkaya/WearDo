@@ -19,6 +19,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -156,7 +157,24 @@ fun WearDoCompanionApp(
             var lastConsumedRequestId by rememberSaveable { mutableLongStateOf(-1L) }
             var lastConsumedLaunchSequence by rememberSaveable { mutableStateOf(-1) }
             val editorViewModels = remember { mutableMapOf<String, TaskEditorViewModel>() }
-            var pendingEditorLaunch by remember { mutableStateOf<Pair<Boolean, String?>?>(null) }
+            var pendingEditorLaunch by rememberSaveable(
+                stateSaver = Saver<Pair<Boolean, String?>?, ArrayList<String>>(
+                    save = { pending ->
+                        if (pending == null) {
+                            arrayListOf()
+                        } else {
+                            arrayListOf(pending.first.toString(), pending.second.orEmpty())
+                        }
+                    },
+                    restore = { saved ->
+                        if (saved.size == 2) {
+                            saved[0].toBoolean() to saved[1].takeIf { it.isNotBlank() }
+                        } else {
+                            null
+                        }
+                    },
+                ),
+            ) { mutableStateOf(null) }
             LaunchedEffect(loadedSyncConfig?.mode) {
                 if (loadedSyncConfig?.mode?.isCompanionBridgeOnly() == true) {
                     pendingEditorLaunch = null

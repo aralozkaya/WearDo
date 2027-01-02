@@ -256,6 +256,80 @@ class F8CompanionExpressiveUiTest {
     }
 
     @Test
+    fun widgetDiscardDialog_retainsDraftAndPendingTargetAcrossRecreation() {
+        runBlocking {
+            host.container.taskRepository.upsertLocalTask(
+                VTodoFixtureFactory.minimalTask(uid = "w-recreate", summary = "Recreate Target"),
+            )
+        }
+        val restorationTester = androidx.compose.ui.test.junit4.StateRestorationTester(composeRule)
+        val initialTaskId = androidx.compose.runtime.mutableStateOf<String?>(null)
+        val createTask = androidx.compose.runtime.mutableStateOf(false)
+        val requestId = androidx.compose.runtime.mutableLongStateOf(0L)
+        restorationTester.setContent {
+            WearDoCompanionApp(
+                container = host.container,
+                initialTaskId = initialTaskId.value,
+                initialTaskRequestId = requestId.longValue,
+                onInitialTaskConsumed = {
+                    initialTaskId.value = null
+                    createTask.value = false
+                },
+                createTask = createTask.value,
+                autoCheckWatchInstallOnStart = false,
+            )
+        }
+
+        // Open new task editor and enter an unsaved draft
+        composeRule.onNodeWithTag(WearDoTestTags.FAB_CREATE_TASK).performClick()
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag(WearDoTestTags.INPUT_SUMMARY).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag(WearDoTestTags.INPUT_SUMMARY).performTextInput("Retained Draft")
+
+        // Trigger widget task launch while dirty (onInitialTaskConsumed clears activity arguments)
+        composeRule.runOnIdle {
+            initialTaskId.value = "w-recreate"
+            createTask.value = false
+            requestId.longValue++
+        }
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag("widget_discard_changes_dialog").fetchSemanticsNodes().isNotEmpty()
+        }
+
+        // Emulate activity recreation (savedInstanceState restore)
+        restorationTester.emulateSavedInstanceStateRestore()
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag("widget_discard_changes_dialog").fetchSemanticsNodes().isNotEmpty()
+        }
+
+        // Keeping the draft preserves the unsaved text
+        composeRule.onNodeWithTag("cancel_widget_discard").performClick()
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag("widget_discard_changes_dialog").fetchSemanticsNodes().isEmpty()
+        }
+        composeRule.onNodeWithText("Retained Draft").assertIsDisplayed()
+
+        // Re-trigger widget launch, recreate again, and confirm -> opens the retained pending target
+        composeRule.runOnIdle {
+            initialTaskId.value = "w-recreate"
+            createTask.value = false
+            requestId.longValue++
+        }
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag("widget_discard_changes_dialog").fetchSemanticsNodes().isNotEmpty()
+        }
+        restorationTester.emulateSavedInstanceStateRestore()
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag("widget_discard_changes_dialog").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("confirm_widget_discard").performClick()
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithText("Recreate Target").fetchSemanticsNodes().isNotEmpty()
+        }
+    }
+
+    @Test
     fun t1_f8_01_launchesMainScreenWithExpressiveChromeAndThreeSeededTasks() {
         runBlocking {
             host.container.settingsRepository.updateAppSettings { it.copy(showCompletedTasks = true) }
