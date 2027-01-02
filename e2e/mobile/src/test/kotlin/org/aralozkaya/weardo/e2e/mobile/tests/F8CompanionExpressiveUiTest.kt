@@ -4,12 +4,15 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.isOn
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -325,8 +328,92 @@ class F8CompanionExpressiveUiTest {
         }
         composeRule.onNodeWithTag("confirm_widget_discard").performClick()
         composeRule.waitUntil(5_000) {
-            composeRule.onAllNodesWithText("Recreate Target").fetchSemanticsNodes().isNotEmpty()
+            composeRule.onAllNodesWithTag(WearDoTestTags.EDITOR_SCREEN).fetchSemanticsNodes().isNotEmpty() &&
+                composeRule.onAllNodes(
+                    hasTestTag(WearDoTestTags.INPUT_SUMMARY) and hasText("Recreate Target", substring = true),
+                ).fetchSemanticsNodes().isNotEmpty()
         }
+        composeRule.onNodeWithTag(WearDoTestTags.EDITOR_SCREEN).assertIsDisplayed()
+        composeRule.onNodeWithTag(WearDoTestTags.INPUT_SUMMARY).assertTextContains("Recreate Target")
+    }
+
+    @Test
+    fun widgetLaunchWhileEditorIsSaving_disablesConfirmUntilSaveCompletes() {
+        val baseRepo = host.container.taskRepository
+        val saveStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val releaseSave = kotlinx.coroutines.CompletableDeferred<Unit>()
+        runBlocking {
+            baseRepo.upsertLocalTask(
+                VTodoFixtureFactory.minimalTask(uid = "w-after-save", summary = "After Save Target"),
+            )
+        }
+        val gatedRepo = object : org.aralozkaya.weardo.shared.data.repository.TaskRepository by baseRepo {
+            override suspend fun upsertLocalTask(task: TodoTask): TodoTask {
+                if (task.summary == "Saving Draft") {
+                    saveStarted.complete(Unit)
+                    releaseSave.await()
+                }
+                return baseRepo.upsertLocalTask(task)
+            }
+        }
+        val baseContainer = host.container
+        val gatedContainer = object : org.aralozkaya.weardocompanion.feature.di.WearDoAppContainer by baseContainer {
+            override val taskRepository: org.aralozkaya.weardo.shared.data.repository.TaskRepository = gatedRepo
+        }
+        val initialTaskId = androidx.compose.runtime.mutableStateOf<String?>(null)
+        val createTask = androidx.compose.runtime.mutableStateOf(false)
+        val requestId = androidx.compose.runtime.mutableLongStateOf(0L)
+        composeRule.setContent {
+            WearDoCompanionApp(
+                container = gatedContainer,
+                initialTaskId = initialTaskId.value,
+                initialTaskRequestId = requestId.longValue,
+                onInitialTaskConsumed = {
+                    initialTaskId.value = null
+                    createTask.value = false
+                },
+                createTask = createTask.value,
+                autoCheckWatchInstallOnStart = false,
+            )
+        }
+
+        // Open editor, enter draft, and tap Save (held in progress by gatedRepo)
+        composeRule.onNodeWithTag(WearDoTestTags.FAB_CREATE_TASK).performClick()
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag(WearDoTestTags.INPUT_SUMMARY).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag(WearDoTestTags.INPUT_SUMMARY).performTextInput("Saving Draft")
+        composeRule.onNodeWithTag(WearDoTestTags.BTN_SAVE_TASK).performClick()
+        runBlocking { kotlinx.coroutines.withTimeout(5_000) { saveStarted.await() } }
+
+        // Trigger widget launch while save is still running -> confirm must be disabled
+        composeRule.runOnIdle {
+            initialTaskId.value = "w-after-save"
+            createTask.value = false
+            requestId.longValue++
+        }
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag("widget_discard_changes_dialog").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("confirm_widget_discard").assertIsNotEnabled()
+
+        // Release the save -> old editor closes safely, confirm enables, and target opens and stays open
+        releaseSave.complete(Unit)
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodes(
+                hasTestTag("confirm_widget_discard") and androidx.compose.ui.test.isEnabled(),
+            ).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("confirm_widget_discard").performClick()
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag(WearDoTestTags.EDITOR_SCREEN).fetchSemanticsNodes().isNotEmpty() &&
+                composeRule.onAllNodes(
+                    hasTestTag(WearDoTestTags.INPUT_SUMMARY) and hasText("After Save Target", substring = true),
+                ).fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag(WearDoTestTags.EDITOR_SCREEN).assertIsDisplayed()
+        composeRule.onNodeWithTag(WearDoTestTags.INPUT_SUMMARY).assertTextContains("After Save Target")
     }
 
     @Test

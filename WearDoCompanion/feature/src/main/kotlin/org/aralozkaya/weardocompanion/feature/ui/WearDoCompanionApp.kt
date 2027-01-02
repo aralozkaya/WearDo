@@ -4,7 +4,9 @@ import android.content.Intent
 import android.net.Uri
 import androidx.compose.animation.ExperimentalSharedTransitionApi
 import androidx.compose.animation.SharedTransitionLayout
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FloatingActionButtonDefaults
 import androidx.compose.material3.MaterialTheme
@@ -16,6 +18,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -25,6 +28,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -35,6 +39,7 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import org.aralozkaya.weardo.shared.model.AppSettings
@@ -156,7 +161,8 @@ fun WearDoCompanionApp(
             var lastConsumedCreateTask by rememberSaveable { mutableStateOf(false) }
             var lastConsumedRequestId by rememberSaveable { mutableLongStateOf(-1L) }
             var lastConsumedLaunchSequence by rememberSaveable { mutableStateOf(-1) }
-            val editorViewModels = remember { mutableMapOf<String, TaskEditorViewModel>() }
+            val editorViewModels = remember { mutableStateMapOf<String, TaskEditorViewModel>() }
+            val currentBackStackEntry by navController.currentBackStackEntryAsState()
             var pendingEditorLaunch by rememberSaveable(
                 stateSaver = Saver<Pair<Boolean, String?>?, ArrayList<String>>(
                     save = { pending ->
@@ -211,7 +217,15 @@ fun WearDoCompanionApp(
                         )
                     if (!targetsOpenEditor) {
                         val activeEditor = currentEntry?.id?.let { editorViewModels[it] }
-                        if (isEditorOpen && activeEditor?.let { it.hasUnsavedChanges() || it.uiState.value.isSaving } == true) {
+                        val editorPendingOrDirty = activeEditor?.let { editor ->
+                            val state = editor.uiState.value
+                            editor.hasUnsavedChanges() ||
+                                state.isSaving ||
+                                state.isDeleting ||
+                                state.savedSuccessfully ||
+                                state.deletedSuccessfully
+                        } == true
+                        if (isEditorOpen && editorPendingOrDirty) {
                             pendingEditorLaunch = createTask to targetTaskId
                         } else {
                             navController.navigate(WearDoRoutes.editorRoute(taskId = targetTaskId)) {
@@ -224,22 +238,54 @@ fun WearDoCompanionApp(
             }
 
             pendingEditorLaunch?.let { pending ->
+                val activeEditor = currentBackStackEntry?.id?.let { editorViewModels[it] }
+                val activeEditorState = activeEditor?.uiState?.collectAsStateWithLifecycle()?.value
+                val isEditorBusy = activeEditorState != null && (
+                    activeEditorState.isSaving ||
+                        activeEditorState.isDeleting ||
+                        activeEditorState.savedSuccessfully ||
+                        activeEditorState.deletedSuccessfully
+                    )
                 AlertDialog(
-                    onDismissRequest = { pendingEditorLaunch = null },
-                    title = { Text("Discard unsaved changes?") },
+                    onDismissRequest = { if (!isEditorBusy) pendingEditorLaunch = null },
+                    title = {
+                        Text(
+                            when {
+                                isEditorBusy -> if (activeEditorState.isDeleting) "Delete in progress" else "Save in progress"
+                                activeEditor == null -> "Open task?"
+                                else -> "Discard unsaved changes?"
+                            },
+                        )
+                    },
                     text = {
                         Text(
-                            if (pending.second == null) {
-                                "Opening a new task will discard your unsaved changes in the open editor."
-                            } else {
-                                "Opening this task will discard your unsaved changes in the open editor."
+                            when {
+                                isEditorBusy -> "Wait for the current operation to finish before opening another task."
+                                activeEditor == null -> if (pending.second == null) {
+                                    "The previous editor closed. Open a new task?"
+                                } else {
+                                    "The previous editor closed. Open the requested task?"
+                                }
+                                pending.second == null -> "Opening a new task will discard your unsaved changes in the open editor."
+                                else -> "Opening this task will discard your unsaved changes in the open editor."
                             },
                         )
                     },
                     modifier = Modifier.testTag("widget_discard_changes_dialog"),
                     confirmButton = {
                         TextButton(
+                            enabled = !isEditorBusy,
                             onClick = {
+                                val liveState = activeEditor?.uiState?.value
+                                if (liveState != null && (
+                                        liveState.isSaving ||
+                                            liveState.isDeleting ||
+                                            liveState.savedSuccessfully ||
+                                            liveState.deletedSuccessfully
+                                        )
+                                ) {
+                                    return@TextButton
+                                }
                                 pendingEditorLaunch = null
                                 navController.navigate(WearDoRoutes.editorRoute(taskId = pending.second)) {
                                     launchSingleTop = true
@@ -247,7 +293,14 @@ fun WearDoCompanionApp(
                             },
                             modifier = Modifier.testTag("confirm_widget_discard"),
                         ) {
-                            Text("Discard & open")
+                            if (isEditorBusy) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                )
+                            } else {
+                                Text(if (activeEditor == null) "Open" else "Discard & open")
+                            }
                         }
                     },
                     dismissButton = {
@@ -255,7 +308,7 @@ fun WearDoCompanionApp(
                             onClick = { pendingEditorLaunch = null },
                             modifier = Modifier.testTag("cancel_widget_discard"),
                         ) {
-                            Text("Keep editing")
+                            Text(if (activeEditor == null) "Cancel" else "Keep editing")
                         }
                     },
                 )
