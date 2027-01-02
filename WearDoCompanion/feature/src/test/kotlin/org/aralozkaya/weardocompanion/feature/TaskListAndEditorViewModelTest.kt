@@ -1652,4 +1652,237 @@ class TaskListAndEditorViewModelTest {
         )
         assertThat(retryResult).isInstanceOf(ConditionalUpdateResult.Updated::class.java)
     }
+
+    @Test
+    fun applyAction_returnsFalseOnLocalFailure_andTrueWhenLocalSucceedsDespiteSyncFailure(): Unit = runBlocking {
+        val task = container.taskRepository.upsertLocalTask(
+            TodoTask(
+                id = "batch-result-1",
+                uid = "uid-batch-result-1",
+                collectionId = "local",
+                summary = "Batch target",
+            ),
+        )
+        container.settingsRepository.updateSyncConfig {
+            SyncConfig(
+                mode = SyncMode.DIRECT_CALDAV,
+                serverUrl = "https://cal.example.com/dav/",
+                username = "alice",
+                password = "secret",
+                selectedCollectionUrls = listOf("https://cal.example.com/dav/tasks/"),
+            )
+        }
+        var failLocalMutation = true
+        val flakyRepo = object : TaskRepository by container.taskRepository {
+            override suspend fun applyTaskAction(
+                ids: Set<String>,
+                action: org.aralozkaya.weardo.shared.data.repository.TaskAction,
+            ) {
+                if (failLocalMutation) {
+                    throw java.io.IOException("Simulated local batch failure")
+                }
+                container.taskRepository.applyTaskAction(ids, action)
+            }
+        }
+        val failingSyncCoordinator = object : SyncCoordinator {
+            override suspend fun syncNow(trigger: SyncTrigger): SyncOutcome =
+                SyncOutcome.Failure("Simulated sync failure", retryable = true)
+
+            override fun schedulePeriodicSync(intervalMinutes: Int) = Unit
+            override fun cancelPeriodicSync() = Unit
+        }
+        val vm = createTrackedViewModel {
+            TaskListViewModel(
+                taskRepository = flakyRepo,
+                settingsRepository = container.settingsRepository,
+                syncCoordinator = failingSyncCoordinator,
+                icsFileService = container.icsFileService,
+                reminderScheduler = container.reminderScheduler,
+                watchInstallCoordinator = container.watchInstallCoordinator,
+                ioDispatcher = Dispatchers.IO,
+                nowProvider = { fixedNow },
+            )
+        }
+        val collectorJob = launch { vm.uiState.collect { } }
+        try {
+            val failedResult = withTimeout(5_000) {
+                vm.applyAction(setOf(task.id), org.aralozkaya.weardo.shared.data.repository.TaskAction.COMPLETE)!!.await()
+            }
+            assertThat(failedResult).isFalse()
+            assertThat(container.taskRepository.getTask(task.id)?.status).isEqualTo(TaskStatus.NEEDS_ACTION)
+
+            failLocalMutation = false
+            val succeededResult = withTimeout(5_000) {
+                vm.applyAction(setOf(task.id), org.aralozkaya.weardo.shared.data.repository.TaskAction.COMPLETE)!!.await()
+            }
+            assertThat(succeededResult).isTrue()
+            assertThat(container.taskRepository.getTask(task.id)?.status).isEqualTo(TaskStatus.COMPLETED)
+            // Wait for the async failing sync to finish and surface error without affecting the local result
+            withTimeout(5_000) {
+                vm.uiState.first { !it.isSyncing && it.statusMessage == "Simulated sync failure" }
+            }
+        } finally {
+            collectorJob.cancel()
+        }
+    }
+
+    @Test
+    fun applyAction_whileSyncActive_queuesLocalMutationAndPreservesManualTrigger(): Unit = runBlocking {
+        val task = container.taskRepository.upsertLocalTask(
+            TodoTask(
+                id = "batch-sync-1",
+                uid = "uid-batch-sync-1",
+                collectionId = "local",
+                summary = "Sync queued target",
+            ),
+        )
+        container.settingsRepository.updateSyncConfig {
+            SyncConfig(
+                mode = SyncMode.DIRECT_CALDAV,
+                serverUrl = "https://cal.example.com/dav/",
+                username = "alice",
+                password = "secret",
+                selectedCollectionUrls = listOf("https://cal.example.com/dav/tasks/"),
+            )
+        }
+        val triggers = java.util.Collections.synchronizedList(mutableListOf<SyncTrigger>())
+        val firstStarted = CompletableDeferred<Unit>()
+        val releaseFirst = CompletableDeferred<Unit>()
+        val secondStarted = CompletableDeferred<Unit>()
+        val releaseSecond = CompletableDeferred<Unit>()
+        val callCount = AtomicInteger(0)
+        val gatedCoordinator = object : SyncCoordinator {
+            override suspend fun syncNow(trigger: SyncTrigger): SyncOutcome {
+                val n = callCount.incrementAndGet()
+                triggers += trigger
+                when (n) {
+                    1 -> {
+                        firstStarted.complete(Unit)
+                        releaseFirst.await()
+                    }
+                    2 -> {
+                        secondStarted.complete(Unit)
+                        releaseSecond.await()
+                    }
+                }
+                return SyncOutcome.Success(syncedCollections = 1, pulledTasks = 0, pushedMutations = 1)
+            }
+
+            override fun schedulePeriodicSync(intervalMinutes: Int) = Unit
+            override fun cancelPeriodicSync() = Unit
+        }
+        val vm = createTrackedViewModel {
+            TaskListViewModel(
+                taskRepository = container.taskRepository,
+                settingsRepository = container.settingsRepository,
+                syncCoordinator = gatedCoordinator,
+                icsFileService = container.icsFileService,
+                reminderScheduler = container.reminderScheduler,
+                watchInstallCoordinator = container.watchInstallCoordinator,
+                ioDispatcher = Dispatchers.IO,
+                nowProvider = { fixedNow },
+            )
+        }
+        val collectorJob = launch { vm.uiState.collect { } }
+        try {
+            // Case 1: LOCAL_MUTATION while sync #1 is active queues a follow-up LOCAL_MUTATION sync
+            vm.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
+            withTimeout(5_000) { firstStarted.await() }
+            assertThat(
+                withTimeout(5_000) {
+                    vm.applyAction(setOf(task.id), org.aralozkaya.weardo.shared.data.repository.TaskAction.COMPLETE)!!.await()
+                },
+            ).isTrue()
+            releaseFirst.complete(Unit)
+            withTimeout(5_000) { secondStarted.await() }
+
+            // Case 2: pending MANUAL_PULL_TO_REFRESH is NOT downgraded by a later LOCAL_MUTATION
+            vm.syncNow(SyncTrigger.MANUAL_PULL_TO_REFRESH)
+            assertThat(
+                withTimeout(5_000) {
+                    vm.applyAction(setOf(task.id), org.aralozkaya.weardo.shared.data.repository.TaskAction.REOPEN)!!.await()
+                },
+            ).isTrue()
+            releaseSecond.complete(Unit)
+            withTimeout(5_000) {
+                while (triggers.size < 3) {
+                    kotlinx.coroutines.delay(10)
+                }
+                vm.uiState.first { !it.isSyncing }
+            }
+            assertThat(triggers).containsExactly(
+                SyncTrigger.MANUAL_PULL_TO_REFRESH,
+                SyncTrigger.LOCAL_MUTATION,
+                SyncTrigger.MANUAL_PULL_TO_REFRESH,
+            ).inOrder()
+        } finally {
+            collectorJob.cancel()
+        }
+    }
+
+    @Test
+    fun applyAction_serializesReminderRefreshWithSubsequentReopenMutation(): Unit = runBlocking {
+        val task = container.taskRepository.upsertLocalTask(
+            TodoTask(
+                id = "batch-rem-1",
+                uid = "uid-batch-rem-1",
+                collectionId = "local",
+                summary = "Reminder serialized",
+                due = fixedNow.plusSeconds(3600),
+                reminders = listOf(TaskReminder(id = "r1", offsetMinutes = -15, relation = ReminderRelation.END)),
+            ),
+        )
+        val firstSyncStarted = CompletableDeferred<Unit>()
+        val releaseFirstSync = CompletableDeferred<Unit>()
+        val syncCall = AtomicInteger(0)
+        val observedStatuses = java.util.Collections.synchronizedList(mutableListOf<TaskStatus>())
+        val gatedScheduler = object : ReminderScheduler by container.reminderScheduler {
+            override suspend fun syncSchedules(tasks: List<TodoTask>) {
+                val n = syncCall.incrementAndGet()
+                val status = tasks.single { it.id == task.id }.status
+                observedStatuses += status
+                if (n == 1) {
+                    firstSyncStarted.complete(Unit)
+                    releaseFirstSync.await()
+                }
+            }
+        }
+        val vm = createTrackedViewModel {
+            TaskListViewModel(
+                taskRepository = container.taskRepository,
+                settingsRepository = container.settingsRepository,
+                syncCoordinator = container.syncCoordinator,
+                icsFileService = container.icsFileService,
+                reminderScheduler = gatedScheduler,
+                watchInstallCoordinator = container.watchInstallCoordinator,
+                ioDispatcher = Dispatchers.IO,
+                nowProvider = { fixedNow },
+            )
+        }
+        val collectorJob = launch { vm.uiState.collect { } }
+        try {
+            assertThat(
+                withTimeout(5_000) {
+                    vm.applyAction(setOf(task.id), org.aralozkaya.weardo.shared.data.repository.TaskAction.COMPLETE)!!.await()
+                },
+            ).isTrue()
+            withTimeout(5_000) { firstSyncStarted.await() }
+
+            // Reopen must wait for the in-flight COMPLETE reminder refresh under mutationMutex
+            val reopenDeferred = vm.applyAction(setOf(task.id), org.aralozkaya.weardo.shared.data.repository.TaskAction.REOPEN)!!
+            kotlinx.coroutines.delay(50)
+            assertThat(reopenDeferred.isCompleted).isFalse()
+
+            releaseFirstSync.complete(Unit)
+            assertThat(withTimeout(5_000) { reopenDeferred.await() }).isTrue()
+            withTimeout(5_000) {
+                while (observedStatuses.size < 2) {
+                    kotlinx.coroutines.delay(10)
+                }
+            }
+            assertThat(observedStatuses).containsExactly(TaskStatus.COMPLETED, TaskStatus.NEEDS_ACTION).inOrder()
+        } finally {
+            collectorJob.cancel()
+        }
+    }
 }

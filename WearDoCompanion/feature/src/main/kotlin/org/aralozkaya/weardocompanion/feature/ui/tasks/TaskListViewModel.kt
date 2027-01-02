@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -16,7 +17,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.aralozkaya.weardo.shared.data.repository.SettingsRepository
+import org.aralozkaya.weardo.shared.data.repository.TaskAction
 import org.aralozkaya.weardo.shared.data.repository.TaskRepository
+import org.aralozkaya.weardo.shared.model.WidgetTaskFilter
 import org.aralozkaya.weardo.shared.model.AppSettings
 import org.aralozkaya.weardo.shared.model.DateTimeUtils
 import org.aralozkaya.weardo.shared.model.ErrorMessageFormatter
@@ -97,10 +100,7 @@ class TaskListViewModel(
     private val syncStatusTracker: PhoneSyncStatusTracker = PhoneSyncStatusTrackerRegistry.forCoordinator(syncCoordinator),
 ) : ViewModel() {
 
-    private val quickFilterFlow = MutableStateFlow(QuickTaskFilter.ALL)
     private val searchQueryFlow = MutableStateFlow("")
-    private val selectedCategoryFlow = MutableStateFlow<String?>(null)
-    private val sortOverrideFlow = MutableStateFlow<TaskSortOrder?>(null)
     private val isSyncingFlow = MutableStateFlow(false)
     private val statusEventFlow = syncStatusTracker.latestEvent.map { event ->
         event?.let { StatusMessageEvent(id = it.id, message = it.message, isError = it.isError) }
@@ -127,27 +127,14 @@ class TaskListViewModel(
     }
 
     private data class FilterParams(
-        val quickFilter: QuickTaskFilter,
         val searchQuery: String,
-        val selectedCategory: String?,
-        val sortOverride: TaskSortOrder?,
         val isSyncing: Boolean,
         val statusEvent: StatusMessageEvent?,
     )
 
     private val filterParamsFlow = combine(
-        combine(quickFilterFlow, searchQueryFlow, selectedCategoryFlow) { q, s, c -> Triple(q, s, c) },
-        combine(sortOverrideFlow, isSyncingFlow, statusEventFlow) { so, sync, event -> Triple(so, sync, event) },
-    ) { left, right ->
-        FilterParams(
-            quickFilter = left.first,
-            searchQuery = left.second,
-            selectedCategory = left.third,
-            sortOverride = right.first,
-            isSyncing = right.second,
-            statusEvent = right.third,
-        )
-    }
+        searchQueryFlow, isSyncingFlow, statusEventFlow,
+    ) { search, syncing, event -> FilterParams(search, syncing, event) }
 
     private data class RepoSnapshot(
         val tasks: List<TodoTask>,
@@ -176,8 +163,9 @@ class TaskListViewModel(
         dmfsStatusFlow,
         isPushingToWatchFlow,
     ) { snapshot, params, dmfsStatus, isPushingToWatch ->
-        val effectiveSortOrder = params.sortOverride ?: snapshot.appSettings.sortOrder
-        val includeCompleted = when (params.quickFilter) {
+        val effectiveSortOrder = snapshot.appSettings.sortOrder
+        val quickFilter = snapshot.appSettings.listFilter?.let { QuickTaskFilter.valueOf(it.name) } ?: QuickTaskFilter.ALL
+        val includeCompleted = when (quickFilter) {
             QuickTaskFilter.OPEN -> false
             else -> snapshot.appSettings.showCompletedTasks
         }
@@ -185,11 +173,8 @@ class TaskListViewModel(
             .flatMap { it.categories }
             .distinct()
             .sortedBy { it.lowercase() }
-        val effectiveSelectedCategory = params.selectedCategory?.takeIf { selected ->
+        val effectiveSelectedCategory = snapshot.appSettings.listCategory?.takeIf { selected ->
             categories.any { it.equals(selected, ignoreCase = true) }
-        }
-        if (params.selectedCategory != null && effectiveSelectedCategory == null) {
-            selectedCategoryFlow.compareAndSet(params.selectedCategory, null)
         }
         val baseFiltered = PriorityStatusUtils.filterAndSort(
             tasks = snapshot.tasks,
@@ -201,7 +186,7 @@ class TaskListViewModel(
             ),
         )
         val now = nowProvider()
-        val finalVisible = when (params.quickFilter) {
+        val finalVisible = when (quickFilter) {
             QuickTaskFilter.ALL -> baseFiltered
             QuickTaskFilter.OPEN -> baseFiltered.filter { !PriorityStatusUtils.isDone(it.status) }
             QuickTaskFilter.DUE_TODAY -> baseFiltered.filter { DateTimeUtils.isDueToday(it, now, zoneId) }
@@ -216,7 +201,7 @@ class TaskListViewModel(
             allTasks = snapshot.tasks,
             visibleTasks = finalVisible,
             subtaskCountsByParentUid = subtaskCounts,
-            quickFilter = params.quickFilter,
+            quickFilter = quickFilter,
             searchQuery = params.searchQuery,
             selectedCategory = effectiveSelectedCategory,
             availableCategories = categories,
@@ -252,7 +237,7 @@ class TaskListViewModel(
     )
 
     fun setQuickFilter(filter: QuickTaskFilter) {
-        quickFilterFlow.value = filter
+        updateListPrefs { it.copy(listFilter = WidgetTaskFilter.valueOf(filter.name)) }
     }
 
     fun setSearchQuery(query: String) {
@@ -260,11 +245,51 @@ class TaskListViewModel(
     }
 
     fun selectCategory(category: String?) {
-        selectedCategoryFlow.value = if (selectedCategoryFlow.value == category) null else category
+        updateListPrefs { it.copy(listCategory = category?.takeUnless { name -> name == it.listCategory }) }
     }
 
     fun setSortOrder(sortOrder: TaskSortOrder) {
-        sortOverrideFlow.value = sortOrder
+        updateListPrefs { it.copy(sortOrder = sortOrder) }
+    }
+
+    private fun updateListPrefs(change: (AppSettings) -> AppSettings) {
+        viewModelScope.launch {
+            try {
+                settingsRepository.updateAppSettings(change)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                emitThrowableError(e, "Could not save task list preferences.")
+            }
+        }
+    }
+
+    private val _activeAction = MutableStateFlow<TaskAction?>(null)
+    val activeAction: StateFlow<TaskAction?> = _activeAction
+
+    fun applyAction(ids: Set<String>, action: TaskAction): kotlinx.coroutines.Deferred<Boolean>? {
+        if (ids.isEmpty() || !_activeAction.compareAndSet(null, action)) return null
+        return viewModelScope.async(ioDispatcher) {
+            try {
+                mutationMutex.withLock {
+                    settingsRepository.withAccountScope {
+                        val config = settingsRepository.getSyncConfig()
+                        if (config.mode.isCompanionBridgeOnly()) return@withAccountScope false
+                        taskRepository.applyTaskAction(ids, action)
+                        scheduleRemindersAsync()
+                        if (config.mode != SyncMode.LOCAL_ONLY) syncNow(SyncTrigger.LOCAL_MUTATION)
+                        true
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                emitThrowableError(e, "Failed updating selected tasks.")
+                false
+            } finally {
+                _activeAction.value = null
+            }
+        }
     }
 
     fun toggleComplete(taskId: String) {
@@ -327,11 +352,13 @@ class TaskListViewModel(
     private fun scheduleRemindersAsync() {
         viewModelScope.launch(ioDispatcher) {
             try {
-                if (settingsRepository.getSyncConfig().mode.isCompanionBridgeOnly()) {
-                    reminderScheduler.syncSchedules(emptyList())
-                } else {
-                    val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
-                    reminderScheduler.syncSchedules(allTasks)
+                mutationMutex.withLock {
+                    if (settingsRepository.getSyncConfig().mode.isCompanionBridgeOnly()) {
+                        reminderScheduler.syncSchedules(emptyList())
+                    } else {
+                        val allTasks = taskRepository.observeTasks(TaskFilter(includeCompleted = true)).first()
+                        reminderScheduler.syncSchedules(allTasks)
+                    }
                 }
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
@@ -344,6 +371,11 @@ class TaskListViewModel(
         val activeToken = synchronized(syncLock) {
             if (syncActive) {
                 if (trigger == SyncTrigger.MANUAL_PULL_TO_REFRESH) {
+                    pendingManualSyncTrigger = trigger
+                } else if (
+                    trigger == SyncTrigger.LOCAL_MUTATION &&
+                    pendingManualSyncTrigger != SyncTrigger.MANUAL_PULL_TO_REFRESH
+                ) {
                     pendingManualSyncTrigger = trigger
                 }
                 return

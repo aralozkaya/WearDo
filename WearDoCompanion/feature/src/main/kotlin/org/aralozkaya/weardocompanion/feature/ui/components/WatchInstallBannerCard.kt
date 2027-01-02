@@ -127,7 +127,8 @@ fun WatchInstallBannerCard(
                         .fillMaxWidth()
                         .testTag(WearDoTestTags.WATCH_INSTALL_CARD),
                     colors = CardDefaults.elevatedCardColors(
-                        containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
                     ),
                 ) {
                     Column(modifier = Modifier.padding(16.dp)) {
